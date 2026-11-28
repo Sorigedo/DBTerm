@@ -9,8 +9,12 @@ use tokio::sync::Mutex;
 use super::{MongoPool, load_conn, get_client};
 use crate::storage::StorageState;
 
-/// watch_id → 监听任务句柄（drop/abort 即停止）
-pub type MongoWatchMap = Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>;
+/// watch_id → conn_id + 监听任务句柄（drop/abort 即停止）
+pub struct MongoWatchEntry {
+    pub conn_id: String,
+    pub handle: tokio::task::JoinHandle<()>,
+}
+pub type MongoWatchMap = Arc<Mutex<HashMap<String, MongoWatchEntry>>>;
 
 pub fn init_watch_map() -> MongoWatchMap {
     Arc::new(Mutex::new(HashMap::new()))
@@ -56,8 +60,8 @@ pub async fn mongo_watch_start(
     });
 
     // 替换旧监听（若存在）
-    if let Some(old) = watchers.lock().await.insert(watch_id, handle) {
-        old.abort();
+    if let Some(old) = watchers.lock().await.insert(watch_id, MongoWatchEntry { conn_id: id, handle }) {
+        old.handle.abort();
     }
     Ok(())
 }
@@ -68,8 +72,18 @@ pub async fn mongo_watch_stop(
     watch_id: String,
     watchers: State<'_, MongoWatchMap>,
 ) -> Result<(), String> {
-    if let Some(h) = watchers.lock().await.remove(&watch_id) {
-        h.abort();
+    if let Some(entry) = watchers.lock().await.remove(&watch_id) {
+        entry.handle.abort();
     }
     Ok(())
+}
+
+/// Stop every change stream owned by a connection before deleting its config.
+pub async fn mongo_watch_cleanup(conn_id: &str, watchers: &MongoWatchMap) {
+    let removed = {
+        let mut guard = watchers.lock().await;
+        let ids: Vec<String> = guard.iter().filter(|(_, entry)| entry.conn_id == conn_id).map(|(id, _)| id.clone()).collect();
+        ids.into_iter().filter_map(|id| guard.remove(&id)).collect::<Vec<_>>()
+    };
+    for entry in removed { entry.handle.abort(); }
 }

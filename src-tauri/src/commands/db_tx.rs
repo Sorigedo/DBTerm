@@ -525,6 +525,21 @@ async fn finish_transaction(id: &str, state: &TxState, oracle: &OracleTxPool, co
     result.map_err(|e| format!("{sql} 未得到成功确认: {e}；结果不确定，请核查数据库，勿重复写入"))
 }
 
+/// Roll back and release a connection's retained manual transaction before its
+/// saved connection configuration is deleted. A failure is returned to the
+/// caller so deletion does not silently abandon an uncertain transaction.
+pub async fn cleanup_connection_transaction(id: &str, state: &TxState, oracle: &OracleTxPool) -> Result<(), String> {
+    if state.lock().await.contains_key(id) {
+        finish_transaction(id, state, oracle, false).await?;
+    }
+    // Oracle transactions can be opened through the Oracle transaction path
+    // independently of the generic transaction map.
+    if oracle.contains(id)? {
+        oracle_rollback_tx(id, oracle).await?;
+    }
+    Ok(())
+}
+
 /// 提交事务
 #[tauri::command]
 #[instrument(skip(tx_state, oracle_tx_pool), fields(conn_id = %id))]

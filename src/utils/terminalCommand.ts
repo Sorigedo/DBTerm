@@ -22,6 +22,15 @@ export function stripShellPrompt(line: string): string {
   return text.trim()
 }
 
+/** Returns the command only when the line begins with a recognizable shell prompt. */
+export function extractShellCommand(line: string): string | null {
+  const text = stripTerminalControls(line).replace(/\s+$/g, '')
+  // Match common remote/local prompts (user@host:path#, [user@host ~]#, host$, and bare $/#/%).
+  // Requiring the prompt at the beginning prevents pager/TUI output from becoming command history.
+  const match = text.match(/^(?:(?:\[[^\]\r\n]+\])|(?:[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?::\S*)?(?:\s+~?\/?\S*)?)|(?:[A-Za-z0-9_.-]+(?:\s+~?\/?\S*)?))\s*[#$%]\s*(.*)$/)
+  return match ? match[1].trim() : null
+}
+
 export function isRecordableShellCommand(command: string): boolean {
   const trimmed = command.trim()
   if (trimmed.length <= 1) return false

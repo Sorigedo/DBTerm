@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Terminal, Database, Power, RefreshCw, ChevronDown, Table2, Columns3, Plus, FileCode2, SquareSplitHorizontal, SquareSplitVertical, Wrench } from 'lucide-react'
+import { X, Terminal, Database, ChevronDown, Table2, Columns3, Plus, FileCode2, SquareSplitHorizontal, SquareSplitVertical, Wrench } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
 import { resolveDropTarget } from './splitDrop'
 import SshToolsMenu from './SshToolsMenu'
+import ContextMenu from '../ContextMenu'
 import { useQueryStore } from '../../stores/queryStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { displayShortcutStr, SHORTCUT_DEFS } from '../../utils/shortcuts'
@@ -18,17 +19,17 @@ import type { TabMouseAction } from '../../stores/settingsStore'
 
 const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
-/** 鍙惁鎾曠鍒版柊绐楀彛锛氫粎闈炲浐瀹氥€侀潪瀵硅薄缂栬緫锛堣崏绋夸笉鎸佷箙鍖栦細涓㈠け锛夛紝涓斿湪 Tauri 鐜 */
+/** 仅允许在 Tauri 中将未固定且非对象编辑器的标签移到新窗口。 */
 function canTearOffTab(tab?: WorkspaceTab): boolean {
   return isTauriEnv && !!tab && !tab.pinned && tab.type !== 'object-editor'
 }
 
-/** 鎾曠锛氭柊寤虹獥鍙ｆ帴绠¤鏍囩鐨勬椿浼氳瘽锛屽啀浠庢湰绐楀彛鍏抽棴瀹冿紙force 璺宠繃鏈繚瀛樼‘璁わ級 */
+/** 新窗口接管会话后，再从当前窗口关闭标签；force 跳过未保存确认。 */
 function tearOffTab(tab: WorkspaceTab, closeTab: (id: string, force?: boolean) => void): void {
   if (!canTearOffTab(tab)) return
-  // 鎾曠鍓嶆姄鍙栫粓绔綋鍓嶇敾闈㈠揩鐓э紙鍚粴灞忥級锛岃鏂扮獥鍙ｈ兘杩樺師鍘嗗彶鍐呭
+  // 撕离前抓取终端画面和滚动历史，供新窗口恢复。
   const snapshot = tab.type === 'terminal' ? snapshotTerminal(tab.id) : null
-  // 鏌ヨ椤碉細鎶撳彇鏈繚瀛樼殑 SQL 鑽夌涓€骞惰縼绉伙紝閬垮厤鏂扮獥鍙ｇ┖鐧?
+  // 查询页同时迁移未保存的 SQL 草稿。
   const sqlDraft = tab.type === 'query' ? (useQueryStore.getState().sqls[tab.id] ?? null) : null
   markDetaching(tab.id)
   openNewAppWindowWithTab(tab, snapshot, sqlDraft)
@@ -37,14 +38,14 @@ function tearOffTab(tab: WorkspaceTab, closeTab: (id: string, force?: boolean) =
     .finally(() => setTimeout(() => clearDetaching(tab.id), 1500))
 }
 
-/** 涓棿鐪佺暐鎴柇 */
+/** 中间省略截断。 */
 function truncateMiddle(text: string, max = 20): string {
   if (text.length <= max) return text
   const half = Math.floor((max - 1) / 2)
   return text.slice(0, half) + '...' + text.slice(-half)
 }
 
-/** 鍙抽敭涓婁笅鏂囪彍鍗?*/
+/** 标签右键菜单。 */
 function TabCtxMenu({
   tabId, x, y, onClose, onRename,
 }: {
@@ -123,8 +124,9 @@ export default function TabBar() {
     splitOn, splitDir, openSplit, closeSplit, moveTabToPane, setDraggingTab, setDragPreview,
   } = useAppStore()
   const [quickConnOpen, setQuickConnOpen] = useState(false)
+  const [splitMenu, setSplitMenu] = useState<{ x: number; y: number } | null>(null)
 
-  // 鐐规寜閽紑绌哄垎灞忥紱鍚屾柟鍚戝啀鐐?= 鍙栨秷
+  // 点击打开分屏；再次点击当前方向取消分屏。
   const toggleSplit = (dir: 'h' | 'v') => {
     if (splitOn && splitDir === dir) closeSplit()
     else openSplit(dir)
@@ -138,7 +140,7 @@ export default function TabBar() {
       closeTab(snap.id)
       setTimeout(() => {
         openTab({ id: snap.id, connectionId: snap.connectionId, title: snap.title, type: snap.type })
-        // 鍦ㄩ噸鏂版墦寮€涔嬪悗娓呴櫎鏂紑鐘舵€侊紝閬垮厤琚棫鐨?ssh:disconnected 浜嬩欢瑕嗙洊
+        // 重新打开后清除断开状态，避免旧事件覆盖。
         setTermDisconnected(snap.id, false)
       }, 80)
     }
@@ -168,7 +170,7 @@ export default function TabBar() {
   const [dragInsertX, setDragInsertX] = useState<number | null>(null)
   const [draggingId, setDraggingId] = useState<string | null>(null)
 
-  // 榧犳爣婊氳疆鍨傜洿婊氬姩 鈫?妯悜婊氬姩 tab 鏍忥紙绾í鍚戝鍣紝缁熶竴瑙勫垯瑙?utils/wheelScroll锛?
+  // 鼠标滚轮统一转换为标签栏横向滚动，见 utils/wheelScroll。
   useWheelScroll(scrollRef, { horizontalOnly: true })
 
   const activeTab  = tabs.find((t) => t.id === activeTabId)
@@ -180,7 +182,7 @@ export default function TabBar() {
   const isTermDisconnected  = isLocalDisconnected || isSshDisconnected
   const activeTermCbs = isLocalTerm ? termCallbacks[activeTab?.id ?? ''] : undefined
 
-  // 鏍煎紡鍖?tab 鏍囬
+  // 格式化标签标题。
   function tabIcon(tab: WorkspaceTab) {
     if (tab.type === 'terminal')       return <Terminal size={12} strokeWidth={1.5} style={{ flexShrink: 0 }} />
     if (tab.type === 'table-data')     return <Table2 size={12} strokeWidth={1.5} style={{ flexShrink: 0 }} />
@@ -191,7 +193,7 @@ export default function TabBar() {
   }
 
   function getTitle(tab: WorkspaceTab): string {
-    // 浠呯粓绔鐢?user@host 鏍煎紡锛泀uery / object-editor / schema-browser / table-data 鏍囬鏈韩鍏峰悕
+    // 仅终端使用 user@host 格式；其他页面使用各自标题。
     if (tab.type !== 'terminal') return tab.title
     const conn = connections.find(c => c.id === tab.connectionId)
     if (!conn) return tab.title
@@ -201,7 +203,7 @@ export default function TabBar() {
     return tab.title
   }
 
-  // 鏍规嵁鎴柇妯″紡澶勭悊鏄剧ず鏂囨湰锛涗粎缁堢鍚岃繛鎺ュ寮€鏃堕檮鍔犲簭鍙凤紙query 鏍囬宸插惈搴忓彿锛?
+  // 根据截断模式显示标题；同连接的多终端追加序号。
   function getDisplayTitle(tab: WorkspaceTab): string {
     const title = getTitle(tab)
     let display = title
@@ -215,7 +217,7 @@ export default function TabBar() {
     return settings.tabTextTruncate === 'middle' ? truncateMiddle(display, 20) : display
   }
 
-  // 鎵ц榧犳爣鍔ㄤ綔锛堢洿鎺ヨ getState() 閬垮厤闂寘闂锛?
+  // 执行鼠标动作，直接读取 getState() 避免闭包过期。
   function handleTabAction(action: TabMouseAction, tab: WorkspaceTab, clientX?: number, clientY?: number) {
     const isTerminal = tab.type === 'terminal'
     switch (action) {
@@ -237,7 +239,7 @@ export default function TabBar() {
         }
         break
 
-      // 鈹€鈹€ SSH 缁堢涓撶敤锛氭柊寤虹粓绔爣绛鹃〉锛堝寮€锛夆攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+      // SSH 终端：新建独立终端标签，支持多开。
       case 'new':
       case 'duplicate-ssh':
         if (isTerminal) {
@@ -246,14 +248,14 @@ export default function TabBar() {
         }
         break
 
-      // 鈹€鈹€ 閫氱敤锛氬鍒跺綋鍓嶆爣绛鹃〉 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+      // 通用：复制当前标签页。
       case 'duplicate':
         openTab({ ...tab, id: wid(`${tab.connectionId}-dup-${Date.now()}`) })
         break
     }
   }
 
-  // 鎻愪氦閲嶅懡鍚?
+  // 提交重命名。
   const renameValRef = useRef(renameVal)
   renameValRef.current = renameVal
 
@@ -454,13 +456,13 @@ export default function TabBar() {
               onMouseEnter={() => handleMouseEnter(tab.id)}
               onMouseLeave={() => handleMouseLeave()}
             >
-              {/* 缂栧彿 */}
+              {/* 编号 */}
               {showNum && <span className="tab__num">{idx + 1}</span>}
 
-              {/* 鍥炬爣锛歵erminal=SSH鍥炬爣锛宼able-data=琛ㄦ牸锛宻chema-browser=鍒楋紝鍏朵綑=DB */}
+              {/* 图标：终端、数据表、结构浏览器和其他数据库页面。 */}
               {tabIcon(tab)}
 
-              {/* 鏍囬 / 閲嶅懡鍚嶈緭鍏ユ */}
+              {/* 标题或重命名输入框 */}
               {isRenaming ? (
                 <input
                   ref={renameInputRef}
@@ -484,7 +486,7 @@ export default function TabBar() {
                 </span>
               )}
 
-              {/* 鍏抽棴鎸夐挳锛堝浐瀹氭爣绛句笉鍙叧闂級 */}
+              {/* 关闭按钮；固定标签不可关闭 */}
               {!tab.pinned && (
                 <button
                   className="tab__close"
@@ -510,13 +512,13 @@ export default function TabBar() {
         <button
           className="tab-new-query"
           onClick={() => { if (activeTab) openQueryTab(activeTab.connectionId) }}
-          data-tip="鏂板缓鏌ヨ"
+          data-tip="新建查询"
         >
           <Plus size={14} strokeWidth={2} />
         </button>
       )}
 
-      {/* 鏍囩婧㈠嚭涓嬫媺 */}
+      {/* 标签溢出下拉菜单 */}
       <div className="tab-overflow">
         <button
           ref={overflowBtnRef}
@@ -558,88 +560,44 @@ export default function TabBar() {
         )}
       </div>
 
-      {/* 分屏按钮 */}
-      {tabs.length >= 2 && (
-        <div className="tab-split-btns">
-          <button
-            className={`tab-split-btn${splitOn && splitDir === 'h' ? ' active' : ''}`}
-            onClick={() => toggleSplit('h')}
-            data-tip={splitOn && splitDir === 'h' ? '取消分屏' : '左右分屏'}
-          >
-            <SquareSplitHorizontal size={14} strokeWidth={1.8} />
+      {/* 数据库等页面的分屏入口统一收纳为单个菜单按钮。 */}
+      {!isSSH && tabs.length >= 2 && (
+        <div className="ssh-actions">
+          <button className="ssh-action-btn ssh-action-btn--menu"
+            aria-label="分屏工具" data-tip="分屏工具" aria-haspopup="menu" aria-expanded={!!splitMenu}
+            onClick={e => {
+              const rect = e.currentTarget.getBoundingClientRect()
+              setSplitMenu(splitMenu ? null : { x: rect.right, y: rect.bottom + 4 })
+            }}>
+            <Wrench size={14} strokeWidth={1.8} />
           </button>
-          <button
-            className={`tab-split-btn${splitOn && splitDir === 'v' ? ' active' : ''}`}
-            onClick={() => toggleSplit('v')}
-            data-tip={splitOn && splitDir === 'v' ? '取消分屏' : '上下分屏'}
-          >
-            <SquareSplitVertical size={14} strokeWidth={1.8} />
-          </button>
+          {splitMenu && <ContextMenu x={splitMenu.x} y={splitMenu.y} onClose={() => setSplitMenu(null)} items={[
+            { label: splitOn && splitDir === 'h' ? '取消左右分屏' : '左右分屏', icon: <SquareSplitHorizontal size={13} />, onClick: () => toggleSplit('h') },
+            { label: splitOn && splitDir === 'v' ? '取消上下分屏' : '上下分屏', icon: <SquareSplitVertical size={13} />, onClick: () => toggleSplit('v') },
+          ]} />}
         </div>
       )}
 
-      {/* SSH 宸ュ叿鏍忥細闈㈡澘/骞挎挱/蹇繛 鍚堝苟涓轰笅鎷夛紝鏂紑/閲嶈繛淇濇寔鐙珛鍙 */}
+      {/* SSH 工具统一收进菜单，保留断开和重连操作。 */}
       {isSSH && (
         <div className="ssh-actions">
-          <SshToolsMenu isLocalTerm={isLocalTerm} onQuickConn={() => setQuickConnOpen(true)} />
-
-          {/* 鏈湴缁堢锛氭柇寮€ / 閲嶈繛 */}
-          {isLocalTerm && activeTermCbs && (
-            <>
-              <div className="ssh-actions__sep" />
-              {isTermDisconnected ? (
-                <button
-                  className="ssh-action-btn ssh-action-btn--reconnect"
-                  onClick={activeTermCbs.reconnect}
-                  data-tooltip="閲嶆柊杩炴帴"
-                >
-                  <RefreshCw size={13} strokeWidth={2} />
-                </button>
-              ) : (
-                <button
-                  className="ssh-action-btn ssh-action-btn--disconnect"
-                  onClick={activeTermCbs.disconnect}
-                  data-tooltip="鏂紑杩炴帴"
-                >
-                  <Power size={13} strokeWidth={2} />
-                </button>
-              )}
-            </>
-          )}
-
-          {/* SSH 浼氳瘽锛氭柇寮€ / 閲嶈繛鎸夐挳 */}
-          {!isLocalTerm && isSSH && activeTab && (
-            <>
-              <div className="ssh-actions__sep" />
-              {isSshDisconnected ? (
-                <button
-                  className="ssh-action-btn ssh-action-btn--reconnect"
-                  data-tooltip="閲嶆柊杩炴帴"
-                  onClick={reconnectSsh}
-                >
-                  <RefreshCw size={13} strokeWidth={2} />
-                </button>
-              ) : (
-                <button
-                  className="ssh-action-btn ssh-action-btn--disconnect"
-                  data-tooltip="鏂紑 SSH"
-                  onClick={() => {
-                    const isTauri = '__TAURI_INTERNALS__' in window
-                    if (!isTauri) return
-                    import('@tauri-apps/api/core').then(({ invoke }) => {
-                      invoke('disconnect_ssh', { id: activeTab.id }).catch(() => {})
-                    })
-                  }}
-                >
-                  <Power size={13} strokeWidth={2} />
-                </button>
-              )}
-            </>
-          )}
+          <SshToolsMenu
+            isLocalTerm={isLocalTerm}
+            splitControls={tabs.length >= 2 ? { activeDirection: splitOn ? splitDir : null, onToggle: toggleSplit } : undefined}
+            onQuickConn={() => setQuickConnOpen(true)}
+            disconnected={isLocalTerm ? isTermDisconnected : isSshDisconnected}
+            onReconnect={isLocalTerm ? activeTermCbs?.reconnect : reconnectSsh}
+            onDisconnect={isLocalTerm ? activeTermCbs?.disconnect : activeTab ? () => {
+              if (!('__TAURI_INTERNALS__' in window)) return
+              import('@tauri-apps/api/core').then(({ invoke }) => {
+                invoke('disconnect_ssh', { id: activeTab.id }).catch(() => {})
+              })
+            } : undefined}
+          />
         </div>
       )}
 
-      {/* 鍙抽敭涓婁笅鏂囪彍鍗?*/}
+      {/* 标签右键菜单 */}
       {ctxMenu && (
         <TabCtxMenu
           tabId={ctxMenu.tabId}

@@ -13,6 +13,9 @@ interface ProcessInfo {
   status: string
 }
 
+type ProcessSortKey = 'cpuPct' | 'memMb'
+type ProcessSort = { key: ProcessSortKey; direction: 'asc' | 'desc' } | null
+
 interface DiskEntry {
   mount: string
   total: number
@@ -105,7 +108,9 @@ export default function PerfPanel({ sessionId, onClose }: Props) {
   const [loading, setLoading] = useState(false)
   const [error, setError]     = useState('')
   const [processSearch, setProcessSearch] = useState('')
-  const [prevNet, setPrevNet] = useState<{ rx: number; tx: number } | null>(null)
+  const [processSort, setProcessSort] = useState<ProcessSort>(null)
+  const prevNetRef = useRef<{ rx: number; tx: number } | null>(null)
+  const requestRef = useRef<{ sessionId: string; disposed: boolean; busy: boolean } | null>(null)
   const [netRate, setNetRate] = useState<{ rx: number; tx: number }>({ rx: 0, tx: 0 })
   const [open, setOpen] = useState({ cpu: false, mem: false, disk: false, net: false, proc: false })
   const [killing, setKilling] = useState<number | null>(null)
@@ -124,31 +129,44 @@ export default function PerfPanel({ sessionId, onClose }: Props) {
   }
 
   const fetchPerf = useCallback(async () => {
-    if (loading) return
+    const request = requestRef.current
+    if (!request || request.disposed || request.busy || request.sessionId !== sessionId) return
+    request.busy = true
     setLoading(true)
     setError('')
     try {
       const { invoke } = await import('@tauri-apps/api/core')
+      if (request.disposed) return
       const data = await invoke<ServerPerf>('get_server_perf', { id: sessionId })
+      if (request.disposed) return
       setPerf(data)
+      const prevNet = prevNetRef.current
       if (prevNet) {
         setNetRate({
           rx: Math.max(0, data.netRx - prevNet.rx),
           tx: Math.max(0, data.netTx - prevNet.tx),
         })
       }
-      setPrevNet({ rx: data.netRx, tx: data.netTx })
+      prevNetRef.current = { rx: data.netRx, tx: data.netTx }
     } catch (e) {
-      setError(String(e))
+      if (!request.disposed) setError(String(e))
     } finally {
-      setLoading(false)
+      request.busy = false
+      if (!request.disposed) setLoading(false)
     }
-  }, [sessionId, loading, prevNet])
+  }, [sessionId])
 
   useEffect(() => {
+    const request = { sessionId, disposed: false, busy: false }
+    requestRef.current = request
+    prevNetRef.current = null
     fetchPerf()
     timerRef.current = setInterval(() => { if (!document.hidden) fetchPerf() }, 5000)  // 后台不可见暂停，避免空转 SSH 取数
-    return () => { if (timerRef.current) clearInterval(timerRef.current) }
+    return () => {
+      request.disposed = true
+      if (timerRef.current) clearInterval(timerRef.current)
+      if (requestRef.current === request) requestRef.current = null
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
 
@@ -175,6 +193,25 @@ export default function PerfPanel({ sessionId, onClose }: Props) {
   const filteredProcs = perf?.processes.filter((p) =>
     !processSearch || p.name.toLowerCase().includes(processSearch.toLowerCase())
   ) ?? []
+  const shownProcs = processSort
+    ? [...filteredProcs].sort((a, b) => {
+        const delta = a[processSort.key] - b[processSort.key]
+        return processSort.direction === 'asc' ? delta : -delta
+      })
+    : filteredProcs
+
+  const cycleProcessSort = (key: ProcessSortKey) => {
+    setProcessSort(current => {
+      if (!current || current.key !== key) return { key, direction: 'asc' }
+      if (current.direction === 'asc') return { key, direction: 'desc' }
+      return null
+    })
+  }
+
+  const processSortLabel = (key: ProcessSortKey) => {
+    if (!processSort || processSort.key !== key) return ''
+    return processSort.direction === 'asc' ? ' ↑' : ' ↓'
+  }
 
   const memPct  = perf && perf.memTotal  > 0 ? (perf.memUsed  / perf.memTotal)  * 100 : 0
   const diskPct = perf && perf.diskTotal > 0 ? (perf.diskUsed / perf.diskTotal) * 100 : 0
@@ -350,11 +387,21 @@ export default function PerfPanel({ sessionId, onClose }: Props) {
                 <div className="perf-proc-header">
                   <span style={{ flex: 2 }}>进程</span>
                   <span style={{ width: 44, textAlign: 'right' }}>PID</span>
-                  <span style={{ width: 48, textAlign: 'right', color: 'var(--accent)' }}>%CPU</span>
-                  <span style={{ width: 52, textAlign: 'right' }}>内存</span>
+                  <button
+                    type="button"
+                    onClick={() => cycleProcessSort('cpuPct')}
+                    style={{ width: 48, padding: 0, border: 0, background: 'transparent', color: 'var(--accent)', textAlign: 'right', cursor: 'pointer', font: 'inherit' }}
+                    title="按 CPU 正序 / 倒序 / 恢复默认"
+                  >%CPU{processSortLabel('cpuPct')}</button>
+                  <button
+                    type="button"
+                    onClick={() => cycleProcessSort('memMb')}
+                    style={{ width: 52, padding: 0, border: 0, background: 'transparent', color: 'var(--text-muted)', textAlign: 'right', cursor: 'pointer', font: 'inherit' }}
+                    title="按内存正序 / 倒序 / 恢复默认"
+                  >内存{processSortLabel('memMb')}</button>
                   <span style={{ width: 24 }} />
                 </div>
-                {filteredProcs.map((p) => (
+                {shownProcs.map((p) => (
                   <div key={p.pid} className="perf-proc-row">
                     <span className="perf-proc-name" style={{ flex: 2 }} title={p.name}>{p.name}</span>
                     <span style={{ width: 44, textAlign: 'right', color: 'var(--text-muted)', fontSize: 11 }}>{p.pid}</span>

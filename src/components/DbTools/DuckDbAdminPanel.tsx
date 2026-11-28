@@ -160,10 +160,14 @@ export default function DuckDbAdminPanel({ connectionId, onClose }: Props) {
 
   const loadTables = useCallback(async () => {
     try {
-      const r = await invoke<string[]>('duckdb_list_schemas', { id: connectionId })
-      const schema = r[0] || 'memory'
-      const rows = await invoke<{ name: string; isView: boolean }[]>('duckdb_list_tables', { id: connectionId, schema })
-      setTables(rows.filter(t => !t.isView).map(t => t.name))
+      const namespaces = await invoke<string[]>('duckdb_list_schemas', { id: connectionId })
+      const rows = await Promise.all(namespaces.map(namespace => {
+        const [catalog, schema] = namespace.split('\x1f')
+        return invoke<{ name: string; isView: boolean }[]>('duckdb_list_tables', { id: connectionId, schema: namespace })
+          .then(tables => tables.map(table => ({ ...table, catalog, schema })))
+      }
+      ))
+      setTables(rows.flat().filter(t => !t.isView).map(t => `${t.catalog}.${t.schema}.${t.name}`))
     } catch { /* ignore */ }
   }, [connectionId])
 
@@ -171,7 +175,11 @@ export default function DuckDbAdminPanel({ connectionId, onClose }: Props) {
     if (!summarizeTable.trim()) return
     setSummarizeLoading(true); setSummarizeError(null); setSummarizeResult(null)
     try {
-      const r = await invoke<QueryResult>('duckdb_summarize', { id: connectionId, tableName: summarizeTable.trim() })
+      const [catalog, schema, ...tableParts] = summarizeTable.trim().split('.')
+      const tableName = tableParts.length ? tableParts.join('.') : catalog
+      const targetCatalog = tableParts.length ? catalog : 'memory'
+      const targetSchema = tableParts.length ? schema : 'main'
+      const r = await invoke<QueryResult>('duckdb_summarize', { id: connectionId, catalog: targetCatalog, schema: targetSchema, tableName })
       setSummarizeResult(r)
     } catch (e) { setSummarizeError(String(e)) }
     finally { setSummarizeLoading(false) }

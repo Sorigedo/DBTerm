@@ -7,11 +7,11 @@ const editor = readFileSync(new URL('./index.tsx', import.meta.url), 'utf8')
 
 test('result grid mutates staged overlay only and dispatches original source row IDs', () => {
   assert.doesNotMatch(grid, /onCellUpdate/)
-  assert.match(grid, /absRow: sourceIndex, visibleIndex/)
+  assert.ok(grid.includes("absRow: sourceIndexAt(resultView, start + i), visibleIndex"))
   assert.ok(grid.includes('onCellMouseDown(e, visibleIndex, vi)'))
   assert.ok(grid.includes('getPkValues(absRow)'))
   assert.ok(grid.includes('startCellEdit(formSourceIndex, i'))
-  assert.ok(grid.includes('rowRangeSourceIndices(visibleRows, a, b)'))
+  assert.ok(grid.includes('viewRangeSourceIndices(resultView, a, b)'))
 })
 
 test('SQL run entry points and transaction buttons share synchronous execution gate', () => {

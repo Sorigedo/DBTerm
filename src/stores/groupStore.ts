@@ -41,7 +41,7 @@ export const useGroupStore = create<GroupState>((set, get) => ({
   connOrder:      load<Record<string, string[]>>(CONN_ORDER_KEY, {}),
 
   addGroup: (name) => {
-    const id = `group-${Date.now()}`
+    const id = `group-${crypto.randomUUID()}`
     const next = [...get().groups, { id, name }]
     localStorage.setItem(GROUPS_KEY, JSON.stringify(next))
     set({ groups: next })

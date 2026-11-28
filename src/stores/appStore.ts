@@ -14,7 +14,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   return tauriInvoke<T>(cmd, args)
 }
 
-export type SshPanelType = 'files' | 'history' | 'perf' | 'snippets' | 'tunnel' | 'recording'
+export type SshPanelType = 'files' | 'history' | 'perf' | 'snippets' | 'tunnel'
 
 // 顶层查询标签的全局自增序号（保证 id 唯一，支持同一连接多开）
 let querySeq = 0

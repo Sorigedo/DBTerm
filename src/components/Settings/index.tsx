@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import {
   X, Monitor, TerminalSquare, Info,
   Moon, Sun, Laptop, Layers, Plug, Globe, Keyboard,
@@ -7,6 +8,11 @@ import {
 import DriverManager from '../ConnectionForm/DriverManager'
 import SshKeysTab from './SshKeysTab'
 import SshConfigImportDialog from './SshConfigImportDialog'
+import PuttyImportDialog from './PuttyImportDialog'
+import SecureCrtImportDialog from './SecureCrtImportDialog'
+import TabbyImportDialog from './TabbyImportDialog'
+import FinalShellImportDialog from './FinalShellImportDialog'
+import XshellImportDialog from './XshellImportDialog'
 import ConnExportImportDialog from './ConnExportImportDialog'
 import type { LucideIcon } from 'lucide-react'
 import { useSettingsStore, FONT_LIST } from '../../stores/settingsStore'
@@ -144,6 +150,12 @@ export default function Settings({ onClose }: Props) {
   const loadConnections = useAppStore(st => st.loadConnections)
   const [exportOpen, setExportOpen] = useState(false)
   const [sshConfigImportOpen, setSshConfigImportOpen] = useState(false)
+  const [puttyImportOpen, setPuttyImportOpen] = useState(false)
+  const [secureCrtImportOpen, setSecureCrtImportOpen] = useState(false)
+  const [tabbyImportOpen, setTabbyImportOpen] = useState(false)
+  const [finalShellImportOpen, setFinalShellImportOpen] = useState(false)
+  const [xshellImportOpen, setXshellImportOpen] = useState(false)
+  const [sshImportChooserOpen, setSshImportChooserOpen] = useState(false)
   const [connBackupOpen, setConnBackupOpen] = useState(false)
   const [wipeConfirm, setWipeConfirm] = useState(false)
   const [wiping, setWiping] = useState(false)
@@ -765,11 +777,11 @@ export default function Settings({ onClose }: Props) {
                   </button>
                 </RowItem>
                 <RowItem
-                  label="从 SSH Config 导入"
-                  desc="读取 ~/.ssh/config，批量导入 Host 块为 DBTerm SSH 连接。"
+                  label="导入 SSH 会话"
+                  desc="先选择来源格式，再按该格式导入可识别的连接字段。"
                 >
-                  <button className="data-btn" onClick={() => setSshConfigImportOpen(true)}>
-                    <FileOutput size={14} /> 导入
+                  <button className="data-btn" onClick={() => setSshImportChooserOpen(true)}>
+                    <FileOutput size={14} /> 选择格式
                   </button>
                 </RowItem>
               </div>
@@ -819,6 +831,46 @@ export default function Settings({ onClose }: Props) {
         <ExportDialog connections={connections} onClose={() => setExportOpen(false)} />
       )}
       {sshConfigImportOpen && <SshConfigImportDialog onClose={() => setSshConfigImportOpen(false)} />}
+      {puttyImportOpen && <PuttyImportDialog onClose={() => setPuttyImportOpen(false)} />}
+      {secureCrtImportOpen && <SecureCrtImportDialog onClose={() => setSecureCrtImportOpen(false)} />}
+      {tabbyImportOpen && <TabbyImportDialog onClose={() => setTabbyImportOpen(false)} />}
+      {finalShellImportOpen && <FinalShellImportDialog onClose={() => setFinalShellImportOpen(false)} />}
+      {xshellImportOpen && <XshellImportDialog onClose={() => setXshellImportOpen(false)} />}
+      {sshImportChooserOpen && createPortal(
+        <div className="cdlg-overlay" onMouseDown={() => setSshImportChooserOpen(false)}>
+          <div className="cdlg-box" style={{ width: 480, maxWidth: '90vw' }} onMouseDown={e => e.stopPropagation()}>
+            <div className="cdlg-head">
+              <FileOutput size={15} className="cdlg-head__icon cdlg-head__icon--info" />
+              <span className="cdlg-head__title">从其他 SSH 软件导入会话</span>
+              <button className="export-dlg__close" onClick={() => setSshImportChooserOpen(false)}><X size={14} /></button>
+            </div>
+            <div style={{ padding: 16, display: 'grid', gap: 8 }}>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setSshConfigImportOpen(true) }}>
+                <span><strong>从 OpenSSH Config 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>读取 ~/.ssh/config 中可识别的 Host 配置</span></span><span>›</span>
+              </button>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setPuttyImportOpen(true) }}>
+                <span><strong>从 PuTTY 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 PuTTY 导出的 Windows 注册表 .reg 文件</span></span><span>›</span>
+              </button>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setSecureCrtImportOpen(true) }}>
+                <span><strong>从 SecureCRT 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 SecureCRT SSH2 会话 .ini 文件（可多选）</span></span><span>›</span>
+              </button>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setTabbyImportOpen(true) }}>
+                <span><strong>从 Tabby 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 Tabby config.yaml，仅读取安全 SSH profile 字段</span></span><span>›</span>
+              </button>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setXshellImportOpen(true) }}>
+                <span><strong>从 Xshell 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 .xsh 会话文件或 .xts 导出包</span></span><span>›</span>
+              </button>
+              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setFinalShellImportOpen(true) }}>
+                <span><strong>从 FinalShell 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择会话数据目录或导出目录</span></span><span>›</span>
+              </button>
+              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10, color: 'var(--text-muted)', fontSize: 11, lineHeight: 1.6 }}>
+                这里只把其他软件的 SSH 会话导入 DBterm；各格式仅迁移明确识别的连接字段，不导入密码、密钥库、脚本或代理凭据。
+              </div>
+            </div>
+            <div className="cdlg-foot"><button className="cdlg-btn cdlg-btn--cancel" onClick={() => setSshImportChooserOpen(false)}>取消</button></div>
+          </div>
+        </div>, document.body,
+      )}
       {connBackupOpen && <ConnExportImportDialog onClose={() => setConnBackupOpen(false)} />}
       <ConfirmDialog
         open={wipeConfirm}

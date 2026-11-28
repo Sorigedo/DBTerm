@@ -708,23 +708,31 @@ pub(crate) fn apply_selected_query_target(config: &mut ConnConfig, selected: Opt
         }
     }
     let Some(selected) = selected.filter(|name| !name.is_empty()) else { return Ok(None); };
-    validate_ident(selected)?;
     match config.conn_type {
         ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss | ConnType::Duckdb => {
+            if config.conn_type == ConnType::Duckdb {
+                let (catalog, schema) = selected.split_once('\u{1f}').unwrap_or((selected, "main"));
+                validate_ident(catalog)?;
+                validate_ident(schema)?;
+            } else { validate_ident(selected)?; }
             let mut extra = match config.extra_json.as_deref() {
                 Some(raw) => serde_json::from_str::<serde_json::Value>(raw)
                     .map_err(|_| "连接扩展配置无效，无法安全选择 schema".to_string())?,
                 None => serde_json::json!({}),
             };
             let object = extra.as_object_mut().ok_or_else(|| "连接扩展配置必须是对象".to_string())?;
-            object.insert(SELECTED_QUERY_SCHEMA.into(), serde_json::Value::String(selected.into()));
+            let cache_target = if config.conn_type == ConnType::Duckdb {
+                selected.split_once('\u{1f}').map(|(catalog, _)| catalog).unwrap_or(selected)
+            } else { selected };
+            object.insert(SELECTED_QUERY_SCHEMA.into(), serde_json::Value::String(cache_target.into()));
             // PG/DuckDB 缓存身份包含 extra_json，不同选择不会继承对方的会话目标。
             config.extra_json = Some(extra.to_string());
             Ok(Some(selected.into()))
         }
-        ConnType::Oracle => Ok(Some(selected.into())),
+        ConnType::Oracle => { validate_ident(selected)?; Ok(Some(selected.into())) },
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase
         | ConnType::ClickHouse | ConnType::SqlServer => {
+            validate_ident(selected)?;
             config.database = Some(selected.into());
             Ok(None)
         }
@@ -863,8 +871,15 @@ pub async fn list_tables(
     registry: State<'_, DriverRegistry>,
     ss_pool: State<'_, SsPool>,
 ) -> Result<Vec<TableInfo>, String> {
-    if !schema.is_empty() { validate_ident(&schema)?; }
     let (config, password) = load_conn(&id, &storage)?;
+    if !schema.is_empty() {
+        if config.conn_type == ConnType::Duckdb {
+            if let Some((catalog, duck_schema)) = schema.split_once('\u{1f}') {
+                validate_ident(catalog)?;
+                validate_ident(duck_schema)?;
+            } else { validate_ident(&schema)?; }
+        } else { validate_ident(&schema)?; }
+    }
     if config.conn_type == ConnType::Duckdb {
         return dispatch_duck_tables(&id, &config, &schema, &duck_pool, &registry).await;
     }
@@ -927,7 +942,7 @@ pub async fn table_columns(
             super::clickhouse::columns(&config, password.as_deref(), &schema, &table).await
         }
         ConnType::SqlServer => super::sqlserver::dispatch_ss_columns_in_schema(&id, &config, &schema, &table, ss_schema.as_deref(), &ss_pool).await,
-        ConnType::Duckdb => dispatch_duck_columns(&id, &config, &table, &duck_pool, &registry).await,
+        ConnType::Duckdb => dispatch_duck_columns(&id, &config, &schema, &table, &duck_pool, &registry).await,
         ConnType::Oracle => super::oracle::table_columns_impl(config, schema, table, password, &*registry).await,
         _ => Err("此连接类型不支持表结构查看".into()),
     }
@@ -1044,8 +1059,15 @@ pub async fn list_tables_meta(
     registry: State<'_, DriverRegistry>,
     ss_pool: State<'_, SsPool>,
 ) -> Result<Vec<TableMetaInfo>, String> {
-    if !schema.is_empty() { validate_ident(&schema)?; }
     let (config, password) = load_conn(&id, &storage)?;
+    if !schema.is_empty() {
+        if config.conn_type == ConnType::Duckdb {
+            if let Some((catalog, duck_schema)) = schema.split_once('\u{1f}') {
+                validate_ident(catalog)?;
+                validate_ident(duck_schema)?;
+            } else { validate_ident(&schema)?; }
+        } else { validate_ident(&schema)?; }
+    }
     drop(storage);
     match config.conn_type {
         ConnType::SqlServer =>
@@ -1219,8 +1241,15 @@ pub async fn get_table_ddl(
     ss_pool: State<'_, SsPool>,
 ) -> Result<String, String> {
     validate_ident(&table)?;
-    if !schema.is_empty() { validate_ident(&schema)?; }
     let (config, password) = load_conn(&id, &storage)?;
+    if !schema.is_empty() {
+        if config.conn_type == ConnType::Duckdb {
+            if let Some((catalog, duck_schema)) = schema.split_once('\u{1f}') {
+                validate_ident(catalog)?;
+                validate_ident(duck_schema)?;
+            } else { validate_ident(&schema)?; }
+        } else { validate_ident(&schema)?; }
+    }
     drop(storage);
     match config.conn_type {
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase =>
@@ -1229,6 +1258,7 @@ pub async fn get_table_ddl(
             pg_table_ddl(&config, password.as_deref(), &schema, &table).await,
         ConnType::Sqlite => sqlite_ddl(&sqlite_url(&config)?, &table).await,
         ConnType::Duckdb => dispatch_duck_ddl(&id, &config, &schema, &table, &duck_pool, &registry).await,
+        ConnType::ClickHouse => super::clickhouse::table_ddl(&config, password.as_deref(), &schema, &table).await,
         ConnType::SqlServer => super::sqlserver::dispatch_ss_ddl_in_schema(&id, &config, &schema, &table, ss_schema.as_deref(), &ss_pool).await,
         ConnType::Oracle => super::oracle::get_table_ddl_impl(config, schema, table, password, &*registry).await,
         _ => Err("此连接类型不支持查看 DDL".into()),
@@ -1446,20 +1476,7 @@ pub(crate) async fn mysql_require_atomic_table(
         "SELECT CAST(ENGINE AS CHAR), CAST(TABLE_TYPE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?")
         .bind(&schema).bind(table).fetch_one(&mut *conn).await
         .map_err(|e| format!("核验表引擎失败，已拒绝写入: {e}"))?;
-    // I_S.TRIGGERS hides rows without TRIGGER. Include active MySQL role grants;
-    // USER_PRIVILEGES only reports direct grants on some server versions.
-    let direct_visible: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE GRANTEE=CONCAT(CHAR(39),REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39)) AND PRIVILEGE_TYPE='TRIGGER') OR EXISTS(SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE=CONCAT(CHAR(39),REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39)) AND TABLE_SCHEMA=? AND PRIVILEGE_TYPE='TRIGGER') OR EXISTS(SELECT 1 FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE=CONCAT(CHAR(39),REPLACE(CURRENT_USER(),'@',CONCAT(CHAR(39),'@',CHAR(39))),CHAR(39)) AND TABLE_SCHEMA=? AND TABLE_NAME=? AND PRIVILEGE_TYPE='TRIGGER')")
-        .bind(&schema).bind(&schema).bind(table).fetch_one(&mut *conn).await
-        .map_err(|e| format!("核验触发器可见性失败，已拒绝写入: {e}"))?;
-    let role_visible: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM information_schema.ENABLED_ROLES r JOIN information_schema.ROLE_SCHEMA_GRANTS g ON g.GRANTEE=CONCAT(CHAR(39),REPLACE(r.ROLE_NAME,CHAR(39),CONCAT(CHAR(39),CHAR(39))),CHAR(39),'@',CHAR(39),REPLACE(r.ROLE_HOST,CHAR(39),CONCAT(CHAR(39),CHAR(39))),CHAR(39)) WHERE g.TABLE_SCHEMA=? AND g.PRIVILEGE_TYPE='TRIGGER') OR EXISTS(SELECT 1 FROM information_schema.ENABLED_ROLES r JOIN information_schema.ROLE_TABLE_GRANTS g ON g.GRANTEE=CONCAT(CHAR(39),REPLACE(r.ROLE_NAME,CHAR(39),CONCAT(CHAR(39),CHAR(39))),CHAR(39),'@',CHAR(39),REPLACE(r.ROLE_HOST,CHAR(39),CONCAT(CHAR(39),CHAR(39))),CHAR(39)) WHERE g.TABLE_SCHEMA=? AND g.TABLE_NAME=? AND g.PRIVILEGE_TYPE='TRIGGER')")
-        .bind(&schema).bind(&schema).bind(table).fetch_one(&mut *conn).await.unwrap_or(0);
-    let visible = direct_visible != 0 || role_visible != 0;
-    let triggers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?")
-        .bind(&schema).bind(table).fetch_one(&mut *conn).await
-        .map_err(|e| format!("核验触发器失败，已拒绝写入: {e}"))?;
-    validate_mysql_inline_edit(engine.as_deref(), &kind, visible, triggers)?;
+    validate_mysql_inline_edit(engine.as_deref(), &kind)?;
     let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode").fetch_one(&mut *conn).await
         .map_err(|e| format!("核验严格模式失败，已拒绝写入: {e}"))?;
     if !mode.split(',').any(|m| matches!(m, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES")) {
@@ -1468,16 +1485,9 @@ pub(crate) async fn mysql_require_atomic_table(
     Ok(())
 }
 
-fn validate_mysql_inline_edit(engine: Option<&str>, kind: &str, visible: bool, triggers: i64) -> Result<(), String> {
+fn validate_mysql_inline_edit(engine: Option<&str>, kind: &str) -> Result<(), String> {
     if kind != "BASE TABLE" || !engine.is_some_and(|e| e.eq_ignore_ascii_case("InnoDB")) {
         return Err("安全写入仅支持 InnoDB 普通表，当前对象无法保证事务回滚，已拒绝写入".into());
-    }
-    // 没有可见触发器时，TRIGGER 权限不是普通行更新的前置条件。
-    // 只有确实读到触发器，且当前账号无法完整核验时才拒绝，避免把
-    // 没有触发器的普通表误判为不可写。
-    if triggers != 0 {
-        if !visible { return Err("目标表存在触发器，但当前账号没有足够的 TRIGGER 权限完成安全核验，已拒绝写入".into()); }
-        return Err("目标表存在触发器，无法保证触发器对其他对象的事务安全，已拒绝写入".into());
     }
     Ok(())
 }
@@ -2603,15 +2613,12 @@ mod tests {
     };
 
     #[test]
-    fn inline_edit_safety_rejects_nontransactional_views_and_invisible_triggers() {
-        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "BASE TABLE", true, 0).is_ok());
+    fn inline_edit_safety_rejects_nontransactional_tables_and_views() {
+        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "BASE TABLE").is_ok());
         for engine in [Some("MyISAM"), Some("MEMORY"), None] {
-            assert!(super::validate_mysql_inline_edit(engine, "BASE TABLE", true, 0).is_err());
+            assert!(super::validate_mysql_inline_edit(engine, "BASE TABLE").is_err());
         }
-        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "VIEW", true, 0).is_err());
-        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "BASE TABLE", false, 0).is_ok());
-        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "BASE TABLE", false, 1).is_err());
-        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "BASE TABLE", true, 1).is_err());
+        assert!(super::validate_mysql_inline_edit(Some("InnoDB"), "VIEW").is_err());
     }
 
     #[test]
@@ -2685,7 +2692,7 @@ mod tests {
         tx.rollback().await.unwrap();
         conn.execute("CREATE TRIGGER changes AFTER UPDATE ON data FOR EACH ROW INSERT INTO audit VALUES (new.value)").await.unwrap();
         let mut tx = conn.begin().await.unwrap();
-        assert!(super::mysql_require_atomic_table(&mut tx, &db, "data").await.unwrap_err().contains("触发器"));
+        assert!(super::mysql_require_atomic_table(&mut tx, &db, "data").await.is_ok());
         tx.rollback().await.unwrap();
         conn.execute("DROP TRIGGER changes").await.unwrap();
         let mut config = pool_test_config();
@@ -2702,7 +2709,7 @@ mod tests {
         let mut restricted = config.clone();
         restricted.username = Some(restricted_name.clone());
         let error = super::mysql_update_cell(&restricted, Some("isolated-test-only"), &db, "data", "value", Some("unsafe".into()), &["id".into()], &[Some("1".into())]).await.unwrap_err();
-        assert!(error.contains("TRIGGER 权限"), "{error}");
+        assert!(error.contains("实际影响 2 行"), "{error}");
         conn.execute(format!("DROP USER '{restricted_name}'@'%'").as_str()).await.unwrap();
         let error = super::mysql_update_cell(&config, password, &db, "data", "value", Some("changed".into()), &["id".into()], &[Some("1".into())]).await.unwrap_err();
         assert!(error.contains("实际影响 2 行"), "{error}");
@@ -4163,22 +4170,26 @@ async fn duck_tables_meta(
     use super::duckdb::{get_or_open_pub, run_query_sync_pub};
     let lib_path = super::duckdb::get_duck_lib_path_pub(registry).await?;
     let conn = get_or_open_pub(id, config, duck_pool, &lib_path).await?;
-    let s_esc = schema.replace('\'', "''");
+    let (catalog_name, schema_name) = schema.split_once('\u{1f}')
+        .map(|(catalog, schema)| (catalog, schema))
+        .unwrap_or((if schema.is_empty() { "memory" } else { schema }, "main"));
+    let c_esc = catalog_name.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
 
     // 表：从 duckdb_tables() 取 estimated_size
     let sql_tables = format!(
         "SELECT t.table_name, COALESCE(dt.estimated_size, 0), 'BASE TABLE' \
          FROM information_schema.tables t \
-         LEFT JOIN duckdb_tables() dt ON dt.schema_name = t.table_schema AND dt.table_name = t.table_name \
-         WHERE t.table_schema = '{}' AND t.table_type = 'BASE TABLE' \
-         ORDER BY t.table_name", s_esc
+         LEFT JOIN duckdb_tables() dt ON dt.database_name = t.table_catalog AND dt.schema_name = t.table_schema AND dt.table_name = t.table_name \
+         WHERE t.table_catalog = '{}' AND t.table_schema = '{}' AND t.table_type = 'BASE TABLE' \
+         ORDER BY t.table_name", c_esc, s_esc
     );
     // 视图
     let sql_views = format!(
         "SELECT table_name, 0, 'VIEW' \
          FROM information_schema.tables \
-         WHERE table_schema = '{}' AND table_type = 'VIEW' \
-         ORDER BY table_name", s_esc
+         WHERE table_catalog = '{}' AND table_schema = '{}' AND table_type = 'VIEW' \
+         ORDER BY table_name", c_esc, s_esc
     );
 
     let conn2 = conn.clone();

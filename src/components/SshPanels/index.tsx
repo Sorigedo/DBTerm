@@ -3,7 +3,6 @@ import FileManagerPanel from './FileManagerPanel'
 import CommandHistoryPanel from './CommandHistoryPanel'
 import SnippetsPanel from './SnippetsPanel'
 import TunnelPanel from './TunnelPanel'
-import RecordingPanel from './RecordingPanel'
 import { useAppStore } from '../../stores/appStore'
 
 interface Props {
@@ -27,7 +26,6 @@ export default function SshSidePanel({ sessionId, initialPath, panelWidth, onRun
       {activeSshPanel === 'history'   && <CommandHistoryPanel {...props} onRunCommand={onRunCommand} />}
       {activeSshPanel === 'snippets'  && <SnippetsPanel {...props} onRunCommand={onRunCommand} />}
       {activeSshPanel === 'tunnel'    && <TunnelPanel {...props} />}
-      {activeSshPanel === 'recording' && <RecordingPanel {...props} />}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildIndexSql,
   checkTableSql,
   dialectFamily,
   MIGRATABLE_DB_TYPES,
@@ -88,4 +89,11 @@ test('capability helpers encode MySQL-family maintenance differences', () => {
 
 test('sqlStr escapes SQL string literals', () => {
   assert.equal(sqlStr("O'Reilly"), "'O''Reilly'")
+})
+
+test('Oracle index lookup preserves quoted mixed-case owner and table names', () => {
+  assert.equal(buildIndexSql('oracle', 'AppOwner', 'OrderItems'),
+    "SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME, ic.COLUMN_POSITION " +
+    "FROM ALL_INDEXES i JOIN ALL_IND_COLUMNS ic ON i.INDEX_NAME=ic.INDEX_NAME AND i.OWNER=ic.INDEX_OWNER " +
+    "WHERE i.TABLE_OWNER='AppOwner' AND i.TABLE_NAME='OrderItems' ORDER BY i.INDEX_NAME, ic.COLUMN_POSITION")
 })

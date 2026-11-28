@@ -16,7 +16,9 @@ import { onConnectionsChanged, openNewAppWindow, takeAdoptedTab, takeAdoptPayloa
 import { publishWindowRect, removeWindowRect } from './utils/windowRegistry'
 import { markAdopt, setAdoptSnapshot } from './utils/adopt'
 import { flushQueryStorePersistence, useQueryStore } from './stores/queryStore'
+import { flushQueryHistoryPersistence } from './stores/queryHistoryStore'
 import { attachGlobalWheelScroll } from './utils/wheelScroll'
+import { attachScopedSelectAll } from './utils/scopedSelectAll'
 
 const ConnectionForm = lazy(() => import('./components/ConnectionForm'))
 
@@ -152,10 +154,14 @@ export default function App() {
   // 多开：其它窗口增删改连接后，本窗口重新加载连接列表
   useEffect(() => onConnectionsChanged(() => { void loadConnections() }), [loadConnections])
   useEffect(() => attachGlobalWheelScroll(), [])
+  useEffect(() => attachScopedSelectAll(), [])
 
-  // 应用退出前立即写入最后一段 SQL 草稿；平时由 queryStore 防抖写入。
+  // 应用退出前立即写入 SQL 草稿和查询历史；平时由对应 store 防抖写入。
   useEffect(() => {
-    const flush = () => flushQueryStorePersistence()
+    const flush = () => {
+      flushQueryStorePersistence()
+      flushQueryHistoryPersistence()
+    }
     window.addEventListener('pagehide', flush)
     window.addEventListener('beforeunload', flush)
     return () => {

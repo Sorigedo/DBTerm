@@ -57,8 +57,8 @@ pub fn use_tcp(config: &ConnConfig) -> bool {
 
 // ── 连接池 ──────────────────────────────────────────────────────────────────
 
-fn pool() -> &'static Mutex<HashMap<String, ([u8; 32], Client)>> {
-    static P: std::sync::OnceLock<Mutex<HashMap<String, ([u8; 32], Client)>>> = std::sync::OnceLock::new();
+fn pool() -> &'static Mutex<HashMap<String, ([u8; 32], Client, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>)>> {
+    static P: std::sync::OnceLock<Mutex<HashMap<String, ([u8; 32], Client, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>)>>> = std::sync::OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -71,30 +71,40 @@ async fn get_or_connect(config: &ConnConfig, password: Option<&str>) -> Result<C
     let build_lock = super::query::pool_build_lock(&config.id).await;
     let _building = build_lock.lock().await;
     // 先查池（clone 廉价，共享底层 TCP channel）
+    let mut stale_tunnel = false;
     if let Ok(m) = pool().lock() {
-        if let Some((cached_identity, c)) = m.get(&config.id) {
-            if cached_identity == &identity { return Ok(c.clone()); }
+        if let Some((cached_identity, c, tunnel)) = m.get(&config.id) {
+            if tunnel.as_ref().is_some_and(|t| !t.is_alive()) {
+                stale_tunnel = true;
+            } else if cached_identity == &identity {
+                return Ok(c.clone());
+            }
         }
     }
+    if stale_tunnel { invalidate(&config.id); }
     // 建新连接
-    let client = do_connect(config, password).await?;
+    let (client, tunnel) = do_connect(config, password).await?;
     if let Ok(mut m) = pool().lock() {
-        m.insert(config.id.clone(), (identity, client.clone()));
+        m.insert(config.id.clone(), (identity, client.clone(), tunnel));
     }
     Ok(client)
 }
 
-async fn do_connect(config: &ConnConfig, password: Option<&str>) -> Result<Client, String> {
+async fn do_connect(config: &ConnConfig, password: Option<&str>) -> Result<(Client, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>), String> {
+    super::clickhouse::validate_transport_config(config)?;
     let host = config.host.as_deref().filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
     let port = config.port.unwrap_or(9000);
+    let tunnel = super::clickhouse::open_tunnel(config, port).await?;
+    let (host, port) = tunnel.as_ref().map(|t| ("127.0.0.1", t.local_port)).unwrap_or((host, port));
     let opts = ClientOptions {
         username: config.username.as_deref().filter(|s| !s.is_empty()).unwrap_or("default").to_string(),
         password: password.unwrap_or("").to_string(),
         default_database: config.database.as_deref().unwrap_or("").to_string(),
         tcp_nodelay: true,
     };
-    Client::connect(format!("{host}:{port}"), opts).await
-        .map_err(|e| format!("ClickHouse TCP 连接失败（{host}:{port}）：{e}"))
+    let client = Client::connect(format!("{host}:{port}"), opts).await
+        .map_err(|e| format!("ClickHouse TCP 连接失败（{host}:{port}）：{e}"))?;
+    Ok((client, tunnel))
 }
 
 /// 带自动重连：第一次失败时驱逐旧连接再重试一次

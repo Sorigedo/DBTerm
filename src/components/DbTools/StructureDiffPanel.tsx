@@ -102,7 +102,7 @@ function ColumnDefinitionDetails({ definition }: { definition?: string | null })
 
 export default function StructureDiffPanel({ connectionId, schema, table, onClose }: Props) {
   const connections = useAppStore(s => s.connections)
-  const dbConns = connections.filter(c => c.type !== 'ssh')
+  const dbConns = connections.filter(c => ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(c.type))
   const [mode, setMode] = useState<'table' | 'schema'>(table ? 'table' : 'schema')
 
   // 源表 (src)

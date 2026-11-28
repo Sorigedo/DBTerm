@@ -121,7 +121,7 @@ export function makeNewConnSubmenu(groupId?: string): MenuItem[] {
 
 export const NEW_CONN_SUBMENU: MenuItem[] = makeNewConnSubmenu()
 
-export default function ConnectionItem({ conn, isActive, onDragStart: onDragStartProp, treeExpanded, isConnected, isConnecting, hasConnError, onToggleTree, onDisconnect, onSelect }: {
+export default function ConnectionItem({ conn, isActive, onDragStart: onDragStartProp, treeExpanded, isConnected, isConnecting, hasConnError, onToggleTree, onDisconnect, onSelect, selected, onContextSelect, onExport }: {
   conn: ConnConfig
   isActive: boolean
   onDragStart?: (connId: string, label: string, x: number, y: number) => void
@@ -131,7 +131,10 @@ export default function ConnectionItem({ conn, isActive, onDragStart: onDragStar
   hasConnError?: boolean
   onToggleTree?: () => void
   onDisconnect?: () => void
-  onSelect?: () => void
+  onSelect?: (additive: boolean) => void
+  selected?: boolean
+  onContextSelect?: () => void
+  onExport?: () => void
 }) {
   const { openTab, setActiveTab, openQueryTab, openEditConn, duplicateConnection, deleteConnection, loadConnections, saveConnection, tabs, closeTab } = useAppStore()
   const { groups, connGroupMap, moveToGroup, addGroup } = useGroupStore()
@@ -347,6 +350,7 @@ export default function ConnectionItem({ conn, isActive, onDragStart: onDragStar
         { label: undefined } as MenuItem,
       ] : []),
 
+      ...(onExport ? [{ label: '导出所选连接配置', icon: <FileOutput size={13} />, onClick: onExport }] : []),
       // ── 新建 / 删除 ───────────────────────────
       { label: '新建连接', icon: <Plus size={13} />, submenu: NEW_CONN_SUBMENU },
       { label: undefined },
@@ -378,10 +382,12 @@ export default function ConnectionItem({ conn, isActive, onDragStart: onDragStar
   return (
     <>
       <div
-        className={`conn-item${isActive ? ' active' : ''}`}
+        className={`conn-item${isActive ? ' active' : ''}${selected ? ' conn-item--selected' : ''}`}
+        aria-selected={selected}
+        data-connection-id={conn.id}
         data-kind={isSSH ? 'terminal' : 'db'}
         onMouseDown={e => {
-          if (e.button !== 0 || !onDragStartProp) return
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || !onDragStartProp) return
           e.preventDefault()  // 阻止文字选中
           const sx = e.clientX, sy = e.clientY
           isDragRef.current = false
@@ -402,15 +408,17 @@ export default function ConnectionItem({ conn, isActive, onDragStart: onDragStar
           document.addEventListener('mousemove', onMove)
           document.addEventListener('mouseup', onUp)
         }}
-        onClick={() => {
+        onClick={e => {
           if (isDragRef.current) { isDragRef.current = false; return }
           if (filterOpen) return  // schema filter 开着时忽略，防止事件穿透关闭 popup
-          onSelect?.()            // 记录当前点击的会话（供顶部按钮按类型切换）
+          onSelect?.(e.metaKey || e.ctrlKey)
+          if (e.metaKey || e.ctrlKey) return
           // ── DB 专用：已连接时单击名称 = 收缩/展开树 ──────────────
           if (!isSSH && isOpen) onToggleTree?.()
           // SSH：单击名称不触发任何操作（逻辑已完成，不改动）
         }}
-        onDoubleClick={() => {
+        onDoubleClick={e => {
+          if (e.metaKey || e.ctrlKey) return
           // ── SSH/本地终端专用逻辑（与数据库完全隔离）─────────────
           if (isSSH) {
             // 每次双击都新建一个独立终端标签页（支持多开）
@@ -423,7 +431,7 @@ export default function ConnectionItem({ conn, isActive, onDragStart: onDragStar
           if (!isOpen) onToggleTree?.()
           // 已连接时：两次 onClick 已触发两次 toggle（互消），此处无需操作
         }}
-        onContextMenu={e => { e.preventDefault(); e.stopPropagation(); setMenu({ x: e.clientX, y: e.clientY }) }}
+        onContextMenu={e => { e.preventDefault(); e.stopPropagation(); onContextSelect?.(); setMenu({ x: e.clientX, y: e.clientY }) }}
       >
         {!isSSH ? (
           <button

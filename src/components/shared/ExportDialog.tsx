@@ -5,6 +5,10 @@ import type { ConnConfig } from '../../types'
 
 interface Props {
   connections: ConnConfig[]
+  groups?: { id: string; name: string }[]
+  connGroupMap?: Record<string, string>
+  initialGroupId?: string | null
+  initialConnectionIds?: string[] | null
   onClose: () => void
 }
 
@@ -15,8 +19,11 @@ const TYPE_LABEL: Record<string, string> = {
   clickHouse: 'ClickHouse',
 }
 
-export default function ExportDialog({ connections, onClose }: Props) {
-  const [selected, setSelected] = useState<Set<string>>(new Set(connections.map(c => c.id)))
+export default function ExportDialog({ connections, groups = [], connGroupMap = {}, initialGroupId = null, initialConnectionIds = null, onClose }: Props) {
+  const initialConnections = initialGroupId ? connections.filter(c => connGroupMap[c.id] === initialGroupId) : initialConnectionIds ? connections.filter(c => initialConnectionIds.includes(c.id)) : connections
+  const visibleConnections = initialGroupId ? initialConnections : connections
+  const [selected, setSelected] = useState<Set<string>>(new Set(initialConnections.map(c => c.id)))
+  const [includeGroups, setIncludeGroups] = useState(true)
   const [filename, setFilename] = useState(`dbterm-connections-${new Date().toISOString().slice(0, 10)}`)
   const [exporting, setExporting] = useState(false)
   const [error, setError] = useState('')
@@ -29,8 +36,8 @@ export default function ExportDialog({ connections, onClose }: Props) {
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const allChecked = selected.size === connections.length
-  const toggleAll  = () => setSelected(allChecked ? new Set() : new Set(connections.map(c => c.id)))
+  const allChecked = selected.size === visibleConnections.length
+  const toggleAll  = () => setSelected(allChecked ? new Set() : new Set(visibleConnections.map(c => c.id)))
   const toggle = (id: string) => {
     setSelected(prev => {
       const next = new Set(prev)
@@ -45,7 +52,18 @@ export default function ExportDialog({ connections, onClose }: Props) {
     if (selected.size === 0) { setError('请至少选择一个连接'); return }
     const name = filename.trim() || 'dbterm-connections'
     const toExport = connections.filter(c => selected.has(c.id))
-    const data = JSON.stringify({ version: 1, connections: toExport }, null, 2)
+    const selectedGroupIds = [...new Set(toExport.map(c => connGroupMap[c.id]).filter((id): id is string => !!id))]
+    const data = JSON.stringify({
+      version: 1,
+      connections: toExport,
+      ...(includeGroups ? {
+        groups: groups.filter(g => selectedGroupIds.includes(g.id)),
+        connectionGroups: Object.fromEntries(toExport.flatMap(c => {
+          const groupId = connGroupMap[c.id]
+          return groupId && selectedGroupIds.includes(groupId) ? [[c.id, groupId]] : []
+        })),
+      } : {}),
+    }, null, 2)
     setExporting(true)
     setError('')
     try {
@@ -124,6 +142,10 @@ export default function ExportDialog({ connections, onClose }: Props) {
             </div>
 
             {/* 连接选择 */}
+            <label className="export-dlg__row" style={{ gap: 8, cursor: 'pointer' }}>
+              <input type="checkbox" checked={includeGroups} onChange={e => setIncludeGroups(e.target.checked)} />
+              <span>保留所选连接所属的分组</span>
+            </label>
             <div className="export-dlg__row" style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
                 <label className="export-dlg__label" style={{ marginBottom: 0 }}>选择连接</label>
@@ -132,7 +154,7 @@ export default function ExportDialog({ connections, onClose }: Props) {
                 </button>
               </div>
               <div className="export-dlg__list">
-                {connections.map(c => (
+                {visibleConnections.map(c => (
                   <label key={c.id} className="export-dlg__item">
                     <div className={`export-dlg__checkbox${selected.has(c.id) ? ' checked' : ''}`} onClick={() => toggle(c.id)}>
                       {selected.has(c.id) && <Check size={10} strokeWidth={3} />}
@@ -157,7 +179,7 @@ export default function ExportDialog({ connections, onClose }: Props) {
             )}
 
             <div className="cdlg-foot" style={{ marginTop: 12 }}>
-              <span className="export-dlg__count">已选 {selected.size} / {connections.length} 个</span>
+              <span className="export-dlg__count">已选 {selected.size} / {visibleConnections.length} 个</span>
               <button className="cdlg-btn cdlg-btn--cancel" onClick={onClose}>取消</button>
               <button
                 className="cdlg-btn cdlg-btn--ok"

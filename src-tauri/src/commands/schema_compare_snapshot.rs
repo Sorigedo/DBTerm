@@ -256,8 +256,11 @@ mod tests {
         assert!(raw.contains("0xE4BDA0E5A5BDF09F8C8D"));
         assert!(raw.contains("((nullif(`名称`,_utf8mb4'')))"));
         sqlx::query(&format!("ALTER TABLE {} DROP INDEX `uk_name`, ADD UNIQUE KEY `uk_name` (`名称`)", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
-        let mismatch = compare_configs(&cfg, None, &source, &cfg, None, &target).await;
-        assert!(mismatch.err().is_some_and(|e| e.contains("索引、约束或表选项存在差异")));
+        let mismatch = compare_configs(&cfg, None, &source, &cfg, None, &target).await.unwrap();
+        assert_eq!(mismatch.changed_tables.len(), 1);
+        assert!(mismatch.changed_tables[0].diff.table_options.is_some());
+        assert!(mismatch.changed_tables[0].diff.alter_block_reason.as_deref()
+            .is_some_and(|reason| reason.contains("索引、约束或表选项不同")));
         sqlx::query(&format!("ALTER TABLE {} DROP INDEX `uk_name`, ADD UNIQUE KEY `uk_name` ((NULLIF(`名称`,_utf8mb4'')))", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
         sqlx::query(&format!("ALTER TABLE {} MODIFY COLUMN `名称` VARCHAR(64) NOT NULL DEFAULT '你好🌍' COMMENT '目标备注'", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
         let changed = compare_configs(&cfg, None, &source, &cfg, None, &target).await.unwrap();
@@ -343,11 +346,14 @@ mod tests {
         .execute(&mut admin)
         .await
         .unwrap();
-        let index_error = compare_configs(&cfg, None, &a, &cfg, None, &b)
+        let index_diff = compare_configs(&cfg, None, &a, &cfg, None, &b)
             .await
-            .err()
             .unwrap();
-        assert!(index_error.contains("索引、约束或表选项存在差异"));
+        let index_change = index_diff.changed_tables.iter().find(|change| change.table == "two")
+            .expect("新增索引应出现在目标表差异中");
+        assert!(index_change.diff.table_options.is_some());
+        assert!(index_change.diff.alter_block_reason.as_deref()
+            .is_some_and(|reason| reason.contains("索引、约束或表选项不同")));
         sqlx::query(&format!(
             "ALTER TABLE {} DROP KEY idx_v",
             mysql_qualified(&b, "two")
@@ -390,6 +396,7 @@ mod tests {
         assert_eq!(restricted_snapshot.tables.len(), 1);
         assert!(restricted_snapshot.tables.contains_key("one"));
         assert!(recheck(&mut restricted_snapshot, &a).await.is_ok());
+        drop(restricted_snapshot);
         sqlx::query(&format!(
             "GRANT SELECT,TRIGGER ON {}.* TO '{user}'@'127.0.0.1'",
             q_mysql(&a)

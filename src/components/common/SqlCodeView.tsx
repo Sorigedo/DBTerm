@@ -1,6 +1,9 @@
 import { useMemo, useRef } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { EditorView } from '@codemirror/view'
+import { keymap } from '@codemirror/view'
+import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
+import { Prec } from '@codemirror/state'
 import { sql, StandardSQL, MySQL, MariaSQL, PostgreSQL, SQLite, MSSQL } from '@codemirror/lang-sql'
 import type { ConnType } from '../../types'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -68,7 +71,7 @@ const _lightTheme = EditorView.theme({
 }, { dark: false })
 
 export default function SqlCodeView({
-  code, connType, lineNumbers = false, className, style, wrap = false,
+  code, connType, lineNumbers = false, className, style, wrap = false, enableSearch = false, toggleSelectAll = false,
 }: {
   code: string
   connType?: ConnType | string
@@ -77,6 +80,8 @@ export default function SqlCodeView({
   style?: React.CSSProperties
   /** 是否自动换行；默认 false：长行不换行，底部横向滚动（DDL 预览的期望行为） */
   wrap?: boolean
+  enableSearch?: boolean
+  toggleSelectAll?: boolean
 }) {
   const appColorScheme = useSettingsStore((s) => s.appColorScheme)
   const isDark = appColorScheme === 'dark'
@@ -104,7 +109,7 @@ export default function SqlCodeView({
       role: 'textbox',
       'aria-readonly': 'true',
     }),
-    EditorView.domEventHandlers({
+    Prec.highest(EditorView.domEventHandlers({
       mousedown(_event, view) {
         // editable=false 的 CodeMirror 默认不一定进入键盘焦点链，点击后主动聚焦。
         window.setTimeout(() => view.focus(), 0)
@@ -116,7 +121,15 @@ export default function SqlCodeView({
         if (key === 'a') {
           event.preventDefault()
           event.stopPropagation()
-          view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } })
+          const selection = view.state.selection.main
+          const selectedAll = toggleSelectAll && selection.from === 0 && selection.to === view.state.doc.length
+          view.dispatch({ selection: selectedAll ? { anchor: selection.head } : { anchor: 0, head: view.state.doc.length } })
+          return true
+        }
+        if (key === 'f' && enableSearch) {
+          event.preventDefault()
+          event.stopPropagation()
+          openSearchPanel(view)
           return true
         }
         if (key === 'c') {
@@ -132,8 +145,8 @@ export default function SqlCodeView({
         }
         return false
       },
-    }),
-  ], [])
+    })),
+  ], [enableSearch, toggleSelectAll])
 
   return (
     <div ref={wrapRef} style={{ display: 'contents' }}>
@@ -143,9 +156,13 @@ export default function SqlCodeView({
         readOnly
         className={className}
         style={style}
-        extensions={wrap
-          ? [sqlExt, sqlHighlight, interactionExt, EditorView.lineWrapping]
-          : [sqlExt, sqlHighlight, interactionExt]}
+        extensions={[
+          sqlExt,
+          sqlHighlight,
+          ...(enableSearch ? [search(), keymap.of(searchKeymap)] : []),
+          interactionExt,
+          ...(wrap ? [EditorView.lineWrapping] : []),
+        ]}
         theme={isDark ? _darkTheme : _lightTheme}
         basicSetup={{
           lineNumbers,

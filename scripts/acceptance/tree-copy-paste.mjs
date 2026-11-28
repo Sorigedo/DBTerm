@@ -63,6 +63,15 @@ try {
  await page.keyboard.press('Meta+c');
  await page.waitForFunction(()=>window.systemClipboard==='preview_table',null,{timeout:2000});
  assert.equal(await page.evaluate(()=>window.clipboardStore.getState().clipboard.name),'preview_table');
+ // With keyboard focus deliberately left on the sidebar, clicking a list
+ // row must make scoped select-all (and its toggle) work for the complete list.
+ await page.locator('.dbt-schema-row').filter({hasText:'target_db'}).focus();
+ await page.locator('.sb-tr').filter({hasText:'preview_table'}).click();
+ await page.keyboard.press('Meta+a');
+ await page.waitForFunction(()=>document.querySelectorAll('.sb-tr.sel').length===0);
+ assert.equal(await page.evaluate(()=>window.getSelection()?.toString().includes('source_table')),false);
+ await page.keyboard.press('Meta+a');
+ await page.waitForFunction(()=>document.querySelectorAll('.sb-tr.sel').length===1);
  // Hidden keep-alive tabs must not claim the native key event.
  await page.locator('.sb-root').last().locator('.sb-toolbar').click({position:{x:2,y:2}});
  await page.keyboard.press('Meta+v');

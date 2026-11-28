@@ -497,7 +497,16 @@ pub async fn duckdb_query(
     }).await.map_err(|e| format!("线程错误: {e}"))?
 }
 
-/// Schema（catalog）列表
+const DUCK_NAMESPACE_SEP: char = '\u{1f}';
+
+/// Legacy values contain only a catalog and default to main; encoded values retain both levels.
+fn duck_namespace(value: &str) -> (String, String) {
+    value.split_once(DUCK_NAMESPACE_SEP)
+        .map(|(catalog, schema)| (catalog.to_string(), schema.to_string()))
+        .unwrap_or_else(|| (if value.is_empty() { "memory" } else { value }.to_string(), "main".to_string()))
+}
+
+/// Current catalog/schema pairs encoded into the asset-tree namespace argument.
 #[tauri::command]
 pub async fn duckdb_list_schemas(
     id: String,
@@ -512,12 +521,12 @@ pub async fn duckdb_list_schemas(
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard,
-            "SELECT DISTINCT table_catalog FROM information_schema.tables ORDER BY 1", 50)
+            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1", 1000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
     let schemas: Vec<String> = res.rows.into_iter()
         .filter_map(|r| r.into_iter().next().flatten()).collect();
-    if schemas.is_empty() { Ok(vec!["memory".to_string()]) } else { Ok(schemas) }
+    if schemas.is_empty() { Ok(vec!["memory\u{1f}main".to_string()]) } else { Ok(schemas) }
 }
 
 /// 表/视图列表
@@ -532,13 +541,17 @@ pub async fn duckdb_list_tables(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
-    let s_esc = schema.replace('\'', "''");
+    if schema.is_empty() { return Err("DuckDB schema 不能为空".into()); }
+    let (catalog, schema_name) = duck_namespace(&schema);
+    let c_esc = catalog.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
 
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &format!(
             "SELECT table_name, table_type FROM information_schema.tables \
-             WHERE table_catalog = '{}' ORDER BY table_type, table_name", s_esc
+             WHERE table_catalog = '{}' AND table_schema = '{}' \
+             ORDER BY table_type, table_name", c_esc, s_esc
         ), 5000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
@@ -562,15 +575,19 @@ pub async fn duckdb_list_columns(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
+    if schema.is_empty() || table.is_empty() { return Err("DuckDB schema 和表名不能为空".into()); }
     let t_esc = table.replace('\'', "''");
-    let _ = schema; // DuckDB information_schema 不需要 schema 过滤（单 catalog）
+    let (catalog, schema_name) = duck_namespace(&schema);
+    let c_esc = catalog.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
 
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &format!(
             "SELECT column_name, data_type, is_nullable, column_default \
-             FROM information_schema.columns WHERE table_name = '{}' \
-             ORDER BY ordinal_position", t_esc
+             FROM information_schema.columns WHERE table_catalog = '{}' \
+               AND table_schema = '{}' AND table_name = '{}' \
+             ORDER BY ordinal_position", c_esc, s_esc, t_esc
         ), 1000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
@@ -785,6 +802,8 @@ pub async fn duckdb_set_pragma(
 #[tauri::command]
 pub async fn duckdb_summarize(
     id: String,
+    catalog: String,
+    schema: String,
     table_name: String,
     storage: State<'_, StorageState>,
     pool: State<'_, DuckPool>,
@@ -793,11 +812,29 @@ pub async fn duckdb_summarize(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
+    let catalog_names = {
+        let conn = Arc::clone(&conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.blocking_lock();
+            run_query_sync(&guard, "SELECT database_name FROM duckdb_databases()", 1000)
+        }).await.map_err(|e| format!("线程错误: {e}"))??.rows.into_iter()
+            .filter_map(|r| r.into_iter().next().flatten()).collect::<Vec<_>>()
+    };
+    let catalog = if catalog.is_empty() {
+        let conn_for_name = Arc::clone(&conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn_for_name.blocking_lock();
+            run_query_sync(&guard, "SELECT current_database()", 1)
+        }).await.map_err(|e| format!("线程错误: {e}"))??.rows.into_iter()
+            .next().and_then(|row| row.into_iter().next().flatten()).unwrap_or_default()
+    } else { catalog };
+    let _ = selected_catalog_sql(&catalog, &catalog_names)?;
     if table_name.trim().is_empty() { return Err("表名不能为空".to_string()); }
-    // 标识符转义：按 . 切分 schema.table，各段用双引号包裹并转义内部双引号，杜绝注入
+    // Catalog is explicitly selected and schema/table are separately quoted identifiers.
     let q_id = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let quoted: String = table_name.split('.').map(|p| q_id(p)).collect::<Vec<_>>().join(".");
-    let sql = format!("SUMMARIZE {quoted}");
+    let schema = if schema.is_empty() { "main".to_string() } else { schema };
+    let schema_name = if schema.is_empty() { "main" } else { &schema };
+    let sql = format!("SUMMARIZE {}.{}.{}", q_id(&catalog), q_id(schema_name), q_id(table_name.trim()));
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 200)
@@ -905,11 +942,20 @@ pub(crate) fn select_catalog_on_connection(state: &DuckConnState, catalog: &str)
     run_query_sync(state, &command, 0).map(|_| ())
 }
 
+fn select_namespace_on_connection(state: &DuckConnState, namespace: &str) -> Result<(), String> {
+    if let Some((catalog, schema)) = namespace.split_once(DUCK_NAMESPACE_SEP) {
+        select_catalog_on_connection(state, catalog)?;
+        run_query_sync(state, &format!("USE \"{}\".\"{}\"", catalog.replace('"', "\"\""), schema.replace('"', "\"\"")), 0).map(|_| ())
+    } else {
+        select_catalog_on_connection(state, namespace)
+    }
+}
+
 /// 事务专用连接在 BEGIN 前设置目标，之后不与普通查询共享。
 pub async fn select_retained_catalog(conn: Arc<Mutex<DuckConnState>>, catalog: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        select_catalog_on_connection(&guard, &catalog)
+        select_namespace_on_connection(&guard, &catalog)
     }).await.map_err(|e| format!("线程错误: {e}"))?
 }
 
@@ -938,7 +984,9 @@ async fn execute_retained_target_inner(
 
     let handle = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        if let Some(catalog) = catalog { select_catalog_on_connection(&guard, &catalog)?; }
+        if let Some(namespace) = catalog {
+            select_namespace_on_connection(&guard, &namespace)?;
+        }
         run_query_sync(&guard, &sql, 0)
     });
 
@@ -965,12 +1013,12 @@ pub async fn dispatch_duck_schemas(
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard,
-            "SELECT DISTINCT table_catalog FROM information_schema.tables ORDER BY 1", 50)
+            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1", 1000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
     let schemas: Vec<String> = res.rows.into_iter()
         .filter_map(|r| r.into_iter().next().flatten()).collect();
-    if schemas.is_empty() { Ok(vec!["memory".to_string()]) } else { Ok(schemas) }
+    if schemas.is_empty() { Ok(vec![format!("memory{DUCK_NAMESPACE_SEP}main")]) } else { Ok(schemas) }
 }
 
 pub async fn dispatch_duck_tables(
@@ -982,12 +1030,16 @@ pub async fn dispatch_duck_tables(
 ) -> Result<Vec<TableInfo>, String> {
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
-    let s_esc = schema.replace('\'', "''");
+    if schema.is_empty() { return Err("DuckDB schema 不能为空".into()); }
+    let (catalog, schema_name) = duck_namespace(schema);
+    let c_esc = catalog.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &format!(
             "SELECT table_name, table_type FROM information_schema.tables \
-             WHERE table_catalog = '{}' ORDER BY table_type, table_name", s_esc
+             WHERE table_catalog = '{}' AND table_schema = '{}' \
+             ORDER BY table_type, table_name", c_esc, s_esc
         ), 5000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
@@ -1756,18 +1808,24 @@ pub async fn duckdb_drop_secret(
 pub async fn dispatch_duck_columns(
     id: &str,
     config: &ConnConfig,
+    schema: &str,
     table: &str,
     pool: &DuckPool,
     registry: &DriverRegistry,
 ) -> Result<Vec<crate::models::ColumnInfo>, String> {
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
+    if table.is_empty() { return Err("DuckDB 表名不能为空".into()); }
+    let (catalog, schema_name) = duck_namespace(schema);
+    let c_esc = catalog.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
     let t_esc = table.replace('\'', "''");
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &format!(
             "SELECT column_name, data_type, is_nullable, column_default \
-             FROM information_schema.columns WHERE table_name = '{}' ORDER BY ordinal_position", t_esc
+             FROM information_schema.columns WHERE table_catalog = '{}' \
+               AND table_schema = '{}' AND table_name = '{}' ORDER BY ordinal_position", c_esc, s_esc, t_esc
         ), 1000)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
@@ -1795,28 +1853,27 @@ pub async fn dispatch_duck_ddl(
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
 
+    if table.is_empty() { return Err("DuckDB 表名不能为空".into()); }
     let t_esc = table.replace('\'', "''");
-    let s_esc = if schema.is_empty() { "main".to_string() } else { schema.replace('\'', "''") };
+    let (catalog, schema_name) = duck_namespace(schema);
+    let c_esc = catalog.replace('\'', "''");
+    let s_esc = schema_name.replace('\'', "''");
     let table_sql = format!(
-        "SELECT sql FROM duckdb_tables() WHERE table_name = '{t_esc}' AND schema_name = '{s_esc}' LIMIT 1"
+        "SELECT sql FROM duckdb_tables() WHERE database_name = '{c_esc}' AND table_name = '{t_esc}' AND schema_name = '{s_esc}' LIMIT 1"
     );
     let view_sql = format!(
-        "SELECT sql FROM duckdb_views() WHERE view_name = '{t_esc}' AND schema_name = '{s_esc}' LIMIT 1"
+        "SELECT sql FROM duckdb_views() WHERE database_name = '{c_esc}' AND view_name = '{t_esc}' AND schema_name = '{s_esc}' LIMIT 1"
     );
 
     let ddl = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        let from_table = run_query_sync(&guard, &table_sql, 1)
-            .ok()
-            .and_then(|r| r.rows.into_iter().next())
-            .and_then(|row| row.into_iter().next().flatten());
+        let from_table = run_query_sync(&guard, &table_sql, 1)?
+            .rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
         if let Some(sql) = from_table {
             return Ok(sql);
         }
-        run_query_sync(&guard, &view_sql, 1)
-            .ok()
-            .and_then(|r| r.rows.into_iter().next())
-            .and_then(|row| row.into_iter().next().flatten())
+        run_query_sync(&guard, &view_sql, 1)?
+            .rows.into_iter().next().and_then(|row| row.into_iter().next().flatten())
             .ok_or_else(|| format!("未找到表或视图: {t_esc}"))
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
@@ -2111,6 +2168,51 @@ mod memory_tests {
         run("ROLLBACK").await.unwrap();
         assert_eq!(run("SELECT count(*) FROM pending").await.unwrap().rows[0][0].as_deref(), Some("0"), "wizard must not commit the other session's pending data");
         assert_eq!(run("SELECT count(*) FROM information_schema.columns WHERE table_name='atomic_batch' AND column_name='extra'").await.unwrap().rows[0][0].as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
+    async fn attached_catalog_metadata_keeps_same_named_main_schema_tables_separate() {
+        use super::*;
+        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").unwrap();
+        let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
+        let mut config = connection_config();
+        config.file_path = Some(":memory:".into());
+        let handle = get_or_open_pub("catalog-metadata", &config, &pool, &library).await.unwrap();
+        let run = |sql: &str| execute_retained(Arc::clone(&handle), sql.to_string(), None);
+        run("CREATE TABLE main.shared_name(local_value INTEGER)").await.unwrap();
+        run("ATTACH ':memory:' AS alpha").await.unwrap();
+        run("ATTACH ':memory:' AS beta").await.unwrap();
+        run("CREATE TABLE alpha.main.shared_name(alpha_value VARCHAR)").await.unwrap();
+        run("CREATE TABLE beta.main.shared_name(beta_value BOOLEAN)").await.unwrap();
+
+        let result = run("SELECT table_catalog, table_schema, column_name FROM information_schema.columns WHERE table_name='shared_name' ORDER BY table_catalog, column_name").await.unwrap();
+        assert_eq!(result.rows.len(), 3);
+        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("memory") && r[2].as_deref() == Some("local_value")));
+        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("alpha") && r[2].as_deref() == Some("alpha_value")));
+        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("beta") && r[2].as_deref() == Some("beta_value")));
+
+        for catalog in ["memory", "alpha", "beta"] {
+            let sql = format!("SELECT column_name FROM information_schema.columns WHERE table_catalog='{catalog}' AND table_schema='main' AND table_name='shared_name'");
+            let columns = run(&sql).await.unwrap();
+            assert_eq!(columns.rows.len(), 1, "catalog {catalog} must return only its own object");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
+    async fn retained_transaction_accepts_encoded_catalog_and_schema() {
+        use super::*;
+        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").unwrap();
+        let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
+        let mut config = connection_config();
+        config.file_path = Some(":memory:".into());
+        let handle = get_or_open_pub("transaction-namespace", &config, &pool, &library).await.unwrap();
+        execute_retained(Arc::clone(&handle), "CREATE SCHEMA \"custom schema\"; CREATE TABLE \"custom schema\".items(id INTEGER)".into(), None).await.unwrap();
+        select_retained_catalog(Arc::clone(&handle), "memory\u{1f}custom schema".into()).await.unwrap();
+        execute_retained(Arc::clone(&handle), "BEGIN; INSERT INTO items VALUES (7); ROLLBACK".into(), None).await.unwrap();
+        let result = execute_retained(Arc::clone(&handle), "SELECT count(*) FROM items".into(), None).await.unwrap();
+        assert_eq!(result.rows[0][0].as_deref(), Some("0"));
     }
 
     #[test]

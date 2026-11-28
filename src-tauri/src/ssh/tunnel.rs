@@ -4,10 +4,15 @@
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use russh::client;
 use super::{SshHandler, SshTunnel};
 
 type SharedHandle = Arc<client::Handle<SshHandler>>;
+
+#[cfg(test)]
+#[path = "tunnel_lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 /// 本地端口转发：listen bind_ip:bind_port → 服务器侧 target_ip:target_port
 pub async fn run_local_forward(handle: SharedHandle, t: SshTunnel) {
@@ -21,12 +26,19 @@ pub async fn run_local_forward(handle: SharedHandle, t: SshTunnel) {
         Err(e) => { log::warn!("隧道 {} 绑定 {bind}:{} 失败: {e}", t.name, t.bind_port); return }
     };
     log::info!("本地隧道 {} 监听 {bind}:{}", t.name, t.bind_port);
+    // The listener owns every accepted forward; dropping it must not detach
+    // sockets/SSH handle clones. Reap completed tasks while accepting new ones.
+    let mut connections = JoinSet::new();
     loop {
-        let Ok((mut tcp, peer)) = listener.accept().await else { break };
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let Ok((mut tcp, peer)) = accepted else { break };
         let handle = handle.clone();
         let target_ip = t.target_ip.clone();
         let target_port = t.target_port;
-        tokio::spawn(async move {
+        connections.spawn(async move {
             match handle.channel_open_direct_tcpip(
                 target_ip, target_port as u32,
                 peer.ip().to_string(), peer.port() as u32,
@@ -53,10 +65,15 @@ pub async fn run_dynamic_forward(handle: SharedHandle, t: SshTunnel) {
         Err(e) => { log::warn!("SOCKS5 隧道 {} 绑定 {bind}:{} 失败: {e}", t.name, t.bind_port); return }
     };
     log::info!("SOCKS5 动态隧道 {} 监听 {bind}:{}", t.name, t.bind_port);
+    let mut connections = JoinSet::new();
     loop {
-        let Ok((tcp, peer)) = listener.accept().await else { break };
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+        };
+        let Ok((tcp, peer)) = accepted else { break };
         let handle = handle.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             if let Err(e) = serve_socks5(handle, tcp, peer.ip().to_string(), peer.port()).await {
                 log::debug!("SOCKS5 会话结束: {e}");
             }

@@ -1,6 +1,6 @@
 {
   "name": "dbterm",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "private": true,
   "type": "module",
   "scripts": {
@@ -34,6 +34,7 @@
     "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^12.11.1",
+    "fflate": "^0.8.1",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
@@ -46,6 +47,7 @@
     "sql-formatter": "^15.8.1",
     "trzsz": "^1.1.6",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "yaml": "^2.9.1",
     "zustand": "^4.5.4"
   },
   "devDependencies": {

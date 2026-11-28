@@ -79,6 +79,8 @@ def main():
             artifact.unlink(missing_ok=True)
         receipt["library_removed"] = not (fixture / "libduckdb.dylib").exists()
         (fixture / "result.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        shutil.rmtree(fixture)
+        receipt["temporary_directory_removed"] = not fixture.exists()
         print(json.dumps(receipt), flush=True)
     if receipt["exit_code"] != 0:
         raise SystemExit(1)

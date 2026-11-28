@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { markBatchCancelledFrom, markBatchSkippedFrom } from './queryBatchCancel.ts'
+import { markBatchCancelledFrom, markBatchSkippedFrom, updateBatchItem } from './queryBatchCancel.ts'
+
+test('single statement update preserves batch array identity', () => {
+  const rows = [{ result: null, error: '' }, { result: null, error: '' }]
+  const updated = updateBatchItem(rows, 1, item => ({ ...item, error: 'failed' }))
+  assert.equal(updated, rows)
+  assert.equal(rows[1].error, 'failed')
+  assert.equal(rows[0].error, '')
+})
 
 test('batch cancel marks current and queued statements without changing completed statements', () => {
   const rows = markBatchCancelledFrom([

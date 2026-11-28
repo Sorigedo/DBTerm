@@ -2,7 +2,7 @@ import { useState, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import {
   FolderOpen, BookOpen, BarChart2, Scissors, GitBranch,
-  Video, Radio, Zap, MoreHorizontal,
+  Radio, Zap, Wrench, Power, RefreshCw, SquareSplitHorizontal, SquareSplitVertical,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
@@ -17,16 +17,22 @@ const PANELS: { panel: SshPanelType; label: string; Icon: LucideIcon; shortcutId
   { panel: 'perf',      label: '性能面板', Icon: BarChart2,  shortcutId: 'sshPerf'    },
   { panel: 'snippets',  label: '命令片段', Icon: Scissors },
   { panel: 'tunnel',    label: '端口转发', Icon: GitBranch },
-  { panel: 'recording', label: '会话录制', Icon: Video },
 ]
 
 interface Props {
   isLocalTerm: boolean
   onQuickConn?: () => void
   shortcutsEnabled?: boolean
+  disconnected?: boolean
+  onDisconnect?: () => void
+  onReconnect?: () => void
+  splitControls?: {
+    activeDirection: 'h' | 'v' | null
+    onToggle: (direction: 'h' | 'v') => void
+  }
 }
 
-export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnabled = true }: Props) {
+export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnabled = true, disconnected = false, onDisconnect, onReconnect, splitControls }: Props) {
   const activeSshPanel   = useAppStore(s => s.activeSshPanel)
   const toggleSshPanel   = useAppStore(s => s.toggleSshPanel)
   const broadcastMode    = useAppStore(s => s.broadcastMode)
@@ -36,17 +42,9 @@ export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnable
   const btnRef = useRef<HTMLButtonElement>(null)
 
   const panels = isLocalTerm ? PANELS.filter(p => p.panel === 'history') : PANELS
-  const quickPanels = isLocalTerm
-    ? panels
-    : PANELS.filter(p => p.panel === 'files' || p.panel === 'history' || p.panel === 'perf')
-  const quickPanelIds = new Set(quickPanels.map(p => p.panel))
-  const menuPanels = panels.filter(p => !quickPanelIds.has(p.panel))
-  const hasMenu = menuPanels.length > 0 || !isLocalTerm
+  const menuPanels = panels
+  const hasMenu = menuPanels.length > 0
   const shortcutText = (id?: string) => id ? displayShortcutStr(shortcuts[id] ?? DEFAULT_SHORTCUTS[id] ?? '') : ''
-  const tooltip = (label: string, id?: string) => {
-    const key = shortcutText(id)
-    return key ? `${label} ${key}` : label
-  }
 
   useShortcuts('global', {
     sshFiles: () => { if (!isLocalTerm) toggleSshPanel('files') },
@@ -61,28 +59,18 @@ export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnable
 
   return (
     <>
-      <div className="ssh-actions__quick">
-        {quickPanels.map(({ panel, label, Icon, shortcutId }) => (
-          <button
-            key={panel}
-            className={`ssh-action-btn${activeSshPanel === panel ? ' active' : ''}`}
-            onClick={() => toggleSshPanel(panel)}
-            data-tooltip={tooltip(label, shortcutId)}
-            data-shortcut={shortcutText(shortcutId)}
-          >
-            <Icon size={13} strokeWidth={1.8} />
-          </button>
-        ))}
-      </div>
       {hasMenu && (
         <button
           ref={btnRef}
-          className={`ssh-action-btn${open ? ' active' : ''}`}
+          className={`ssh-action-btn ssh-action-btn--menu${open ? ' active' : ''}`}
           onClick={() => setOpen(v => !v)}
-          data-tooltip="SSH 工具"
+          aria-label={isLocalTerm ? '终端工具' : 'SSH 工具'}
+          data-tip={isLocalTerm ? '终端工具' : 'SSH 工具'}
+          aria-haspopup="menu"
+          aria-expanded={open}
           style={{ border: 'none', cursor: 'pointer' }}
         >
-          <MoreHorizontal size={14} strokeWidth={1.8} />
+          <Wrench size={14} strokeWidth={1.8} />
         </button>
       )}
 
@@ -90,6 +78,19 @@ export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnable
         <>
           <div className="ssh-menu__mask" onClick={() => setOpen(false)} />
           <div className="ssh-menu" style={{ position: 'fixed', zIndex: 1000, ...pos() }}>
+            {splitControls && <>
+              {([
+                { direction: 'h', label: '左右分屏', Icon: SquareSplitHorizontal },
+                { direction: 'v', label: '上下分屏', Icon: SquareSplitVertical },
+              ] as const).map(({ direction, label, Icon }) => (
+                <button key={direction} className={'ssh-menu__item' + (splitControls.activeDirection === direction ? ' active' : '')}
+                  onClick={() => { splitControls.onToggle(direction); setOpen(false) }}>
+                  <Icon size={13} strokeWidth={1.8} />
+                  <span>{splitControls.activeDirection === direction ? '取消' + label : label}</span>
+                </button>
+              ))}
+              <div className="ssh-menu__sep" />
+            </>}
             {menuPanels.map(({ panel, label, Icon, shortcutId }) => (
               <button
                 key={panel}
@@ -123,6 +124,17 @@ export default function SshToolsMenu({ isLocalTerm, onQuickConn, shortcutsEnable
                 )}
               </>
             )}
+            {(disconnected ? onReconnect : onDisconnect) && <>
+              <div className="ssh-menu__sep" />
+              <button className="ssh-menu__item" onClick={() => {
+                setOpen(false)
+                if (disconnected) onReconnect?.()
+                else onDisconnect?.()
+              }}>
+                {disconnected ? <RefreshCw size={13} /> : <Power size={13} />}
+                <span>{disconnected ? '重新连接' : isLocalTerm ? '断开终端' : '断开 SSH 连接'}</span>
+              </button>
+            </>}
           </div>
         </>,
         document.body,

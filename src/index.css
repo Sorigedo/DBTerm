@@ -7132,6 +7132,9 @@ body.column-dragging .table-peek__table th:hover { background: var(--surface-2);
 }
 .qh-item {
   display: flex;
+  height: 88px;
+  box-sizing: border-box;
+  overflow: hidden;
   align-items: flex-start;
   border-bottom: 1px solid var(--border-subtle);
   position: relative;
@@ -7427,7 +7430,8 @@ body.column-dragging .table-peek__table th:hover { background: var(--surface-2);
   background: var(--surface);
 }
 .sql-msglog__empty { color: var(--text-muted); }
-.sql-msglog__item { margin-bottom: 12px; }
+.sql-msglog__item { height: 64px; margin-bottom: 0; overflow: hidden; }
+.sql-msglog__line { height: 32px; overflow: auto; scrollbar-width: thin; }
 .sql-msglog__sql { color: var(--text-bright); white-space: pre-wrap; word-break: break-all; }
 .sql-msglog__ok { color: var(--success); white-space: pre-wrap; word-break: break-all; }
 .sql-msglog__err { color: var(--error); white-space: pre-wrap; word-break: break-all; }
@@ -7510,6 +7514,8 @@ body.column-dragging .table-peek__table th:hover { background: var(--surface-2);
   white-space: nowrap;
 }
 .sql-summary__table td { padding: 6px 12px; border-bottom: 1px solid var(--border-subtle); color: var(--text); vertical-align: middle; }
+.sql-summary__table .sql-summary__row { height: 32px; }
+.sql-summary__table .sql-summary__row td { box-sizing: border-box; height: 32px; }
 .sql-summary__table tr:hover td { background: var(--surface-hover); }
 .sql-summary__row--err td { background: rgba(220,38,38,0.03); }
 .sql-summary__row--err:hover td { background: rgba(220,38,38,0.07); }
@@ -9227,17 +9233,21 @@ body.column-dragging .result-th:hover { background: var(--surface); }
   padding: 0 4px;
 }
 .term-search-nav {
+  flex: 0 0 26px;
+  min-width: 26px;
+  min-height: 24px;
   font-size: 14px;
   line-height: 1;
-  color: var(--text-muted);
-  background: none;
-  border: none;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
   cursor: pointer;
-  opacity: 0.7;
+  opacity: 1;
   padding: 2px 4px;
   border-radius: 4px;
 }
-.term-search-nav:hover { opacity: 1; background: var(--surface-hover); }
+.term-search-nav:hover { background: var(--surface-hover); }
+.term-search-nav:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .term-search-close {
   font-size: 16px;
   line-height: 1;
@@ -12052,3 +12062,14 @@ html[data-color-scheme="dark"] {
   .export-dock { right: 12px; bottom: 12px; }
   .export-dock__list { max-height: 42vh; }
 }
+
+/* 会话选择与当前打开的连接分别显示；修饰键多选用于连接配置导出。 */
+.conn-item.conn-item--selected {
+  background: var(--surface-active);
+}
+
+.ssh-action-btn.ssh-action-btn--menu {
+  width: 28px;
+  padding: 0;
+}
+.ssh-action-btn--menu:hover::after { content: none; }

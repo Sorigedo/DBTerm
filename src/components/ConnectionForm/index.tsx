@@ -108,7 +108,7 @@ interface SshExtra {
   tunnels: SshTunnel[]; envVars: SshEnvVar[]
   proxyType: 'none' | 'http' | 'socks5'; proxyHost: string; proxyPort: number
   proxyUsername: string; proxyPassword: string; proxyTimeout: number
-  enableSftp: boolean; sftpSudo: boolean; recordLog: boolean; enableCompression: boolean
+  enableSftp: boolean; sftpSudo: boolean; enableCompression: boolean
   sftpCommand: string; heartbeatInterval: number; connectTimeout: number
   idleTimeoutMinutes: number; hostKeyPolicy: 'tofu' | 'strict' | 'skip'
   encoding: string; terminalType: string; sftpDefaultPath: string; initCommand: string
@@ -130,7 +130,7 @@ const DEFAULT_SSH_EXTRA: SshExtra = {
   tunnels: [], envVars: [],
   proxyType: 'none', proxyHost: '127.0.0.1', proxyPort: 7890,
   proxyUsername: '', proxyPassword: '', proxyTimeout: 5,
-  enableSftp: true, sftpSudo: false, recordLog: false, enableCompression: false,
+  enableSftp: true, sftpSudo: false, enableCompression: false,
   sftpCommand: 'sudo -S /usr/lib/openssh/sftp-server',
   heartbeatInterval: 30, connectTimeout: 30,
   idleTimeoutMinutes: 0, hostKeyPolicy: 'tofu',
@@ -156,7 +156,11 @@ async function pickFile(onPick: (path: string) => void, title = '选择文件') 
 
 function parseExtra(extraJson?: string): SshExtra {
   try {
-    return extraJson ? { ...DEFAULT_SSH_EXTRA, ...JSON.parse(extraJson) } : { ...DEFAULT_SSH_EXTRA }
+    if (!extraJson) return { ...DEFAULT_SSH_EXTRA }
+    const saved = JSON.parse(extraJson) as Record<string, unknown>
+    // 兼容旧连接配置，但不再恢复或继续保存已移除的会话录制开关。
+    delete saved.recordLog
+    return { ...DEFAULT_SSH_EXTRA, ...saved }
   } catch { return { ...DEFAULT_SSH_EXTRA } }
 }
 
@@ -378,6 +382,15 @@ export default function ConnectionForm({ initial, initialType, category, onClose
     setPasswordLoaded(true)
     setPwdEditing(true)
     setTestResult(null)
+  }, [])
+
+  // 点击隐藏的已保存凭据直接进入替换状态；不读取旧密码，也不把空值误当成修改。
+  const startPasswordReplacement = useCallback(() => {
+    setPassword('')
+    setPasswordDirty(false)
+    setPasswordLoaded(true)
+    setPwdEditing(true)
+    setShowPwd(false)
   }, [])
 
   const revealSavedPassword = useCallback(async () => {
@@ -820,6 +833,7 @@ export default function ConnectionForm({ initial, initialType, category, onClose
           pwdEditing={pwdEditing}
           passwordLoaded={passwordLoaded}
           onTogglePwd={revealSavedPassword}
+          onStartPasswordReplacement={startPasswordReplacement}
         />
           {footer}
         </div>
@@ -861,6 +875,7 @@ export default function ConnectionForm({ initial, initialType, category, onClose
           pwdEditing={pwdEditing}
           passwordLoaded={passwordLoaded}
           onTogglePwd={revealSavedPassword}
+          onStartPasswordReplacement={startPasswordReplacement}
           isEdit={isEdit}
           meta={meta}
           sqliteHealth={sqliteHealth}
@@ -905,6 +920,7 @@ interface DbFormProps {
   errors: Record<string, string>
   pwdEditing: boolean
   passwordLoaded: boolean; onTogglePwd: () => void
+  onStartPasswordReplacement: () => void
   isEdit: boolean
   meta: TypeMeta
   sqliteHealth?: SqliteFileHealth | null
@@ -922,7 +938,7 @@ const SSL_MODES: { value: DbExtra['sslMode']; label: string; desc: string }[] = 
 
 // ── URL 双向同步辅助 ──────────────────────────────────────────
 function DbForm({ form, patch, selType, password, setPassword, showPwd,
-  extra, patchExtra, errors, pwdEditing, passwordLoaded, onTogglePwd, isEdit, meta, sqliteHealth, initialTab,
+  extra, patchExtra, errors, pwdEditing, passwordLoaded, onTogglePwd, onStartPasswordReplacement, isEdit, meta, sqliteHealth, initialTab,
   duckReady, duckChecked }: DbFormProps) {
   const [tab, setTab] = useState<DbTab>(initialTab ?? 'general')
   const [showSshPwd, setShowSshPwd] = useState(false)
@@ -1302,7 +1318,8 @@ function DbForm({ form, patch, selType, password, setPassword, showPwd,
                 <div className="dbf-val">
                   {isEdit && !pwdEditing ? (
                     <div className="input-addon">
-                      <input type="password" value="••••••••" readOnly style={{ cursor: 'default' }} />
+                      <input type="password" value="••••••••" readOnly style={{ cursor: 'text' }}
+                        onClick={onStartPasswordReplacement} title="点击输入新密码" />
                       <button className="addon-btn" data-tip="显示已保存密码" onClick={onTogglePwd}><Eye size={14} /></button>
                     </div>
                   ) : (
@@ -1882,6 +1899,7 @@ interface SshFormProps {
   errors: Record<string, string>
   pwdEditing: boolean
   passwordLoaded: boolean; onTogglePwd: () => void
+  onStartPasswordReplacement: () => void
 }
 
 const AUTH_OPTS: { value: SshExtra['authType']; label: string }[] = [
@@ -1892,7 +1910,7 @@ const AUTH_OPTS: { value: SshExtra['authType']; label: string }[] = [
   { value: 'none',     label: '不验证' },
 ]
 
-function SshForm({ form, patch, password, setPassword, showPwd, extra, patchExtra, errors, pwdEditing, passwordLoaded, onTogglePwd }: SshFormProps) {
+function SshForm({ form, patch, password, setPassword, showPwd, extra, patchExtra, errors, pwdEditing, passwordLoaded, onTogglePwd, onStartPasswordReplacement }: SshFormProps) {
   const [tab, setTab] = useState<SshTab>('standard')
   const [showJumpPwd, setShowJumpPwd] = useState(false)
 
@@ -1964,7 +1982,8 @@ function SshForm({ form, patch, password, setPassword, showPwd, extra, patchExtr
                 {!pwdEditing ? (
                   <div className="input-addon">
                     <input type="password" value="••••••••" readOnly
-                      style={{ cursor: 'default', color: 'var(--text-3)' }} />
+                      style={{ cursor: 'text', color: 'var(--text-3)' }}
+                      onClick={onStartPasswordReplacement} title="点击输入新密码" />
                     <button className="addon-btn" onClick={onTogglePwd} data-tip="显示已保存密码">
                       <Eye size={14} />
                     </button>
@@ -1997,7 +2016,8 @@ function SshForm({ form, patch, password, setPassword, showPwd, extra, patchExtr
                 {!pwdEditing ? (
                   <div className="input-addon">
                     <input type="password" value="••••••••" readOnly
-                      style={{ cursor: 'default', color: 'var(--text-3)' }} />
+                      style={{ cursor: 'text', color: 'var(--text-3)' }}
+                      onClick={onStartPasswordReplacement} title="点击输入新口令" />
                     <button className="addon-btn" onClick={onTogglePwd} data-tip="显示已保存密钥口令">
                       <Eye size={14} />
                     </button>
@@ -2308,7 +2328,6 @@ function SshForm({ form, patch, password, setPassword, showPwd, extra, patchExtr
                 {([
                   ['enableSftp',        '启用 SFTP',  '文件管理走 SFTP 协议（推荐）'],
                   ['sftpSudo',          'SFTP-SUDO',  '以 sudo 启动 sftp-server，可管理 root 文件'],
-                  ['recordLog',         '录制日志',    '会话输出落盘到 logs 目录'],
                   ['agentForwarding',   'Agent 转发',  '将本地 SSH Agent 转发到远端，支持免密二次跳转'],
                 ] as [keyof SshExtra, string, string][]).map(([k, l, hint]) => (
                   <label key={k} className="adv-toggle" title={hint}>

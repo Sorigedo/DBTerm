@@ -24,7 +24,7 @@ import { formatDateQuickValue, resolveDateQuickFillKind, type DateQuickFillKind 
 import { planAtomicSave } from './atomicSavePlan'
 import { createSaveLifecycle } from './saveLifecycle'
 import { stageCellUpdate } from './stagedCellUpdates'
-import { projectResultRows, rowRangeSourceIndices } from './resultRowIdentity'
+import { projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
 import { buildRollbackUpdates, requireRollbackScalarType, rollbackScalarLiteral } from './rollbackSql'
 
 interface QueryResult {
@@ -374,16 +374,16 @@ export default function ResultTable({
   const [sortCol, setSortCol] = useState<number>(-1)
   const [sortAsc, setSortAsc] = useState(true)
   // Store source indices for edits and selected rows; display order is independent.
-  const visibleRows = useMemo(() => projectResultRows(result?.rows ?? [], row => {
+  const resultView = useMemo(() => projectResultView(result?.rows ?? [], filterText.trim() ? row => {
     const q = filterText.trim().toLowerCase()
     if (!q) return true
     return filterCol >= 0 ? (row[filterCol] ?? '').toLowerCase().includes(q)
       : row.some(cell => (cell ?? '').toLowerCase().includes(q))
-  }, sortCol >= 0 ? (a, b) => {
+  } : undefined, sortCol >= 0 ? (a, b) => {
     const cmp = compareCellValue(a[sortCol] ?? '', b[sortCol] ?? '')
     return sortAsc ? cmp : -cmp
   } : undefined), [result, filterText, filterCol, sortCol, sortAsc])
-  const filteredRows = useMemo(() => visibleRows.map(item => item.row), [visibleRows])
+  const filteredRows = resultView.rows
   const [showFilter, setShowFilter] = useState(dbResultFilterDefaultOpen) // 过滤栏默认值来自偏好设置，Mod+F 可临时切换
   const [viewMode, setViewMode] = useState<DbResultDefaultView | 'form'>(dbResultDefaultView) // 结果展示形态
   const [viewMenuOpen, setViewMenuOpen] = useState(false) // 展示方式上弹菜单
@@ -527,8 +527,8 @@ export default function ResultTable({
     return () => window.removeEventListener('mousedown', close)
   }, [rowMenu])
   const selectRowRange = useCallback((a: number, b: number) => {
-    setSelectedRows(new Set(rowRangeSourceIndices(visibleRows, a, b).map(String)))
-  }, [visibleRows])
+    setSelectedRows(new Set(viewRangeSourceIndices(resultView, a, b).map(String)))
+  }, [resultView])
   const blurEditorOrInput = () => {
     const ae = document.activeElement as HTMLElement | null
     if (ae && (ae.classList.contains('cm-content') || ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) ae.blur()
@@ -543,7 +543,7 @@ export default function ResultTable({
     blurEditorOrInput()
     cellDragRef.current = true
     setCellSel({ a: { r, v }, f: { r, v } })
-    setFocusedCell({ absRow: visibleRows[r]?.sourceIndex ?? -1, col: colOrderRef.current[v] ?? v })
+    setFocusedCell({ absRow: sourceIndexAt(resultView, r), col: colOrderRef.current[v] ?? v })
     if (selectedRows.size) setSelectedRows(new Set())   // 选单元格清整行选择（互斥）
   }
   function onCellMouseEnter(r: number, v: number) {
@@ -635,6 +635,8 @@ export default function ResultTable({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     setPage(0)
+    cancelCellPreview()
+    setBlobView(null)
     setEditing(null)
     setInsertEditing(null)
     setStagedChanges([])
@@ -985,7 +987,7 @@ export default function ResultTable({
     tableCommit:   () => { if (stagedChanges.length > 0) commitAll() },
     tableRowDetail: () => {
       if (!filteredRows.length) return
-      showForm(Math.max(0, visibleRows.findIndex(item => item.sourceIndex === focusedCell?.absRow)))
+      showForm(Math.max(0, visibleIndexOf(resultView, focusedCell?.absRow ?? -1)))
     },
     tableSetNull: () => {
       if (!focusedCell || !editCtx || !result || saveLifecycle.busy || saveNeedsRefresh) return
@@ -1032,12 +1034,12 @@ export default function ResultTable({
     const start = Math.max(0, Math.floor(gridScrollTop / GRID_ROW_HEIGHT) - GRID_OVERSCAN)
     const end = Math.min(rowCount, start + visibleCount)
     return {
-      rows: visibleRows.slice(start, end).map(({ row, sourceIndex }, i) => ({ row, absRow: sourceIndex, visibleIndex: start + i })),
+      rows: filteredRows.slice(start, end).map((row, i) => ({ row, absRow: sourceIndexAt(resultView, start + i), visibleIndex: start + i })),
       start,
       topPad: start * GRID_ROW_HEIGHT,
       bottomPad: Math.max(0, (rowCount - end) * GRID_ROW_HEIGHT),
     }
-	  }, [visibleRows, filteredRows.length, gridScrollTop, gridViewportH])
+	  }, [resultView, gridScrollTop, gridViewportH])
   const gridTableWidth = 6 + colOrder.reduce((sum, ci) => sum + (colWidths.get(ci) ?? GRID_DEFAULT_COL_WIDTH), 0)
 
   // Mod+A：全选当前结果区所有单元格（仅激活标签响应；编辑器/输入框内不拦）
@@ -1325,8 +1327,8 @@ export default function ResultTable({
     for (const k of selectedRows) { const n = parseInt(k, 10); if (!isNaN(n)) return n }
     return null
   })()
-  const detailRow = detailSourceRow === null ? null : visibleRows.findIndex(item => item.sourceIndex === detailSourceRow)
-  const formSourceIndex = visibleRows[formIdx]?.sourceIndex ?? -1
+  const detailRow = detailSourceRow === null ? null : visibleIndexOf(resultView, detailSourceRow)
+  const formSourceIndex = sourceIndexAt(resultView, formIdx)
 
   return (
     <div className="result-wrap">
@@ -1835,7 +1837,7 @@ export default function ResultTable({
           <div className="cell-ctx-menu__hint">已选 {selectedRows.size} 行</div>
           <button className="cell-ctx-menu__item" onClick={() => {
             const first = selectedRowData().length ? [...selectedRows].map(k => parseInt(k, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b)[0] : null
-            if (first != null) showForm(Math.max(0, visibleRows.findIndex(item => item.sourceIndex === first)))
+            if (first != null) showForm(Math.max(0, visibleIndexOf(resultView, first)))
             setRowMenu(null)
           }}>查看行详情</button>
           <button className="cell-ctx-menu__item" onClick={() => { copyRows(viewMode === 'json' ? 'json' : 'tsv'); setRowMenu(null) }}>

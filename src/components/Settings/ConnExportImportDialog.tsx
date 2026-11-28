@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { Shield, Download, Upload, Eye, EyeOff, X as XIcon, Copy, Check } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
+import { useGroupStore } from '../../stores/groupStore'
 import { toast } from '../../stores/toastStore'
 
 interface Props { onClose: () => void }
@@ -17,6 +18,7 @@ export default function ConnExportImportDialog({ onClose }: Props) {
   const [importData, setImportData] = useState('')
   const [copied, setCopied] = useState(false)
   const { loadConnections } = useAppStore()
+  const { groups, connGroupMap, addGroup, moveToGroup } = useGroupStore()
 
   async function doExport() {
     if (!password) { toast.error('请输入加密口令'); return }
@@ -24,7 +26,11 @@ export default function ConnExportImportDialog({ onClose }: Props) {
     if (password !== password2) { toast.error('两次口令不一致'); return }
     setBusy(true)
     try {
-      const data = await invoke<string>('export_connections_encrypted', { password })
+      const data = await invoke<string>('export_connections_encrypted', {
+        password,
+        groups,
+        connectionGroups: connGroupMap,
+      })
       setExportData(data)
       toast.success('导出成功！请妥善保存加密数据和口令')
     } catch (e) { toast.error(String(e)) }
@@ -36,9 +42,17 @@ export default function ConnExportImportDialog({ onClose }: Props) {
     if (!password) { toast.error('请输入口令'); return }
     setBusy(true)
     try {
-      const count = await invoke<number>('import_connections_encrypted', { data: importData.trim(), password })
+      const result = await invoke<{ count: number; groups: { id: string; name: string }[]; connectionGroups: Record<string, string> }>('import_connections_encrypted', { data: importData.trim(), password })
+      const importedGroupIds = new Map<string, string>()
+      for (const group of result.groups ?? []) {
+        if (group?.id && group?.name) importedGroupIds.set(group.id, addGroup(group.name))
+      }
+      for (const [connectionId, oldGroupId] of Object.entries(result.connectionGroups ?? {})) {
+        const groupId = importedGroupIds.get(oldGroupId)
+        if (groupId) moveToGroup(connectionId, groupId)
+      }
       await loadConnections()
-      toast.success(`已导入 ${count} 条连接`)
+      toast.success(`已导入 ${result.count} 条连接`)
       onClose()
     } catch (e) { toast.error(String(e)) }
     finally { setBusy(false) }
@@ -101,7 +115,7 @@ export default function ConnExportImportDialog({ onClose }: Props) {
           {mode === 'export' ? (
             <>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 14 }}>
-                导出所有连接配置（含保存的密码），以口令加密保护。请妥善保存加密数据和口令，两者缺一不可。
+                导出所有连接配置（含保存的密码），使用 Argon2id 派生密钥并以 AES-256-GCM 加密和校验。请妥善保存加密数据和口令，两者缺一不可。
               </div>
               <div style={{ marginBottom: 10 }}>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>加密口令</div>

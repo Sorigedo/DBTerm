@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'vite';
 const root=fileURLToPath(new URL('../../',import.meta.url));
-const server=await createServer({root,server:{middlewareMode:true}});
+const server=await createServer({root,optimizeDeps:{noDiscovery:true,include:[]},server:{middlewareMode:true}});
 try {
  const {buildAlterSql}=await server.ssrLoadModule('/src/components/DbTools/CreateTableWizard.tsx');
  const original={_id:'v',name:'old',baseType:'NVARCHAR',length:'128',unsigned:false,nullable:true,primaryKey:false,autoIncrement:false,defaultType:'custom',defaultValue:"(N'原值')",comment:''};

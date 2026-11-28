@@ -340,12 +340,12 @@ pub fn respond_ssh_mfa(request_id: String, answers: Option<Vec<String>>) -> Resu
 
 /// 主动断开 SSH 连接
 #[tauri::command]
-pub fn disconnect_ssh(id: String, ssh_state: State<'_, SshState>) -> Result<(), String> {
+pub fn disconnect_ssh(id: String, run_id: Option<String>, ssh_state: State<'_, SshState>) -> Result<(), String> {
     let conn_id = {
         let map = ssh_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let handle = map.get(&id);
+        let handle = map.get(&id).filter(|h| run_id.as_ref().is_none_or(|run| run == &h.run_id));
         if let Some(h) = handle {
             h.tx.send(SshCmd::Disconnect).ok();
         }
@@ -357,6 +357,24 @@ pub fn disconnect_ssh(id: String, ssh_state: State<'_, SshState>) -> Result<(), 
         crate::ssh::sftp::invalidate(&cid);
     }
     Ok(())
+}
+
+/// 删除连接配置时，按配置 ID 断开其全部终端标签会话。
+pub fn disconnect_connection_sessions(conn_id: &str, ssh_state: &SshState) {
+    let mut matched = false;
+    {
+        let map = ssh_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in map.values().filter(|handle| handle.conn_id == conn_id) {
+            let _ = handle.tx.send(SshCmd::Disconnect);
+            matched = true;
+        }
+    }
+    // SFTP 缓存由配置 ID 索引，不依赖是否仍有在线 SSH 标签。
+    if matched {
+        crate::ssh::sftp::invalidate(conn_id);
+    }
 }
 
 /// 查询某 sessionId 的 SSH 会话是否仍存活（标签撕离：新窗口判断能否直接接管）
@@ -1290,16 +1308,47 @@ pub fn parse_ssh_config() -> Result<Vec<SshConfigHost>, String> {
     Ok(hosts)
 }
 
-// ── 连接配置导出/备份（XOR stream cipher using SHA256 keystream） ──
+// ── 连接配置加密导出/备份（Argon2id + AES-256-GCM） ──
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct EncryptedConnectionBackup {
+    version: u8,
+    connections: Vec<serde_json::Value>,
+    groups: Vec<serde_json::Value>,
+    connection_groups: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedConnectionImportResult {
+    count: usize,
+    groups: Vec<serde_json::Value>,
+    connection_groups: serde_json::Map<String, serde_json::Value>,
+}
+
+fn parse_encrypted_backup(plain: &[u8]) -> Result<EncryptedConnectionBackup, String> {
+    let value: serde_json::Value = serde_json::from_slice(plain)
+        .map_err(|_| "口令错误或数据已损坏".to_string())?;
+    if value.is_array() {
+        let connections = serde_json::from_value(value)
+            .map_err(|_| "连接格式错误".to_string())?;
+        return Ok(EncryptedConnectionBackup { connections, ..Default::default() });
+    }
+    serde_json::from_value(value).map_err(|e| format!("连接备份格式错误: {e}"))
+}
 
 /// 导出所有连接配置（含 keychain 密码）为加密 JSON，password 为加密口令
 #[tauri::command]
 pub fn export_connections_encrypted(
     password: String,
+    groups: Option<Vec<serde_json::Value>>,
+    connection_groups: Option<serde_json::Map<String, serde_json::Value>>,
     storage: State<'_, StorageState>,
 ) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
+    use argon2::{Algorithm, Argon2, Params, Version};
 
     let conns = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).load()?;
     // 收集密码
@@ -1312,37 +1361,27 @@ pub fn export_connections_encrypted(
         }
         export_rows.push(row);
     }
-    let plain = serde_json::to_string(&export_rows).map_err(|e| e.to_string())?.into_bytes();
-
-    // 使用 uuid v4 生成真正密码学安全的随机 16 字节 salt
-    let salt: Vec<u8> = uuid::Uuid::new_v4().as_bytes().to_vec();
-
-    // 派生密钥流
-    let key_material: Vec<u8> = {
-        let mut h = Sha256::new();
-        h.update(password.as_bytes());
-        h.update(&salt);
-        h.finalize().to_vec()
+    let backup = EncryptedConnectionBackup {
+        version: 2,
+        connections: export_rows,
+        groups: groups.unwrap_or_default(),
+        connection_groups: connection_groups.unwrap_or_default(),
     };
+    let plain = serde_json::to_vec(&backup).map_err(|e| e.to_string())?;
 
-    // XOR 加密（counter 模式）
-    let mut cipher = Vec::with_capacity(plain.len());
-    let mut buf = key_material.clone();
-    let mut idx = 0usize;
-    for b in &plain {
-        if idx >= buf.len() {
-            let mut h = Sha256::new();
-            h.update(&buf);
-            h.update(&(cipher.len() as u32).to_le_bytes());
-            buf = h.finalize().to_vec();
-            idx = 0;
-        }
-        cipher.push(b ^ buf[idx]);
-        idx += 1;
-    }
-
-    // 最终格式：salt(16B) + cipher
-    let mut out = salt;
+    let salt = uuid::Uuid::new_v4().into_bytes();
+    let nonce = uuid::Uuid::new_v4().as_bytes()[..12].to_vec();
+    let params = Params::new(19_456, 2, 1, Some(32)).map_err(|e| e.to_string())?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon.hash_password_into(password.as_bytes(), &salt, &mut key).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?
+        .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
+        .map_err(|_| "加密连接备份失败".to_string())?;
+    // 版本化格式：魔数(4) + salt(16) + nonce(12) + AES-GCM ciphertext/tag
+    let mut out = b"DBT2".to_vec();
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
     out.extend(cipher);
     Ok(STANDARD.encode(&out))
 }
@@ -1353,45 +1392,46 @@ pub fn import_connections_encrypted(
     data: String,
     password: String,
     storage: State<'_, StorageState>,
-) -> Result<usize, String> {
-    use sha2::{Digest, Sha256};
+) -> Result<EncryptedConnectionImportResult, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
+    use argon2::{Algorithm, Argon2, Params, Version};
 
     let raw = STANDARD.decode(data.trim()).map_err(|e| format!("解码失败: {e}"))?;
-    if raw.len() < 17 { return Err("数据格式错误".to_string()); }
-    let salt = &raw[..16];
-    let cipher = &raw[16..];
-
-    // 派生密钥
-    let key_material: Vec<u8> = {
-        let mut h = Sha256::new();
-        h.update(password.as_bytes());
-        h.update(salt);
-        h.finalize().to_vec()
+    let plain = if raw.starts_with(b"DBT2") {
+        if raw.len() < 4 + 16 + 12 + 16 { return Err("数据格式错误".to_string()); }
+        let salt = &raw[4..20];
+        let nonce = &raw[20..32];
+        let params = Params::new(19_456, 2, 1, Some(32)).map_err(|e| e.to_string())?;
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut key = [0u8; 32];
+        argon.hash_password_into(password.as_bytes(), salt, &mut key).map_err(|e| e.to_string())?;
+        Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?
+            .decrypt(Nonce::from_slice(nonce), &raw[32..])
+            .map_err(|_| "口令错误或数据已损坏".to_string())?
+    } else {
+        // 兼容旧版无认证 XOR 备份，仅用于迁移；新导出永不再生成该格式。
+        use sha2::{Digest, Sha256};
+        if raw.len() < 17 { return Err("数据格式错误".to_string()); }
+        let salt = &raw[..16];
+        let cipher = &raw[16..];
+        let mut h = Sha256::new(); h.update(password.as_bytes()); h.update(salt);
+        let mut buf = h.finalize().to_vec();
+        let mut plain = Vec::with_capacity(cipher.len());
+        for b in cipher {
+            if plain.len() % 32 == 0 && !plain.is_empty() {
+                let mut h = Sha256::new(); h.update(&buf); h.update(&(plain.len() as u32).to_le_bytes()); buf = h.finalize().to_vec();
+            }
+            plain.push(b ^ buf[plain.len() % 32]);
+        }
+        plain
     };
 
-    // XOR 解密
-    let mut plain = Vec::with_capacity(cipher.len());
-    let mut buf = key_material.clone();
-    let mut idx = 0usize;
-    for b in cipher {
-        if idx >= buf.len() {
-            let mut h = Sha256::new();
-            h.update(&buf);
-            h.update(&(plain.len() as u32).to_le_bytes());
-            buf = h.finalize().to_vec();
-            idx = 0;
-        }
-        plain.push(b ^ buf[idx]);
-        idx += 1;
-    }
-
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&plain)
-        .map_err(|_| "口令错误或数据已损坏".to_string())?;
+    let backup = parse_encrypted_backup(&plain)?;
 
     // 第一遍：全部解析完毕才写入，防止 JSON 格式错误导致部分导入留下脏数据
     let mut parsed: Vec<(crate::models::ConnConfig, Option<String>)> = Vec::new();
-    for row in rows {
+    for row in backup.connections {
         let pwd = row.get("_password").and_then(|v| v.as_str()).map(|s| s.to_string());
         let mut config_val = row.clone();
         config_val.as_object_mut().map(|m| m.remove("_password"));
@@ -1408,5 +1448,33 @@ pub fn import_connections_encrypted(
     let storage_guard = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let data_dir = storage_guard.data_dir();
     crate::connection_import::apply(&data_dir, &storage_guard, configs, password_updates)?;
-    Ok(count)
+    Ok(EncryptedConnectionImportResult {
+        count,
+        groups: backup.groups,
+        connection_groups: backup.connection_groups,
+    })
+}
+
+#[cfg(test)]
+mod encrypted_backup_tests {
+    use super::parse_encrypted_backup;
+
+    #[test]
+    fn encrypted_backup_preserves_groups_and_connection_mapping() {
+        let plain = br#"{"version":2,"connections":[{"id":"conn-a"}],"groups":[{"id":"group-a","name":"\u751f\u4ea7"}],"connectionGroups":{"conn-a":"group-a"}}"#;
+        let backup = parse_encrypted_backup(plain).unwrap();
+        assert_eq!(backup.version, 2);
+        assert_eq!(backup.connections.len(), 1);
+        assert_eq!(backup.groups[0]["name"], "生产");
+        assert_eq!(backup.connection_groups["conn-a"], "group-a");
+    }
+
+    #[test]
+    fn encrypted_backup_still_imports_legacy_connection_array() {
+        let plain = br#"[{"id":"conn-a"}]"#;
+        let backup = parse_encrypted_backup(plain).unwrap();
+        assert_eq!(backup.connections.len(), 1);
+        assert!(backup.groups.is_empty());
+        assert!(backup.connection_groups.is_empty());
+    }
 }

@@ -912,7 +912,8 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
     const conn = connections.find(c => c.id === connectionId)
     if (!conn) return
     // 每个连接只有一个固定的「对象浏览」标签：随激活的 schema/类别切换内容
-    openObjectTab(connectionId, `${conn.name} · ${schema} · ${CAT_LABEL[cat]}`, { schema, category: cat })
+    const label = isDuck ? schema.replace('\x1f', '.') : schema
+    openObjectTab(connectionId, `${conn.name} · ${label} · ${CAT_LABEL[cat]}`, { schema, category: cat })
   }
 
   // SQL Server 三级树：数据库展开后渲染 SS-level Schema 节点（dbo / HumanResources 等）
@@ -1222,6 +1223,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
       )}
 
       {visibleSchemas.map(schema => {
+        const displaySchema = isDuck ? schema.replace('\x1f', '.') : schema
         const data      = schemaData[schema]
         const isManual  = !schemas.includes(schema)
         // 搜索：库名命中则展示其全部子项；否则仅展示名字命中的子项
@@ -1282,7 +1284,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                 ? <Link size={12} strokeWidth={1.5} style={{ color: 'var(--accent)', flexShrink: 0 }} />
                 : <Database size={12} strokeWidth={1.5} className="dbt-icon--db" />}
               <span className="dbt-schema-name">
-                {isSingle ? (schema === 'main' ? '(main)' : schema) : schema}
+                {isDuck ? displaySchema : isSingle ? (schema === 'main' ? '(main)' : schema) : schema}
               </span>
               {defaultSchema && schema === defaultSchema && (
                 <span className="dbt-schema-default">默认</span>
@@ -1419,20 +1421,20 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             <Upload size={12} strokeWidth={1.8} />导入数据
           </button>
           )}
-          <button onClick={() => {
+          {['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType) && <button onClick={() => {
             openCatBrowser(schemaCtx.schema, 'tables')
             openDbTool(connectionId, schemaCtx.schema, 'migrate')
             setSchemaCtx(null)
           }}>
             <ArrowRightLeft size={12} strokeWidth={1.8} />迁移向导
-          </button>
-          <button onClick={() => {
+          </button>}
+          {['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType) && <button onClick={() => {
             openCatBrowser(schemaCtx.schema, 'tables')
             openDbTool(connectionId, schemaCtx.schema, 'structDiff')
             setSchemaCtx(null)
           }}>
             <GitCompare size={12} strokeWidth={1.8} />结构对比
-          </button>
+          </button>}
           <button onClick={() => { setDictTarget({ schema: schemaCtx.schema }); setSchemaCtx(null) }}>
             <BookOpen size={12} strokeWidth={1.8} />生成数据字典
           </button>

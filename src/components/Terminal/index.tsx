@@ -12,57 +12,13 @@ import { useAppStore } from '../../stores/appStore'
 import { useCommandHistoryStore } from '../../stores/commandHistoryStore'
 import { THEMES, ANSI_PALETTES } from '../../themes'
 import { consumeAdopt, isDetaching, registerSerializer, unregisterSerializer, consumeAdoptSnapshot } from '../../utils/adopt'
-import { commandsFromInputData, isRecordableShellCommand, stripShellPrompt } from '../../utils/terminalCommand'
-import { addFrame, isRecording } from '../SshPanels/RecordingPanel'
+import { extractShellCommand, isRecordableShellCommand } from '../../utils/terminalCommand'
 import { installTerminalDragRecovery } from './terminalDragRecovery'
 import { isCurrentSshEvent } from './sshEventRun'
+import { createAsyncDisposables } from './asyncDisposables'
+import { decodeSshOutput, createTransferMarkerDetector } from './sshOutput'
+import { colorizeLog } from './logColor'
 
-// trzsz 文件传输触发串；仅当服务器输出含此串（或正在传输）时才走 trzsz 过滤器，普通输出直写终端
-const TRZSZ_MARK = 'TRZSZ:TRANSFER:'
-// latin1 解码：字节→字符一一对应，零损用于 ASCII 标记检测（不可用 utf-8，多字节会错位）
-const LATIN1 = new TextDecoder('latin1')
-
-// 日志级别着色：当输出中无 ANSI 转义码时，自动为常见日志格式注入颜色（loguru / logging / syslog 等）
-const _E = '\x1b['
-// 256 色固定灰：#767676（color 243），深/浅背景对比度均 ≥ 4.3:1，比 90m（brightBlack）更可靠
-const _DIM = '\x1b[38;5;243m'
-const LOG_COLOR_PATTERNS: [RegExp, string][] = [
-  // 时间戳 → 固定中灰（不受主题 brightBlack 影响，深/浅主题均清晰可见）
-  [/\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}[.,]\d+/g, _DIM],
-  // 模块路径（pkg.sub.mod:func:line）→ 同灰
-  [/\b(?:[a-z_]\w*\.)+[a-z_]\w*:[a-z_]\w+:\d+\b/g, _DIM],
-  // [key=value] 元数据括号（request_id / user_id 等 UUID）→ 同灰
-  [/\[\w[\w_]*=[\w-]+(?:\s[\w_]+=[\w-]+)*\]/g, _DIM],
-  // 请求/响应方向箭头
-  [/→ \[请求\]/g,                _E + '36m'],
-  [/← \[响应\]/g,                _E + '32m'],
-  // HTTP 方法（GET/POST/PUT/DELETE 颜色各异，便于快速识别）
-  [/\bmethod=GET\b/g,             _E + '36m'],
-  [/\bmethod=POST\b/g,            _E + '1;32m'],
-  [/\bmethod=(?:PUT|PATCH)\b/g,   _E + '33m'],
-  [/\bmethod=DELETE\b/g,          _E + '1;31m'],
-  // HTTP 状态码（2xx绿 3xx青 4xx黄 5xx红）
-  [/\bstatus=2\d\d\b/g,           _E + '32m'],
-  [/\bstatus=3\d\d\b/g,           _E + '36m'],
-  [/\bstatus=4\d\d\b/g,           _E + '1;33m'],
-  [/\bstatus=5\d\d\b/g,           _E + '1;31m'],
-  // API 路径 → 蓝
-  [/\bpath=\/\S*/g,               _E + '34m'],
-  // 管道格式（loguru: timestamp | LEVEL    | logger | message）
-  [/\|\s*CRITICAL\s*\|/g, _E + '1;35m'],
-  [/\|\s*ERROR\s*\|/g,    _E + '1;31m'],
-  [/\|\s*WARNING\s*\|/g,  _E + '1;33m'],
-  [/\|\s*SUCCESS\s*\|/g,  _E + '1;32m'],
-  [/\|\s*INFO\s*\|/g,     _E + '32m'],
-  [/\|\s*DEBUG\s*\|/g,    _E + '36m'],
-  [/\|\s*TRACE\s*\|/g,    _DIM],
-  // 冒号格式（Python logging / structlog）
-  [/\bCRITICAL:\s/g,      _E + '1;35m'],
-  [/\bERROR:\s/g,         _E + '1;31m'],
-  [/\bWARNING:\s/g,       _E + '1;33m'],
-  [/\bINFO:\s/g,          _E + '32m'],
-  [/\bDEBUG:\s/g,         _E + '36m'],
-]
 // ── 宽字符工具 ──
 // 返回字符串在终端里占用的列数（汉字/全角占 2 列，ASCII 占 1 列）
 function termDisplayWidth(s: string): number {
@@ -104,18 +60,6 @@ function strIdxToCol(line: IBufferLine, strIdx: number): number {
   return strIdx  // 安全兜底
 }
 
-function colorizeLog(bytes: Uint8Array): string | null {
-  // 含 ESC 字节时说明已有 ANSI 码，直接跳过
-  for (let i = 0; i < bytes.length; i++) { if (bytes[i] === 0x1b) return null }
-  let text = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
-  let changed = false
-  for (const [re, color] of LOG_COLOR_PATTERNS) {
-    const next = text.replace(re, m => `${color}${m}\x1b[0m`)
-    if (next !== text) { text = next; changed = true }
-  }
-  return changed ? text : null
-}
-
 /** 序列化 xterm 当前画面（含滚屏）为纯文本，仅用稳定公开 API；用于标签撕离时把历史内容带到新窗口。 */
 function serializeXtermBuffer(xterm: XTerm): string {
   try {
@@ -142,7 +86,10 @@ function readCurrentShellCommand(xterm: XTerm): string {
       if (!line.isWrapped) break
       row--
     }
-    return stripShellPrompt(parts.join(''))
+    // 只从当前输入行中识别真实 shell prompt 后的内容。
+    // 不能对任意终端输出调用 stripShellPrompt，否则分页器提示、TUI 文本里的 `$`/`#`
+    // 会被误记成命令历史。alternate buffer（vim/less 等）在输入处理处已直接放行。
+    return extractShellCommand(parts.join('')) ?? ''
   } catch {
     return ''
   }
@@ -734,8 +681,8 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
     // 服务器输出分发：仅当「正在传输文件」或本段出现 trzsz 触发串时才交给 trzsz，否则直接写终端。
     // 原先每段输出都过 trzsz.processServerOutput——它对每段排 setTimeout 扫描、且一旦误判进入传输态便
     // 吞掉所有键盘输入、把输出改投传输通道，造成 vim 等全屏应用「进来键盘鼠标失效、画面冻住」。
-    // 触发串可能跨分片，故保留上段尾部 (markLen-1 字节) 与本段拼接检测。
-    let trzszTail = ''
+    // 触发串可能跨分片，只保留匹配进度，避免逐包构造整段字符串。
+    const hasTransferMarker = createTransferMarkerDetector()
     let cwdRaf = 0
     const scheduleCwdUpdate = () => {
       cancelAnimationFrame(cwdRaf)
@@ -745,9 +692,6 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
       })
     }
     const feedServerOutput = (bytes: Uint8Array) => {
-      if (isRecording(sessionId)) {
-        addFrame(sessionId, LATIN1.decode(bytes))
-      }
       const f = trzszFilterRef.current
       if (!f) {
         const c = colorizeLog(bytes)
@@ -757,13 +701,10 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
         return
       }
       if (f.isTransferringFiles()) { f.processServerOutput(bytes); return }
-      const text = LATIN1.decode(bytes)
-      if ((trzszTail + text).includes(TRZSZ_MARK)) {
-        trzszTail = ''
+      if (hasTransferMarker(bytes)) {
         f.processServerOutput(bytes)
       } else {
         const c = colorizeLog(bytes); xterm.write(c ?? bytes)
-        trzszTail = text.length >= TRZSZ_MARK.length ? text.slice(-(TRZSZ_MARK.length - 1)) : (trzszTail + text).slice(-(TRZSZ_MARK.length - 1))
       }
       if (!localConn && sshInitPendingRef.current) scheduleSshInit()
       scheduleCwdUpdate()
@@ -968,8 +909,6 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
         const cmd = readCurrentShellCommand(xterm)
         if (cmd.length > 1) addCommand(cmd)
         clearInputRef.current()
-      } else {
-        for (const cmd of commandsFromInputData(data)) addCommand(cmd)
       }
       if (data === '\x1b') clearInputRef.current()
 
@@ -1002,7 +941,7 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
       }
     })
 
-    let unlisten: (() => void)[] = []
+    const listeners = createAsyncDisposables()
 
     // 标签撕离接管：本窗口因撕离而开，且该 sessionId 的后端会话仍存活时，
     // 直接挂监听 + resize 重绘，而非重新 connect/spawn（重连会顶掉原会话）。
@@ -1036,9 +975,8 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
             xterm.writeln(`\r\n\x1b[31m[错误] ${ev.payload.message}\x1b[0m`)
             onError?.(ev.payload.message)
           }),
-        ]).then((fns) => {
-          if (!mountedRef.current) { fns.forEach(f => f()); return }
-          unlisten = fns
+        ].map(registration => listeners.track(registration))).catch((error: unknown) => {
+          console.warn('[Terminal] 本地终端事件注册失败', error)
         })
       })
 
@@ -1051,9 +989,11 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
 
       import('@tauri-apps/api/core').then(({ invoke }) => {
         const spawn = () => {
+          if (listeners.isDisposed()) return
           invoke('spawn_local_shell', { id: sessionId, shell: conn?.host ?? '', cols, rows, cwd: conn?.database || null, initCmd: null })
             .then(() => {
-              if (initCmd) setTimeout(() => {
+              if (initCmd && !listeners.isDisposed()) setTimeout(() => {
+                if (listeners.isDisposed()) return
                 const b = Array.from(new TextEncoder().encode(initCmd + '\r'))
                 invoke('write_to_pty', { id: sessionId, data: b }).catch(() => {})
               }, 300)
@@ -1095,9 +1035,9 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
 
       import('@tauri-apps/api/event').then(({ listen }) => {
         Promise.all([
-          listen<{ id: string; runId?: string; data: number[] }>('ssh:data', (ev) => {
+          listen<{ id: string; runId?: string; data: string | number[] }>('ssh:data', (ev) => {
             if (staleEvent(ev.payload)) return
-            feedServerOutput(new Uint8Array(ev.payload.data))
+            feedServerOutput(decodeSshOutput(ev.payload.data))
           }),
           listen<{
             id: string; runId?: string; requestId: string
@@ -1180,12 +1120,11 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
             xterm.writeln('\r\n\x1b[2m● 连接失败\x1b[0m')
             onError?.(ev.payload.message)
           }),
-        ]).then((fns) => {
-          // 组件已卸载：立即注销监听器，避免泄漏
-          if (!mountedRef.current) { fns.forEach(f => f()); return }
-          unlisten = fns
+        ].map(registration => listeners.track(registration))).then(() => {
+          if (listeners.isDisposed()) return
           import('@tauri-apps/api/core').then(({ invoke }) => {
             const doConnect = () => {
+              if (listeners.isDisposed()) return
               const runId = crypto.randomUUID()
               runIdRef.current = runId
               invoke<string>('connect_ssh', { sessionId, connId: connectionId, runId })
@@ -1235,6 +1174,8 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
               doConnect()
             }
           })
+        }).catch((error: unknown) => {
+          console.warn('[Terminal] SSH 终端事件注册失败', error)
         })
       })
     }
@@ -1267,19 +1208,27 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
       sshInitPendingRef.current = null
       ro.disconnect()
       disposeDragRecovery()
-      unlisten.forEach((fn) => fn())
+      listeners.dispose()
+      clearTimeout(hlTimer)
       searchMatchesRef.current = []
       unregisterSerializer(sessionId)
       trzszFilterRef.current?.stopTransferringFiles()
       trzszFilterRef.current = null
-      // 撕离迁移：跳过 close_pty，把后端 PTY 留给新窗口接管（普通关闭照常清理）
-      if (isTauri && localConn && !isDetaching(sessionId)) {
+      // 普通关闭释放后端会话；撕离把同一会话留给新窗口接管。
+      // 带上当前 runId，避免迟到的旧组件 cleanup 断开已经重建的 SSH 会话。
+      const closingRunId = runIdRef.current
+      if (isTauri && !isDetaching(sessionId) && (localConn || closingRunId)) {
         import('@tauri-apps/api/core').then(({ invoke }) => {
-          invoke('close_pty', { id: sessionId }).catch(() => {})
+          invoke(localConn ? 'close_pty' : 'disconnect_ssh', {
+            id: sessionId, ...(localConn ? {} : { runId: closingRunId }),
+          }).catch(() => {})
         })
       }
       xterm.dispose()
       xtermRef.current = null
+      fitRef.current = null
+      hlOverlayRef.current = null
+      hlMatchesRef.current = []
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
@@ -1420,6 +1369,12 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
               else customSearch(v, false)
             }}
             onKeyDown={(e) => {
+              // 搜索框自身处理 Home/End，避免事件继续冒泡到终端快捷键处理器。
+              // 不改浏览器默认行为，光标仍按输入框语义移动到首/尾。
+              if (e.key === 'Home' || e.key === 'End') {
+                e.stopPropagation()
+                return
+              }
               if (e.key === 'Escape') {
                 setSearchOpen(false); setSearchVal(''); setSearchMatchCnt(0)
                 clearHighlights()
@@ -1429,8 +1384,12 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
             }}
           />
           {searchMatchCnt > 0 && <span className="term-search-count">{searchMatchCnt} 个匹配</span>}
-          <button className="term-search-nav" data-tip="上一个 (⇧Enter)" onClick={() => customSearch(searchVal, true)}>↑</button>
-          <button className="term-search-nav" data-tip="下一个 (Enter)"  onClick={() => customSearch(searchVal, false)}>↓</button>
+          <button className="term-search-nav" aria-label="上一个匹配" data-tip="上一个 (⇧Enter)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => customSearch(searchVal, true)}>↑</button>
+          <button className="term-search-nav" aria-label="下一个匹配" data-tip="下一个 (Enter)"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => customSearch(searchVal, false)}>↓</button>
           <button className="term-search-close" onClick={() => {
             setSearchOpen(false); setSearchVal(''); setSearchMatchCnt(0)
             clearHighlights()

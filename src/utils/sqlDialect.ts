@@ -51,6 +51,10 @@ export function qid(connType: ConnType | string, ident: string): string {
 /** schema 限定的表/对象引用：有 schema 时 "schema"."name"，否则 "name"。 */
 export function tableRef(connType: ConnType | string, schema: string | undefined | null, name: string, ssSchema?: string): string {
   if (!schema) return qid(connType, name)
+  if (connType === 'duckdb' && schema.includes('\x1f')) {
+    const [catalog, duckSchema] = schema.split('\x1f', 2)
+    return `${qid(connType, catalog)}.${qid(connType, duckSchema)}.${qid(connType, name)}`
+  }
   if (connType === 'sqlServer') {
     // 三段式：[database].[ss_schema].[table]；有 ssSchema 时精确指定，否则用 .. 默认 dbo
     if (ssSchema) return `${qid(connType, schema)}.${qid(connType, ssSchema)}.${qid(connType, name)}`
@@ -85,7 +89,9 @@ export function buildIndexSql(connType: ConnType | string, schema: string, table
       + `WHERE schemaname='${esc(sd)}' AND tablename='${esc(table)}' ORDER BY indexname`
   }
   if (connType === 'oracle') {
-    const su = esc((schema || '').toUpperCase()), tu = esc(table.toUpperCase())
+    // Oracle folds unquoted names before the UI receives them. Preserve names
+    // verbatim here so quoted mixed-case identifiers remain addressable.
+    const su = esc(schema || ''), tu = esc(table)
     return `SELECT i.INDEX_NAME, i.UNIQUENESS, i.INDEX_TYPE, ic.COLUMN_NAME, ic.COLUMN_POSITION `
       + `FROM ALL_INDEXES i `
       + `JOIN ALL_IND_COLUMNS ic ON i.INDEX_NAME=ic.INDEX_NAME AND i.OWNER=ic.INDEX_OWNER `

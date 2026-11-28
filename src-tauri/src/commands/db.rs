@@ -59,20 +59,50 @@ pub async fn save_connection(
     crate::commands::query::invalidate_pg_pool(&saved.id);
     crate::commands::query::invalidate_sqlite_pool(&saved.id);
     crate::commands::clickhouse_tcp::invalidate(&saved.id);
-
+    crate::commands::clickhouse::invalidate_client(&saved.id);
     Ok(saved)
 }
 
 #[tauri::command]
-pub async fn delete_connection(id: String, storage: State<'_, StorageState>) -> Result<(), String> {
+pub async fn delete_connection(
+    id: String,
+    storage: State<'_, StorageState>,
+    ssh_state: State<'_, crate::ssh::SshState>,
+    tx_state: State<'_, crate::commands::db_tx::TxState>,
+    oracle_tx_pool: State<'_, crate::commands::oracle::OracleTxPool>,
+    redis_pool: State<'_, crate::commands::redis::RedisPool>,
+    redis_readonly: State<'_, crate::commands::redis::server::RedisReadonly>,
+    mongo_pool: State<'_, crate::commands::mongo::MongoPool>,
+    mongo_tx_map: State<'_, crate::commands::mongo::tx::MongoTxMap>,
+    mongo_watchers: State<'_, crate::commands::mongo::stream::MongoWatchMap>,
+    duck_pool: State<'_, crate::commands::duckdb::DuckPool>,
+    sqlserver_pool: State<'_, crate::commands::sqlserver::SsPool>,
+    sqlite_attach: State<'_, crate::commands::sqlite_admin::SqliteAttachMap>,
+    sqlite_watchers: State<'_, crate::commands::sqlite_admin::SqliteWatcherMap>,
+) -> Result<(), String> {
+    // Roll back retained manual transactions before removing credentials or config.
+    crate::commands::db_tx::cleanup_connection_transaction(&id, &tx_state, &oracle_tx_pool).await?;
+    crate::commands::mongo::tx::mongo_tx_cleanup(id.clone(), mongo_tx_map).await?;
+    crate::commands::mongo::stream::mongo_watch_cleanup(&id, &mongo_watchers).await;
+    crate::commands::duckdb::duckdb_disconnect(id.clone(), duck_pool).await?;
+    crate::commands::mongo::mongo_disconnect(id.clone(), mongo_pool).await?;
+    crate::commands::redis::redis_disconnect(id.clone(), redis_pool).await?;
+    redis_readonly.lock().await.remove(&id);
+    crate::commands::sqlserver::ss_disconnect(id.clone(), sqlserver_pool).await?;
+    sqlite_attach.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+    sqlite_watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+
     keychain::delete_password(&id)?;
     crate::ssh::purge_secrets(&id);   // 一并清理代理/跳板密码 keychain 条目
     { storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).delete(&id)?; }
+    crate::commands::ssh::disconnect_connection_sessions(&id, &ssh_state);
+    crate::ssh::sftp::invalidate(&id);
     crate::db_tunnel::DbTunnel::invalidate_shared(&id).await;
     crate::commands::query::invalidate_mysql_pool(&id);
     crate::commands::query::invalidate_pg_pool(&id);
     crate::commands::query::invalidate_sqlite_pool(&id);
     crate::commands::clickhouse_tcp::invalidate(&id);
+    crate::commands::clickhouse::invalidate_client(&id);
     Ok(())
 }
 

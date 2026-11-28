@@ -1,7 +1,8 @@
-﻿import { useMemo, useState, useEffect } from 'react'
+﻿import { useMemo, useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { History, Pin, PinOff, Trash2, X, Search, CheckCircle2, XCircle, Clock, Rows, Copy, Save, CornerDownLeft } from 'lucide-react'
-import { useQueryHistoryStore } from '../../stores/queryHistoryStore'
+import { QUERY_HISTORY_LIMITS, useQueryHistoryStore } from '../../stores/queryHistoryStore'
+import { getVirtualRowRange } from './virtualRows'
 import { copyText } from '../../utils/clipboard'
 import { addSavedQuery } from '../../utils/savedQueries'
 import { toast } from '../../stores/toastStore'
@@ -49,11 +50,30 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
     if (q.trim()) mine = mine.filter(e => e.sql.toLowerCase().includes(q.trim().toLowerCase()))
     return [...mine].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.at - a.at)
   }, [allEntries, connectionId, q, filter])
+  const pinnedEntries = allEntries.filter(e => e.pinned)
+  const pinnedSqlChars = pinnedEntries.reduce((total, e) => total + e.sql.length, 0)
+  const legacyPinsOverBudget = pinnedEntries.length > QUERY_HISTORY_LIMITS.maxPinnedEntries
+    || pinnedSqlChars > QUERY_HISTORY_LIMITS.maxPinnedSqlChars
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [listViewport, setListViewport] = useState({ top: 0, height: 500 })
+  const listRef = useRef<HTMLDivElement>(null)
+  const historyRows = getVirtualRowRange(entries.length, listViewport.top, listViewport.height, 88)
+  const visibleEntries = entries.slice(historyRows.start, historyRows.end)
   const [ctx, setCtx] = useState<{ x: number; y: number; id: string; sql: string; pinned: boolean } | null>(null)
 
+  useEffect(() => {
+    if (!listRef.current) return
+    listRef.current.scrollTop = 0
+    setListViewport(v => ({ ...v, top: 0 }))
+  }, [connectionId, q, filter])
+
   const doCopy = (sql: string) => { copyText(sql); toast.success('已复制 SQL') }
+  const doTogglePin = (id: string) => {
+    if (!togglePin(id)) {
+      toast.error(`收藏已达上限（最多 ${QUERY_HISTORY_LIMITS.maxPinnedEntries} 条、总计 ${QUERY_HISTORY_LIMITS.maxPinnedSqlChars.toLocaleString()} 字符），请先取消部分收藏`)
+    }
+  }
   const doSave = (sql: string) => {
     // 走统一的「保存查询」对话框（保存到左侧连接树下「保存的查询」）；
     // 兜底（未传 onSaveAsQuery）才用直接保存。
@@ -101,6 +121,10 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
         />
       </div>
 
+      {legacyPinsOverBudget && <div style={{ padding: '7px 10px', color: 'var(--text-muted)', fontSize: 11, borderBottom: '1px solid var(--border-subtle)' }}>
+        旧版收藏超过当前内存预算（{pinnedEntries.length} 条 / {pinnedSqlChars.toLocaleString()} 字符）。原收藏已保留；请取消不需要的收藏以恢复预算。
+      </div>}
+
       {/* K4 筛选条 */}
       <div style={{ display: 'flex', gap: 4, padding: '4px 10px', borderBottom: '1px solid var(--border-subtle)' }}>
         {(['all', 'ok', 'fail', 'pinned'] as Filter[]).map(f => (
@@ -114,11 +138,12 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
         ))}
       </div>
 
-      <div className="qh-list">
+      <div ref={listRef} className="qh-list" onScroll={e => setListViewport({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}>
         {entries.length === 0 && (
           <div className="qh-empty">{q ? '没有匹配的记录' : '暂无查询历史'}</div>
         )}
-        {entries.map(e => (
+        {entries.length > 0 && <div aria-hidden="true" style={{ height: historyRows.top }} />}
+        {visibleEntries.map(e => (
           <div key={e.id} className={`qh-item${e.pinned ? ' qh-item--pinned' : ''}${selectedId === e.id ? ' qh-item--selected' : ''}`}>
             <div
               className="qh-item__body"
@@ -163,7 +188,7 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
               <button className="file-act-btn" onClick={() => copyText(e.sql)} data-tip="复制 SQL">
                 <Copy size={11} />
               </button>
-              <button className="file-act-btn" onClick={() => togglePin(e.id)} data-tip={e.pinned ? '取消收藏' : '收藏（置顶且不过期）'}>
+              <button className="file-act-btn" onClick={() => doTogglePin(e.id)} data-tip={e.pinned ? '取消收藏' : '收藏（置顶且不过期）'}>
                 {e.pinned ? <PinOff size={11} /> : <Pin size={11} />}
               </button>
               <button className="file-act-btn danger" onClick={() => remove(e.id)} data-tip="删除">
@@ -172,6 +197,7 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
             </div>
           </div>
         ))}
+        {entries.length > 0 && <div aria-hidden="true" style={{ height: historyRows.bottom }} />}
       </div>
 
       {ctx && createPortal(
@@ -186,7 +212,7 @@ export default function QueryHistoryPanel({ connectionId, connType, width, onPic
           <button onClick={() => { doSave(ctx.sql); setCtx(null) }}>
             <Save size={12} strokeWidth={1.8} />保存为查询
           </button>
-          <button onClick={() => { togglePin(ctx.id); setCtx(null) }}>
+          <button onClick={() => { doTogglePin(ctx.id); setCtx(null) }}>
             {ctx.pinned ? <PinOff size={12} strokeWidth={1.8} /> : <Pin size={12} strokeWidth={1.8} />}
             {ctx.pinned ? '取消收藏' : '收藏'}
           </button>

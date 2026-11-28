@@ -381,8 +381,9 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
           })
           setColMeta(map)
         } else if (connType === 'duckdb') {
+          const [catalogName, schemaName] = schema.includes('\x1f') ? schema.split('\x1f', 2) : ['', schema || 'main']
+          const catalogFilter = catalogName ? ` AND c.table_catalog='${esc(catalogName)}'` : ''
           // DuckDB：information_schema（无 pg_description）
-          const schemaName = schema || 'main'
           const res = await invoke<Rows>('execute_query', {
             id: connectionId,
             sql: `SELECT c.column_name, c.data_type, `
@@ -390,10 +391,10 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
               + `'', c.is_nullable, c.column_default `
               + `FROM information_schema.columns c `
               + `LEFT JOIN information_schema.table_constraints tc `
-              +   `ON tc.table_schema=c.table_schema AND tc.table_name=c.table_name AND tc.constraint_type='PRIMARY KEY' `
+              +   `ON tc.table_catalog=c.table_catalog AND tc.table_schema=c.table_schema AND tc.table_name=c.table_name AND tc.constraint_type='PRIMARY KEY' `
               + `LEFT JOIN information_schema.key_column_usage kcu `
-              +   `ON kcu.constraint_name=tc.constraint_name AND kcu.column_name=c.column_name AND kcu.table_schema=c.table_schema `
-              + `WHERE c.table_schema='${esc(schemaName)}' AND c.table_name='${esc(table)}' ORDER BY c.ordinal_position`,
+              +   `ON kcu.constraint_catalog=tc.constraint_catalog AND kcu.constraint_schema=tc.constraint_schema AND kcu.constraint_name=tc.constraint_name AND kcu.column_name=c.column_name AND kcu.table_catalog=c.table_catalog AND kcu.table_schema=c.table_schema `
+              + `WHERE c.table_schema='${esc(schemaName)}'${catalogFilter} AND c.table_name='${esc(table)}' ORDER BY c.ordinal_position`,
           })
           if (!alive) return
           const map: typeof colMeta = {}
@@ -777,6 +778,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }
 
   function startEdit(ri: number, ci: number) {
+    if (connType === 'duckdb') return
     if (readOnly||draftBusy.current||committing||loading) return
     if(pasteEdits.length){toast.warning('请先保存或撤销粘贴修改');return}
     if (columns.length === 0) { toast.warning('无法读取表结构，无法行内编辑'); return }
@@ -949,9 +951,11 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
         } else if (connType === 'sqlite') {
           sql = `PRAGMA table_info("${table.replace(/"/g, '""')}")`
         } else if (connType === 'duckdb') {
+          const [catalogName, duckSchemaName] = schema.includes('\x1f') ? schema.split('\x1f', 2) : ['', schemaOrDef]
+          const catalogFilter = catalogName ? ` AND table_catalog='${esc(catalogName)}'` : ''
           sql = `SELECT column_name, data_type, character_maximum_length, is_nullable, column_default, ordinal_position `
             + `FROM information_schema.columns `
-            + `WHERE table_schema='${esc(schemaOrDef)}' AND table_name='${esc(table)}' ORDER BY ordinal_position`
+            + `WHERE table_schema='${esc(duckSchemaName)}'${catalogFilter} AND table_name='${esc(table)}' ORDER BY ordinal_position`
         } else if (connType === 'clickHouse') {
           sql = `SELECT name, type, position, if(is_in_primary_key,'YES','NO') AS pk, default_kind, default_expression, comment `
             + `FROM system.columns WHERE database='${esc(schema)}' AND table='${esc(table)}' ORDER BY position`
@@ -1145,7 +1149,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     }, 180)
   }
   async function saveCellDetail() {
-    if (!cellDetail || readOnly || savingCell) return
+    if (!cellDetail || readOnly || connType === 'duckdb' || savingCell) return
     if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
     const { ri, ci } = cellDetail
     const col = columns[ci]
@@ -1192,10 +1196,18 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   // Mod+A：全选当前页所有单元格（激活区域的表数据）
   const selectAllCells = useCallback(() => {
     if (rows.length === 0 || columns.length === 0) return
+    const alreadyAll = cellSel?.a.ri === 0 && cellSel.a.ci === 0
+      && cellSel.f.ri === rows.length - 1 && cellSel.f.ci === columns.length - 1
+    if (alreadyAll) {
+      setCellSel(null)
+      setSelectedRows(new Set())
+      setActiveCell(null)
+      return
+    }
     setSelectedRows(new Set())
     setCellSel({ a: { ri: 0, ci: 0 }, f: { ri: rows.length - 1, ci: columns.length - 1 } })
     setActiveCell({ ri: 0, ci: 0 })
-  }, [rows.length, columns.length])
+  }, [rows.length, columns.length, cellSel])
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'a' || e.shiftKey || e.altKey) return
@@ -1743,7 +1755,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
               {detailError && !detailLoading && <div className="sb-msg sb-msg--err">{detailError}</div>}
               {!detailLoading && !detailError && detailTab === 'ddl' && (
                 detailDdl
-                  ? <SqlCodeView code={detailDdl} connType={connType} className="sb-detail__ddl-cm" />
+                  ? <SqlCodeView code={detailDdl} connType={connType} className="sb-detail__ddl-cm" enableSearch toggleSelectAll />
                   : <pre className="sb-detail__ddl">（无 DDL）</pre>
               )}
               {!detailLoading && !detailError && detailTab === 'cols' && (
@@ -1948,7 +1960,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 	                    }}>
 	                    <Copy size={14} />
 	                  </button>
-	                  {!readOnly && !cellDetailEditing && (
+                  {!readOnly && connType !== 'duckdb' && !cellDetailEditing && (
 	                    <button className="tb-icon-btn" data-tip="编辑完整值" onClick={() => {
 	                      setCellDetailDraft(rows[cellDetail.ri][cellDetail.ci] ?? '')
 	                      setCellDetailEditing(true)

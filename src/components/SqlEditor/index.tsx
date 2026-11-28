@@ -1,10 +1,11 @@
-import { useResultState, useCurrentResultView } from './useResultState'
+import { useResultState, useMutableResultState, useCurrentResultView } from './useResultState'
 import { transactionCommitFailure, transactionFinishError } from './transactionOutcome'
 import { createResultOwner } from './resultOwnership'
 import { parseEditableProjection, editableProjectionColumns } from './editProjectionSafety'
+import { getVirtualRowRange } from './virtualRows'
 ﻿import { lazy, Suspense, useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import type { MutableRefObject } from 'react'
-import { createPortal, flushSync } from 'react-dom'
+import { createPortal } from 'react-dom'
 import CodeMirror from '@uiw/react-codemirror'
 import { sql, schemaCompletionSource, StandardSQL, MySQL, MariaSQL, PostgreSQL, SQLite, MSSQL } from '@codemirror/lang-sql'
 import { keymap, EditorView, Decoration, tooltips, type DecorationSet } from '@codemirror/view'
@@ -104,7 +105,7 @@ import { toast } from '../../stores/toastStore'
 import { isPgFamily, qid } from '../../utils/sqlDialect'
 import { formatDuration } from '../../utils/formatDuration'
 import { appendAuditLog } from '../../utils/auditLog'
-import { markBatchCancelledFrom, markBatchSkippedFrom } from './queryBatchCancel'
+import { markBatchCancelledFrom, markBatchSkippedFrom, updateBatchItem } from './queryBatchCancel'
 import { BatchResultBudget } from './queryBatchMemory'
 import { hasMysqlDelimiterDirective, hasMysqlUserPreparedStmt, hasMysqlUserVariable, isMysqlOnlyScript, splitSqlStatements, stripSqlComments } from './sqlSplit'
 import { applySqlVariables, findSqlVariables, type SqlVariable } from './sqlVariables'
@@ -958,15 +959,28 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
   const [dangerPending, setDangerPending] = useState<{ sql: string; warnings: string[] } | null>(null)
   const msgPanelRef = useRef<HTMLDivElement>(null)
   const summaryPanelRef = useRef<HTMLDivElement>(null)
+  const summaryTableWrapRef = useRef<HTMLDivElement>(null)
+  const [summaryViewport, setSummaryViewport] = useState({ top: 0, height: 480 })
+  const [messageViewport, setMessageViewport] = useState({ top: 0, height: 480 })
   // 生产环境写操作二次确认（envLabel='prod' 时写语句执行前弹窗）
   const [prodPending, setProdPending] = useState<{ sql: string; count: number } | null>(null)
   // K5 多结果 tab
-  const [multiResultsRef, setMultiResults] = useResultState<MultiResult[]>([])
+  const [multiResultsRef, setMultiResults, multiResultsRevision, flushMultiResults] = useMutableResultState<MultiResult[]>([])
   useEffect(() => {
     onResultPresenceChange?.(resultRef.current !== null || multiResultsRef.current.length > 0 || !!error)
   }, [onResultPresenceChange, resultRef.current, multiResultsRef.current.length, error])
   // 结果区当前页签：'msg' 消息 | 'sum' 摘要 | number 第 N 个数据结果
   const [resultTab, setResultTab] = useState<'msg' | 'sum' | number>('msg')
+  useEffect(() => {
+    if (resultTab !== 'sum') return
+    const el = summaryTableWrapRef.current
+    if (!el) return
+    const update = () => setSummaryViewport({ top: el.scrollTop, height: el.clientHeight })
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [resultTab, multiResultsRef.current.length])
   const [lastRunSql, setLastRunSql] = useState('')
   const [resultSchema, setResultSchema] = useState<string | null>(null)
   const [editOwner] = useState(() => createResultOwner<QueryResult>())
@@ -975,6 +989,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
   const [resultH, setResultH] = useState(300)
   const [resultCollapsed, setResultCollapsed] = useState(false)
   const [resultClosed, setResultClosed] = useState(false)   // 关闭结果区（执行后自动重新打开）
+  const resultTextSelectionRef = useRef<'msg' | 'sum' | null>(null)
   const resizeRef = useRef<{ startY: number; startH: number } | null>(null)
   const selectPanelText = useCallback((el: HTMLElement | null) => {
     if (!el) return
@@ -988,7 +1003,14 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'a' || e.shiftKey || e.altKey) return
     e.preventDefault()
     e.stopPropagation()
-    selectPanelText(e.currentTarget)
+    const panel = e.currentTarget.classList.contains('sql-summary') ? 'sum' : 'msg'
+    if (resultTextSelectionRef.current === panel && !window.getSelection()?.isCollapsed) {
+      resultTextSelectionRef.current = null
+      window.getSelection()?.removeAllRanges()
+    } else {
+      resultTextSelectionRef.current = panel
+      selectPanelText(e.currentTarget)
+    }
   }, [selectPanelText])
   const startResize = useCallback((e: React.MouseEvent) => {
     resizeRef.current = { startY: e.clientY, startH: resultH }
@@ -1042,7 +1064,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     if (hasData) setResultTab(0)
     else if (hasSummary) setResultTab('sum')
     else setResultTab('msg')
-  }, [resultRef.current, multiResultsRef.current, running, error])
+  }, [resultRef.current, multiResultsRevision, running, error])
 
   // 挂载时从后端同步事务状态（防止前端刷新后状态丢失）
   useEffect(() => {
@@ -1114,7 +1136,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     }
     if (resultRef.current && (resultRef.current.columns.length > 0 || resultRef.current.isSelect)) return [{ sql: lastRunSql, result: resultRef.current, srcIndex: -1 }]
     return []
-  }, [resultRef.current, multiResultsRef.current, lastRunSql]))
+  }, [resultRef.current, multiResultsRevision, lastRunSql]))
   const dataIdx = typeof resultTab === 'number' ? Math.min(resultTab, Math.max(0, dataResultsRef.current.length - 1)) : 0
 
   // 判定「当前结果集」是否可行内编辑（单表 + 主键齐全），多结果集亦可
@@ -1279,7 +1301,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
   const stopQuery = useCallback(async () => {
     if (cancelRequestedRef.current) return
     cancelRequestedRef.current = true
-    const token = runTokenRef.current || runToken
+    const token = runTokenRef.current
     if (!token) {
       toast.info('已取消后续查询')
       return
@@ -1382,11 +1404,15 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
         }
       }
       setMultiResults(stmts.map(s => ({ sql: s, result: null, error: '' })))
+      setSummaryViewport(v => ({ ...v, top: 0 }))
       setResult(null); setError('')
       setResultTab('sum')   // 多语句：停在「摘要」页，实时看每条进度（执行中/等待/成功/错误）
       const { invoke: inv } = await import('@tauri-apps/api/core')
       cancelRequestedRef.current = false
       setRunning(true)
+      // Only availability belongs in state; the current per-statement token is
+      // read from runTokenRef so cancellation always addresses the active query.
+      setRunToken(CANCELABLE_TYPES.has(connType) ? 'batch' : null)
       let scriptOpenedTx = false
       const rollbackScriptTx = async () => {
         const outcome = await rollbackOwnedTransaction(scriptOpenedTx, executeInTx, () => inv('db_rollback_tx', { id: connectionId }))
@@ -1421,24 +1447,19 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             transactionDetail = ' 当前手动事务保持打开，请检查已执行语句后提交或回滚。'
           }
           const detail = memoryStop + transactionDetail
-          flushSync(() => {
-            setMultiResults(prev => markBatchSkippedFrom(prev, si, detail))
-          })
+          setMultiResults(prev => markBatchSkippedFrom(prev, si, detail))
           toast.warning(detail)
           break
         }
         if (cancelRequestedRef.current) {
           await rollbackScriptTx()
-          flushSync(() => {
-            setMultiResults(prev => markBatchCancelledFrom(prev, si))
-          })
+          setMultiResults(prev => markBatchCancelledFrom(prev, si))
           break
         }
         // MySQL @变量必须在事务连接上初始化；由后面的 BEGIN 一次性执行这些前置 SET/USE。
         if (si < deferredPreambleCount) continue
         const token = CANCELABLE_TYPES.has(connType) ? newCancelToken() : null
         runTokenRef.current = token
-        setRunToken(token)
         try {
           const control = txControls[si]
           const startedAt = Date.now()
@@ -1453,8 +1474,9 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             res = { columns: [], rows: [], rowsAffected: 0, executionTimeMs: Date.now() - startedAt, isSelect: false }
             if (preamble.length > 0) {
               const preambleResult: QueryResult = { columns: [], rows: [], rowsAffected: 0, executionTimeMs: 0, isSelect: false }
-              flushSync(() => {
-                setMultiResults(prev => prev.map((r, i) => i < deferredPreambleCount ? { ...r, result: preambleResult } : r))
+              setMultiResults(prev => {
+                for (let i = 0; i < deferredPreambleCount; i++) prev[i] = { ...prev[i], result: preambleResult }
+                return prev
               })
               for (let i = 0; i < deferredPreambleCount; i++) {
                 addHistory(connectionId, stmts[i], true, { executionTimeMs: 0, rowsAffected: 0 })
@@ -1495,17 +1517,16 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           if (cancelRequestedRef.current) {
             await rollbackScriptTx()
             batchBudget.retain(res)
-            flushSync(() => {
-              setMultiResults(prev => markBatchCancelledFrom(prev.map((r, i) => i === si ? { ...r, result: res } : r), si + 1))
+            setMultiResults(prev => {
+              updateBatchItem(prev, si, r => ({ ...r, result: res }))
+              return markBatchCancelledFrom(prev, si + 1)
             })
             addHistory(connectionId, s, true, { executionTimeMs: res.executionTimeMs, rowsAffected: res.rowsAffected })
             break
           }
           batchBudget.retain(res)
-          // flushSync 确保每条查询结果立即渲染，不被 React 18 自动批处理合并
-          flushSync(() => {
-            setMultiResults(prev => prev.map((r, i) => i === si ? { ...r, result: res } : r))
-          })
+          // 每条结果立即保留，界面按帧合并刷新，避免大批次每条重建整个结果视图。
+          setMultiResults(prev => updateBatchItem(prev, si, r => ({ ...r, result: res })))
           addHistory(connectionId, s, true, { executionTimeMs: res.executionTimeMs, rowsAffected: res.rowsAffected })
           if (isSqlite && isDdlStatement(s)) {
             try {
@@ -1518,11 +1539,9 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
         } catch (e) {
           const errStr = String(e).startsWith('DBTERM_TX_ROLLED_BACK:') ? transactionFinishError('COMMIT',e) : String(e)
           const cancelled = cancelRequestedRef.current || errStr.includes('查询已取消')
-          flushSync(() => {
-            setMultiResults(prev => cancelled
-              ? markBatchCancelledFrom(prev, si)
-              : prev.map((r, i) => i === si ? { ...r, error: errStr } : r))
-          })
+          setMultiResults(prev => cancelled
+            ? markBatchCancelledFrom(prev, si)
+            : updateBatchItem(prev, si, r => ({ ...r, error: errStr })))
           addHistory(connectionId, s, false, { error: (cancelled ? '查询已取消' : errStr).slice(0, 200) })
           const control = txControls[si]
           if (!shouldRollbackAfterControlFailure(control)) {
@@ -1532,20 +1551,16 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             executeInTx = await syncTxStatus()
             setError(detail)
             toast.error(detail)
-            flushSync(() => {
-              setMultiResults(prev => markBatchSkippedFrom(prev, si + 1, failure.skipped))
-            })
+            setMultiResults(prev => markBatchSkippedFrom(prev, si + 1, failure.skipped))
             break
           }
           if (scriptOpenedTx || control) {
             const rollback = await rollbackScriptTx()
             const rolledBack = rollback.confirmed
             if (rolledBack) toast.warning('事务执行失败，已自动回滚')
-            flushSync(() => {
-              setMultiResults(prev => {
-                const start = control === 'begin' && deferredPreambleCount > 0 ? 0 : si + 1
-                return markBatchSkippedFrom(prev, start, rolledBack ? '事务已回滚，后续语句未执行' : rollback.attempted ? '回滚未确认，后续语句未执行，请核查数据库' : '事务操作失败，后续语句未执行')
-              })
+            setMultiResults(prev => {
+              const start = control === 'begin' && deferredPreambleCount > 0 ? 0 : si + 1
+              return markBatchSkippedFrom(prev, start, rolledBack ? '事务已回滚，后续语句未执行' : rollback.attempted ? '回滚未确认，后续语句未执行，请核查数据库' : '事务操作失败，后续语句未执行')
             })
             break
           }
@@ -1553,13 +1568,10 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             await syncTxStatus()
           }
           if (cancelled) break
-          flushSync(() => {
-            setMultiResults(prev => markBatchSkippedFrom(prev, si + 1))
-          })
+          setMultiResults(prev => markBatchSkippedFrom(prev, si + 1))
           break
         } finally {
           runTokenRef.current = null
-          setRunToken(null)
         }
       }
       lastElapsedRef.current = Date.now() - runStartRef.current
@@ -1570,7 +1582,10 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       setQueryLimit(dbQueryLimit)
       if (hasScriptTxControl && !txMode) setTxMode(executeInTx)
       return
-      } finally { executionBusyRef.current = false }
+      } finally {
+        flushMultiResults()
+        executionBusyRef.current = false
+      }
     }
 
     // I1 危险 SQL 拦截：弹确认框
@@ -1980,6 +1995,8 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
 
   // 工具栏 tooltip 用：取快捷键显示串
   const sc = (id: string) => displayShortcutStr(shortcuts[id] ?? '')
+  const explainShortcutRef = useRef(() => {})
+  explainShortcutRef.current = () => { if (sqlText.trim()) runExplain() }
 
   // Prec.highest：覆盖 CodeMirror 默认键位（如 Mod+D 选下一处），确保我们的绑定生效
   const sqlKeymap = useMemo(() => Prec.highest(keymap.of([
@@ -1989,15 +2006,28 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     { key: cmKey('sqlDupLine',    'Mod+D'),       preventDefault: true, run: copyLineDown },
     { key: cmKey('sqlDelLine',    'Mod+E'),       preventDefault: true, run: deleteLine },
     // 显式占用 Mod+Shift+E（执行计划），否则 CodeMirror 的 shift 回退会让它落到 Mod+E=删除行
-    { key: cmKey('sqlExplain',    'Mod+Shift+X'), preventDefault: true, run: () => { if (sqlText.trim()) runExplain(); return true } },
+    { key: cmKey('sqlExplain',    'Mod+Shift+X'), preventDefault: true, run: () => { explainShortcutRef.current(); return true } },
     { key: cmKey('sqlCopyLineUp',   'Alt+Shift+ArrowUp'),   run: copyLineUp },
     { key: cmKey('sqlCopyLineDown', 'Alt+Shift+ArrowDown'), run: copyLineDown },
     { key: cmKey('sqlComment',    'Mod+/'),       preventDefault: true, run: toggleLineComment },
     { key: cmKey('sqlFoldSelection',   'Mod+-'),   preventDefault: true, run: foldSelection },
     { key: cmKey('sqlUnfoldSelection', 'Mod+='),   preventDefault: true, run: unfoldSelection },
     { key: 'Mod-Shift-=', preventDefault: true, run: unfoldSelection },
-  ])), [shortcuts, sqlText, runExplain, foldSelection, unfoldSelection])
+  ])), [shortcuts, foldSelection, unfoldSelection])
 
+
+  const editorExtensions = useMemo(() => [sqlExt, sqlStructureFoldExt, foldExt, sqlKeymap, snippetNavKeymap, modClickExt, tableHoverField, tableHoverExt, cjkPunctField, sqlHighlight, _editorTooltips, cmSearchPhrases], [sqlExt, sqlStructureFoldExt, foldExt, sqlKeymap, modClickExt, tableHoverExt])
+  const editorBasicSetup = useMemo(() => ({
+    lineNumbers: true, highlightActiveLine: true, foldGutter: false, dropCursor: false,
+    allowMultipleSelections: false, indentOnInput: true, syntaxHighlighting: true,
+    bracketMatching: true, closeBrackets: true, autocompletion: true,
+    rectangularSelection: false, crosshairCursor: false, highlightSelectionMatches: true,
+  }), [])
+  const onEditorChange = useCallback((value: string) => {
+    setSqlDraft(value)
+    preFormatRef.current = null
+  }, [setSqlDraft])
+  const onCreateEditor = useCallback((view: EditorView) => { editorViewRef.current = view }, [])
 
   // KB1 SQL 编辑器快捷键（非 CodeMirror 部分：格式化、说明、历史、保存）
   // 仅当本查询标签为激活标签时才响应区域快捷键，避免按键"冒泡"到隐藏的其它标签
@@ -2315,25 +2345,11 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           <CodeMirror
             value={sqlText}
             height="100%"
-            extensions={[sqlExt, sqlStructureFoldExt, foldExt, sqlKeymap, snippetNavKeymap, modClickExt, tableHoverField, tableHoverExt, cjkPunctField, sqlHighlight, _editorTooltips, cmSearchPhrases]}
+            extensions={editorExtensions}
             theme={isDark ? _editorDark : _editorLight}
-            onCreateEditor={(view) => { editorViewRef.current = view }}
-            onChange={(val) => { setSqlDraft(val); preFormatRef.current = null }}
-            basicSetup={{
-              lineNumbers: true,
-              highlightActiveLine: true,
-              foldGutter: false,
-              dropCursor: false,
-              allowMultipleSelections: false,
-              indentOnInput: true,
-              syntaxHighlighting: true,
-              bracketMatching: true,
-              closeBrackets: true,
-              autocompletion: true,
-              rectangularSelection: false,
-              crosshairCursor: false,
-              highlightSelectionMatches: true,
-            }}
+            onCreateEditor={onCreateEditor}
+            onChange={onEditorChange}
+            basicSetup={editorBasicSetup}
             style={{ height: '100%', fontSize: 13 }}
           />
         </div>
@@ -2344,21 +2360,48 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           // 当前正在执行的语句下标（首个既无结果也无错误者）
           const curIdx = multiResultsRef.current.findIndex(m => !m.result && !m.error && !m.cancelled && !m.skipped)
           type MsgStatus = 'ok' | 'err' | 'cancelled' | 'skipped' | 'running' | 'pending'
-          const msgs: Array<{ sql: string; status: MsgStatus; ok: boolean; error: string; hasCols: boolean; rows: number; affected: number; ms: number }> = multiResultsRef.current.length > 0
-            ? multiResultsRef.current.map((m, i) => {
-                const status: MsgStatus = m.cancelled ? 'cancelled' : m.skipped ? 'skipped' : m.error ? 'err' : m.result ? 'ok' : (running && i === curIdx ? 'running' : 'pending')
-                return { sql: m.sql, status, ok: status === 'ok', error: m.error, hasCols: !!(m.result && (m.result.columns.length > 0 || m.result.isSelect)), rows: m.result?.rows.length ?? 0, affected: m.result?.rowsAffected ?? 0, ms: m.result?.executionTimeMs ?? 0 }
-              })
-            : error ? [{ sql: lastRunSql, status: 'err', ok: false, error, hasCols: false, rows: 0, affected: 0, ms: lastElapsedRef.current }]
-            : resultRef.current ? [{ sql: lastRunSql, status: 'ok', ok: true, error: '', hasCols: resultRef.current.columns.length > 0 || !!resultRef.current.isSelect, rows: resultRef.current.rows.length, affected: resultRef.current.rowsAffected, ms: resultRef.current.executionTimeMs }]
-            : []
+          type ResultMessage = { sql: string; status: MsgStatus; ok: boolean; error: string; hasCols: boolean; rows: number; affected: number; ms: number }
           const hasMulti = multiResultsRef.current.length > 1
-          const okCount = msgs.filter(m => m.status === 'ok').length
-          const errCount = msgs.filter(m => m.status === 'err').length
-          const cancelledCount = msgs.filter(m => m.status === 'cancelled').length
-          const skippedCount = msgs.filter(m => m.status === 'skipped').length
+          const messageCount = multiResultsRef.current.length || (error || resultRef.current ? 1 : 0)
+          const messageAt = (index: number): ResultMessage => {
+            const m = multiResultsRef.current[index]
+            if (m) {
+              const status: MsgStatus = m.cancelled ? 'cancelled' : m.skipped ? 'skipped' : m.error ? 'err' : m.result ? 'ok' : (running && index === curIdx ? 'running' : 'pending')
+              return { sql: m.sql, status, ok: status === 'ok', error: m.error, hasCols: !!(m.result && (m.result.columns.length > 0 || m.result.isSelect)), rows: m.result?.rows.length ?? 0, affected: m.result?.rowsAffected ?? 0, ms: m.result?.executionTimeMs ?? 0 }
+            }
+            return error
+              ? { sql: lastRunSql, status: 'err', ok: false, error, hasCols: false, rows: 0, affected: 0, ms: lastElapsedRef.current }
+              : { sql: lastRunSql, status: 'ok', ok: true, error: '', hasCols: !!(resultRef.current && (resultRef.current.columns.length > 0 || resultRef.current.isSelect)), rows: resultRef.current?.rows.length ?? 0, affected: resultRef.current?.rowsAffected ?? 0, ms: resultRef.current?.executionTimeMs ?? 0 }
+          }
+          let okCount = 0, errCount = 0, cancelledCount = 0, skippedCount = 0, totalMs = 0, doneMessageCount = 0
+          // Count raw statuses without allocating an entire message object graph
+          // (plus filter arrays) on each completed statement. Only visible rows
+          // below become presentation objects.
+          for (const item of multiResultsRef.current) {
+            if (item.cancelled) { cancelledCount++; doneMessageCount++ }
+            else if (item.skipped) skippedCount++
+            else if (item.error) { errCount++; doneMessageCount++ }
+            else if (item.result) { okCount++; doneMessageCount++ }
+            totalMs += item.result?.executionTimeMs ?? 0
+          }
+          if (!multiResultsRef.current.length && messageCount) {
+            if (error) errCount = 1
+            else okCount = 1
+            doneMessageCount = 1
+            totalMs = resultRef.current?.executionTimeMs ?? lastElapsedRef.current
+          }
           const doneCount = okCount + errCount + cancelledCount + skippedCount
-          const totalMs = msgs.reduce((s, m) => s + m.ms, 0)
+          const summaryRows = getVirtualRowRange(messageCount, summaryViewport.top, summaryViewport.height, 32)
+          const visibleSummaryMsgs = Array.from({ length: summaryRows.end - summaryRows.start }, (_, i) => messageAt(summaryRows.start + i))
+          const messageRows = getVirtualRowRange(doneMessageCount, messageViewport.top, messageViewport.height, 64)
+          const visibleMessageMsgs: ResultMessage[] = []
+          let doneIndex = 0
+          for (let i = 0; i < messageCount && doneIndex < messageRows.end; i++) {
+            const item = multiResultsRef.current[i]
+            if (item && !(item.cancelled || (!item.skipped && (item.error || item.result)))) continue
+            if (doneIndex >= messageRows.start) visibleMessageMsgs.push(messageAt(i))
+            doneIndex++
+          }
           // DataGrip 风格消息日志：[起始时间] schema> SQL ；[结束时间] 结果 + 耗时(总/执行/拉取)
           const startTs = runStartRef.current || Date.now()
           const runTotal = lastElapsedRef.current || totalMs   // 整次执行墙钟耗时
@@ -2370,7 +2413,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           }
           const schemaPrompt = currentSchema || activeConn?.database || ''
           // 单条查询能算出总/执行/拉取拆分；多条按各自执行时长展示
-          const resultText = (m: typeof msgs[number]) => {
+          const resultText = (m: ResultMessage) => {
             if (m.status === 'cancelled') return m.error || '查询已取消'
             if (m.status === 'skipped') return m.error || '前序语句执行失败，未执行'
             if (!m.ok) return m.error
@@ -2385,6 +2428,21 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             const affected = affectedRowsDisplay(connType, m.sql, m.affected)
             return `执行成功，${affected.detail}，耗时 ${formatDuration(hasMulti ? m.ms : runTotal)}`
           }
+          const copyAllResultText = (event: React.ClipboardEvent<HTMLDivElement>, summary: boolean) => {
+            if (resultTextSelectionRef.current !== (summary ? 'sum' : 'msg')) return
+            const lines: string[] = []
+            for (let i = 0; i < messageCount; i++) {
+              const item = messageAt(i)
+              if (summary) {
+                lines.push(`${i + 1}\t${item.status}\t${item.sql}\t${resultText(item)}\t${formatDuration(item.ms)}`)
+              } else if (item.status === 'ok' || item.status === 'err' || item.status === 'cancelled') {
+                lines.push(`[${fmtTs(startTs)}] ${schemaPrompt ? schemaPrompt + '> ' : ''}${item.sql}\n[${fmtTs(endTs)}] ${resultText(item)}`)
+              }
+            }
+            event.preventDefault()
+            event.stopPropagation()
+            event.clipboardData.setData('text/plain', lines.join('\n'))
+          }
           return (
         <div className={`sql-result-pane${resultCollapsed ? ' collapsed' : ''}`} style={resultCollapsed ? undefined : { height: resultH }}>
           {/* 独立的上下拖拽手柄：拖它改结果区高度（与头部栏解耦） */}
@@ -2397,7 +2455,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
               <button className={`sql-rtab${resultTab === 'msg' ? ' active' : ''}`} onClick={() => setResultTab('msg')}>
                 消息{errCount > 0 && <span className="sql-rtab__dot" />}
               </button>
-              {msgs.length > 0 && (
+              {messageCount > 0 && (
                 <button className={`sql-rtab${resultTab === 'sum' ? ' active' : ''}`} onClick={() => setResultTab('sum')}>摘要</button>
               )}
               {dataResultsRef.current.map((_d, i) => (
@@ -2443,37 +2501,47 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                 ref={msgPanelRef}
                 className="sql-msglog"
                 tabIndex={0}
-                onMouseDown={() => msgPanelRef.current?.focus()}
+                onScroll={e => setMessageViewport({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}
+                onMouseDown={() => { resultTextSelectionRef.current = null; msgPanelRef.current?.focus() }}
                 onKeyDown={handleResultTextKeyDown}
+                onCopy={event => copyAllResultText(event, false)}
               >
-                {(() => { const done = msgs.filter(m => m.status === 'ok' || m.status === 'err' || m.status === 'cancelled'); return done.length === 0 ? <div className="sql-msglog__empty">{running ? '执行中…' : '暂无消息'}</div> : done.map((m, i) => (
+                {doneMessageCount === 0 ? <div className="sql-msglog__empty">{running ? '执行中…' : '暂无消息'}</div> : <>
+                  <div aria-hidden="true" style={{ height: messageRows.top }} />
+                  {visibleMessageMsgs.map((m, rowOffset) => {
+                    const i = messageRows.start + rowOffset
+                    return (
                   <div key={i} className="sql-msglog__item">
-                    <div className="sql-msglog__sql">
+                    <div className="sql-msglog__line sql-msglog__sql">
                       <span className="sql-msglog__ts">[{fmtTs(startTs)}]</span>{' '}
                       {schemaPrompt && <span className="sql-msglog__prompt">{schemaPrompt}&gt; </span>}{m.sql}
                     </div>
-                    <div className={m.ok ? 'sql-msglog__ok' : 'sql-msglog__err'}>
+                    <div className={`sql-msglog__line ${m.ok ? 'sql-msglog__ok' : 'sql-msglog__err'}`}>
                       <span className="sql-msglog__ts">[{fmtTs(endTs)}]</span> {resultText(m)}
                     </div>
                   </div>
-                )) })()}
+                    )
+                  })}
+                  <div aria-hidden="true" style={{ height: messageRows.bottom }} />
+                </>}
               </div>
             ) : resultTab === 'sum' ? (
               <div
                 ref={summaryPanelRef}
                 className="sql-summary"
                 tabIndex={0}
-                onMouseDown={() => summaryPanelRef.current?.focus()}
+                onMouseDown={() => { resultTextSelectionRef.current = null; summaryPanelRef.current?.focus() }}
                 onKeyDown={handleResultTextKeyDown}
+                onCopy={event => copyAllResultText(event, true)}
               >
                 <div className="sql-summary__stats">
                   {running ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--accent)' }}>
-                      <Loader2 size={13} className="spin" /> 执行中 <b>{doneCount}</b> / {msgs.length}
+                      <Loader2 size={13} className="spin" /> 执行中 <b>{doneCount}</b> / {messageCount}
                       <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', marginLeft: 4 }}>{(elapsedMs / 1000).toFixed(1)}s</span>
                     </span>
                   ) : (
-                    <span>已处理 <b>{msgs.length}</b></span>
+                    <span>已处理 <b>{messageCount}</b></span>
                   )}
                   <span className="sql-summary__stat-ok">成功 <b>{okCount}</b></span>
                   {errCount > 0 && <span className="sql-summary__stat-err">错误 <b>{errCount}</b></span>}
@@ -2486,7 +2554,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                     <span style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: 11 }}>总耗时 <b style={{ color: 'var(--text)' }}>{formatDuration(totalMs)}</b></span>
                   )}
                 </div>
-                <div className="sql-summary__tablewrap">
+                <div ref={summaryTableWrapRef} className="sql-summary__tablewrap" onScroll={e => setSummaryViewport({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}>
                   <table className="sql-summary__table">
                     <colgroup>
                       <col style={{ width: 28 }} />
@@ -2507,7 +2575,9 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                       </tr>
                     </thead>
                     <tbody>
-                      {msgs.map((m, i) => {
+                      {summaryRows.top > 0 && <tr aria-hidden="true"><td colSpan={6} style={{ height: summaryRows.top, padding: 0, border: 0 }} /></tr>}
+                      {visibleSummaryMsgs.map((m, rowOffset) => {
+                        const i = summaryRows.start + rowOffset
                         const msgText = m.status === 'ok' ? (m.hasCols ? `查询 ${m.rows} 行` : affectedRowsDisplay(connType, m.sql, m.affected).summary)
                           : m.status === 'err' ? (m.error ?? '')
                           : m.status === 'cancelled' ? (m.error || '查询已取消')
@@ -2550,6 +2620,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                           </tr>
                         )
                       })}
+                      {summaryRows.bottom > 0 && <tr aria-hidden="true"><td colSpan={6} style={{ height: summaryRows.bottom, padding: 0, border: 0 }} /></tr>}
                     </tbody>
                   </table>
                 </div>

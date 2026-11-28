@@ -185,10 +185,34 @@ pub async fn mongo_tx_cleanup(
     conn_id: String,
     tx_map: State<'_, MongoTxMap>,
 ) -> Result<usize, String> {
-    let mut guard = tx_map.lock().await;
-    let before = guard.len();
-    guard.retain(|_, e| e.conn_id != conn_id);
-    Ok(before - guard.len())
+    let ids: Vec<String> = {
+        let guard = tx_map.lock().await;
+        guard.iter().filter(|(_, entry)| entry.conn_id == conn_id).map(|(id, _)| id.clone()).collect()
+    };
+    let mut cleaned = 0;
+    for tx_id in ids {
+        // Take only a currently idle session. If an exec/commit/abort already
+        // owns it, leave the entry intact and make connection deletion fail.
+        let mut session = {
+            let mut guard = tx_map.lock().await;
+            let Some(entry) = guard.get_mut(&tx_id) else { continue };
+            let Some(session) = entry.session.take() else {
+                return Err(format!("删除连接失败：MongoDB 事务 {tx_id} 正在执行，稍后重试"));
+            };
+            session
+        };
+        if let Err(error) = session.abort_transaction().await {
+            // Abort outcome is uncertain; restore the session to its original
+            // entry so the caller can inspect/retry rather than losing state.
+            if let Some(entry) = tx_map.lock().await.get_mut(&tx_id) {
+                if entry.session.is_none() { entry.session = Some(session); }
+            }
+            return Err(format!("删除连接前回滚 MongoDB 事务失败: {error}"));
+        }
+        tx_map.lock().await.remove(&tx_id);
+        cleaned += 1;
+    }
+    Ok(cleaned)
 }
 
 // ── 初始化 ────────────────────────────────────────────────────────────────────

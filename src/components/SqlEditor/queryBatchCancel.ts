@@ -5,19 +5,23 @@ export interface CancellableBatchItem {
   skipped?: boolean
 }
 
+/** Mutate a single known statement slot without copying a potentially huge batch. */
+export function updateBatchItem<T>(items: T[], index: number, update: (item: T) => T): T[] {
+  if (index >= 0 && index < items.length) items[index] = update(items[index])
+  return items
+}
+
 export function markBatchSkippedFrom<T extends CancellableBatchItem>(
   items: T[],
   startIndex: number,
   message = '前序语句执行失败，后续语句未执行',
 ): T[] {
-  return items.map((item, index) => {
-    if (index < startIndex || item.result || item.error || item.cancelled || item.skipped) return item
-    return {
-      ...item,
-      skipped: true,
-      error: index === startIndex ? message : item.error,
-    }
-  })
+  for (let index = Math.max(0, startIndex); index < items.length; index++) {
+    const item = items[index]
+    if (item.result || item.error || item.cancelled || item.skipped) continue
+    items[index] = { ...item, skipped: true, error: index === startIndex ? message : item.error }
+  }
+  return items
 }
 
 export function markBatchCancelledFrom<T extends CancellableBatchItem>(
@@ -25,12 +29,10 @@ export function markBatchCancelledFrom<T extends CancellableBatchItem>(
   startIndex: number,
   message = '查询已取消',
 ): T[] {
-  return items.map((item, index) => {
-    if (index < startIndex || item.result || item.error || item.cancelled) return item
-    return {
-      ...item,
-      cancelled: true,
-      error: index === startIndex ? message : item.error,
-    }
-  })
+  for (let index = Math.max(0, startIndex); index < items.length; index++) {
+    const item = items[index]
+    if (item.result || item.error || item.cancelled) continue
+    items[index] = { ...item, cancelled: true, error: index === startIndex ? message : item.error }
+  }
+  return items
 }

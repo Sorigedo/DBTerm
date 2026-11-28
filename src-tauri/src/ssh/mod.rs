@@ -70,7 +70,6 @@ pub struct SshExtra {
     pub proxy_username: String,
     pub proxy_password: String,
     pub tunnels: Vec<SshTunnel>,
-    pub record_log: bool,
     pub enable_sftp: bool,
     pub sftp_sudo: bool,
     pub sftp_command: String,
@@ -106,7 +105,6 @@ impl Default for SshExtra {
             proxy_username: String::new(),
             proxy_password: String::new(),
             tunnels: Vec::new(),
-            record_log: false,
             enable_sftp: true,
             sftp_sudo: false,
             sftp_command: String::new(),
@@ -239,7 +237,31 @@ pub struct SshDataPayload {
     pub id: String,
     #[serde(rename = "runId")]
     pub run_id: String,
+    #[serde(serialize_with = "serialize_output_bytes")]
     pub data: Vec<u8>,
+}
+
+// Tauri events become evaluated JavaScript. A numeric array creates a JS value
+// for every byte; a base64 string preserves arbitrary terminal bytes compactly.
+fn serialize_output_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    serializer.serialize_str(&STANDARD.encode(bytes))
+}
+
+#[cfg(test)]
+mod output_payload_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    #[test]
+    fn output_payload_is_compact_and_preserves_every_byte() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(16384).collect();
+        let payload = SshDataPayload { id: "tab".into(), run_id: "run".into(), data: bytes.clone() };
+        let json = serde_json::to_string(&payload).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(STANDARD.decode(decoded["data"].as_str().unwrap()).unwrap(), bytes);
+        assert!(json.len() < bytes.len() * 3 / 2);
+        assert_eq!(decoded["runId"], "run");
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1406,11 +1428,13 @@ async fn run_pty_session(
     let handle = Arc::new(handle);
 
     // 本地/动态隧道随会话启动，会话结束时一并终止
-    let mut tunnel_tasks = Vec::new();
+    // JoinSet aborts owned forwards on every exit path, including setup/write
+    // errors and cancellation; dropping JoinHandle alone would detach them.
+    let mut tunnel_tasks = tokio::task::JoinSet::new();
     for t in extra.tunnels.iter().filter(|t| !t.disabled) {
         match t.tunnel_type.as_str() {
-            "local"   => tunnel_tasks.push(tokio::spawn(tunnel::run_local_forward(handle.clone(), t.clone()))),
-            "dynamic" => tunnel_tasks.push(tokio::spawn(tunnel::run_dynamic_forward(handle.clone(), t.clone()))),
+            "local"   => { tunnel_tasks.spawn(tunnel::run_local_forward(handle.clone(), t.clone())); },
+            "dynamic" => { tunnel_tasks.spawn(tunnel::run_dynamic_forward(handle.clone(), t.clone())); },
             _ => {}
         }
     }
@@ -1450,21 +1474,6 @@ async fn run_pty_session(
     let encoding = lookup_encoding(&extra.encoding);
     let mut decoder = encoding.map(|e| e.new_decoder());
 
-    // 会话日志：开启后原样落盘（含 ANSI 序列，与 script(1) 行为一致）
-    let mut log_file: Option<std::fs::File> = if extra.record_log {
-        use tauri::Manager;
-        app.path().app_data_dir().ok().and_then(|dir| {
-            let logs = dir.join("logs");
-            std::fs::create_dir_all(&logs).ok()?;
-            let date = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let path = logs.join(format!("{session_id}-{date}.log"));
-            let f = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
-            crate::keychain::restrict_permissions(&path);
-            log::info!("会话日志记录到 {}", path.display());
-            Some(f)
-        })
-    } else { None };
-
     // 空闲自动断开：0 表示关闭；任意输入/输出都重置计时
     let idle_limit = std::time::Duration::from_secs(extra.idle_timeout_minutes.min(24 * 60) * 60);
     let idle_on = !idle_limit.is_zero();
@@ -1491,10 +1500,6 @@ async fn run_pty_session(
                             Some(d) => decode_chunk(d, data),
                             None => data.to_vec(),
                         };
-                        if let Some(f) = log_file.as_mut() {
-                            use std::io::Write;
-                            let _ = f.write_all(&bytes);
-                        }
                         let _ = app.emit("ssh:data", SshDataPayload {
                             id: session_id.to_string(),
                             run_id: run_id.to_string(),
@@ -1531,9 +1536,7 @@ async fn run_pty_session(
     }
 
     // 会话结束：终止所有隧道任务
-    for task in tunnel_tasks {
-        task.abort();
-    }
+    tunnel_tasks.shutdown().await;
     handle.disconnect(Disconnect::ByApplication, "", "English").await.ok();
     Ok(())
 }

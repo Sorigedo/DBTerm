@@ -690,6 +690,10 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   }
 
   function handleRowClick(e: React.MouseEvent, name: string) {
+    // List rows are divs; keep keyboard selection in this list instead of the
+    // previously focused sidebar button. Grid buttons already receive focus.
+    const list = e.currentTarget.closest<HTMLElement>('.sb-table-wrap')
+    list?.focus({ preventScroll: true })
     if (e.shiftKey && lastSelected) {
       // Shift+左键：范围选择
       const names = sorted.map(t => t.name)
@@ -888,7 +892,10 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     // Mod+A 全选 / Esc 清空选择（Mod+C/Mod+V 改由 document 捕获监听处理，见下）
     if (mod && (e.key === 'a' || e.key === 'A')) {
       e.preventDefault(); e.stopPropagation()
-      setSelected(new Set(sorted.map(t => t.name)))
+      setSelected(current => current.size === sorted.length
+        && sorted.every(t => current.has(t.name))
+        ? new Set()
+        : new Set(sorted.map(t => t.name)))
       return
     }
     if (e.key === 'Escape' && selected.size > 0) { e.preventDefault(); setSelected(new Set()); return }

@@ -17,6 +17,68 @@ pub(crate) fn base_url(config: &ConnConfig) -> String {
     format!("{scheme}://{host}:{port}/")
 }
 
+pub(crate) fn validate_transport_config(config: &ConnConfig) -> Result<(), String> {
+    let extra: serde_json::Value = config.extra_json.as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| "ClickHouse 连接配置格式错误，已拒绝连接".to_string())?
+        .unwrap_or_else(|| serde_json::json!({}));
+    for key in ["sslCa", "sslCert", "sslKey"] {
+        if extra[key].as_str().is_some_and(|v| !v.trim().is_empty()) && !config.use_ssl {
+            return Err(format!("ClickHouse 配置了 {key}，但未启用 TLS，已拒绝连接"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ClickHouseTransportConfig {
+    #[serde(rename = "sshTunnel", default)] ssh_tunnel: bool,
+    #[serde(rename = "sshHost", default)] ssh_host: String,
+    #[serde(rename = "sshPort", default)] ssh_port: u16,
+    #[serde(rename = "sshUser", default)] ssh_user: String,
+    #[serde(rename = "sshAuthType", default)] ssh_auth_type: String,
+    #[serde(rename = "sshPassword", default)] ssh_password: String,
+    #[serde(rename = "sshKeyPath", default)] ssh_key_path: String,
+    #[serde(rename = "sslCa", default)] ssl_ca: String,
+    #[serde(rename = "sslCert", default)] ssl_cert: String,
+    #[serde(rename = "sslKey", default)] ssl_key: String,
+}
+
+fn transport_config(config: &ConnConfig) -> Result<ClickHouseTransportConfig, String> {
+    validate_transport_config(config)?;
+    let extra: ClickHouseTransportConfig = config.extra_json.as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| "ClickHouse 连接配置格式错误，已拒绝连接".to_string())?
+        .unwrap_or_default();
+    Ok(extra)
+}
+
+/// Establish the configured database SSH forward. The tunnel registry retains
+/// a guard while pooled ClickHouse clients are alive.
+pub(crate) async fn open_tunnel(config: &ConnConfig, target_port: u16)
+    -> Result<Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>, String>
+{
+    let extra = transport_config(config)?;
+    if !extra.ssh_tunnel { return Ok(None); }
+    let password = if matches!(extra.ssh_auth_type.as_str(), "agent" | "none") {
+        String::new()
+    } else if !extra.ssh_password.is_empty() {
+        extra.ssh_password
+    } else {
+        crate::keychain::get_password(&format!("{}::ssh-tunnel", config.id))?.unwrap_or_default()
+    };
+    let tunnel_cfg = crate::db_tunnel::DbTunnelCfg {
+        host: extra.ssh_host, port: extra.ssh_port, user: extra.ssh_user,
+        auth_type: extra.ssh_auth_type, password, key_path: extra.ssh_key_path,
+    };
+    let target_host = config.host.as_deref().filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
+    crate::db_tunnel::DbTunnel::open_shared(&config.id, &tunnel_cfg, target_host, target_port).await.map(Some)
+}
+
 pub(crate) fn client() -> Result<reqwest::Client, String> {
     // 复用单个 reqwest::Client（内部按 host 维护 keep-alive 连接池），避免每次查询重建 → 每查询一次 TCP/TLS 握手。
     // Client::clone 很廉价（内部 Arc）；不同 ClickHouse 主机共享同一 Client 也安全（按 host 分池）。
@@ -32,6 +94,127 @@ pub(crate) fn client() -> Result<reqwest::Client, String> {
     }).clone())
 }
 
+pub(crate) fn client_for(config: &ConnConfig) -> Result<reqwest::Client, String> {
+    client_for_tunnel(config, None)
+}
+
+/// CONNECT keeps the URL's original TLS peer name while routing every socket
+/// exclusively to the already authenticated SSH forward, including IP hosts.
+struct TunnelHttpProxy(tokio::task::JoinHandle<()>);
+impl Drop for TunnelHttpProxy {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+fn tunnel_http_proxy(port: u16) -> Result<(u16, std::sync::Arc<TunnelHttpProxy>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    let task = tokio::spawn(async move {
+        let mut streams = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut source, _)) = accepted else { break };
+                    streams.spawn(async move {
+                        // Read only the CONNECT header; do not consume any TLS bytes.
+                        let header = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            let mut header = Vec::new();
+                            while header.len() < 8192 {
+                                header.push(source.read_u8().await?);
+                                if header.ends_with(b"\r\n\r\n") { return Ok::<_, std::io::Error>(header); }
+                            }
+                            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT header too large"))
+                        }).await;
+                        let Ok(Ok(header)) = header else { return };
+                        if !header.starts_with(b"CONNECT ") { return; }
+                        let Ok(mut target) = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await else { return };
+                        if source.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() { return; }
+                        let _ = tokio::io::copy_bidirectional(&mut source, &mut target).await;
+                    });
+                }
+                _ = streams.join_next(), if !streams.is_empty() => {}
+            }
+        }
+    });
+    Ok((local_port, std::sync::Arc::new(TunnelHttpProxy(task))))
+}
+
+pub(crate) fn client_for_tunnel(config: &ConnConfig, tunnel_port: Option<u16>) -> Result<reqwest::Client, String> {
+    use sha2::Digest;
+    let extra = transport_config(config)?;
+    if tunnel_port.is_none() && extra.ssl_ca.trim().is_empty() && extra.ssl_cert.trim().is_empty() && extra.ssl_key.trim().is_empty() {
+        return client();
+    }
+    let clients = http_clients();
+    let identity_json = serde_json::json!({
+        "host": config.host.as_deref().unwrap_or("127.0.0.1"),
+        "port": config.port.unwrap_or(8123),
+        "use_ssl": config.use_ssl,
+        "extra": config.extra_json.as_deref().unwrap_or(""),
+        "tunnel_port": tunnel_port,
+    });
+    let identity: [u8; 32] = sha2::Sha256::digest(identity_json.to_string().as_bytes()).into();
+    if let Ok(cache) = clients.lock() {
+        if let Some((cached_identity, client)) = cache.get(&config.id) {
+            if cached_identity == &identity { return Ok(client.clone()); }
+        }
+    }
+    use std::path::Path;
+    let read_pem = |raw: &str, label: &str| -> Result<Vec<u8>, String> {
+        if raw.trim().is_empty() { return Ok(Vec::new()); }
+        let path = crate::tester::expand_home(raw);
+        if !Path::new(&path).is_file() { return Err(format!("ClickHouse {label} 文件不存在: {}", path.display())); }
+        std::fs::read(&path).map_err(|e| format!("读取 ClickHouse {label} 文件失败: {e}"))
+    };
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_idle_timeout(std::time::Duration::from_secs(90));
+    if let Some(port) = tunnel_port {
+        let (proxy_port, guard) = tunnel_http_proxy(port)?;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            let _keep_alive = &guard;
+            (url.scheme() == "https").then(|| proxy_url.clone())
+        }));
+    }
+    if !extra.ssl_ca.trim().is_empty() {
+        let ca = read_pem(&extra.ssl_ca, "CA 证书")?;
+        let cert = reqwest::Certificate::from_pem(&ca).map_err(|e| format!("ClickHouse CA 证书无效: {e}"))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    if !extra.ssl_cert.trim().is_empty() || !extra.ssl_key.trim().is_empty() {
+        if extra.ssl_cert.trim().is_empty() || extra.ssl_key.trim().is_empty() {
+            return Err("ClickHouse 客户端证书和私钥必须同时配置".into());
+        }
+        let mut identity = read_pem(&extra.ssl_cert, "客户端证书")?;
+        identity.extend_from_slice(b"\n");
+        identity.extend_from_slice(&read_pem(&extra.ssl_key, "客户端私钥")?);
+        builder = builder.identity(reqwest::Identity::from_pem(&identity).map_err(|e| format!("ClickHouse 客户端证书/私钥无效: {e}"))?);
+    }
+    let client = builder.build().map_err(|e| format!("创建 ClickHouse TLS 客户端失败: {e}"))?;
+    if let Ok(mut cache) = clients.lock() {
+        cache.insert(config.id.clone(), (identity, client.clone()));
+    }
+    Ok(client)
+}
+
+pub(crate) fn invalidate_client(id: &str) {
+    if let Ok(mut clients) = http_clients().lock() { clients.remove(id); }
+}
+
+fn http_clients() -> &'static std::sync::Mutex<std::collections::HashMap<String, ([u8; 32], reqwest::Client)>> {
+    static CLIENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, ([u8; 32], reqwest::Client)>>> = std::sync::OnceLock::new();
+    CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn base_url_at(config: &ConnConfig, host: &str, port: u16) -> String {
+    let scheme = if config.use_ssl { "https" } else { "http" };
+    format!("{scheme}://{host}:{port}/")
+}
+
 /// 执行 SQL，返回 ClickHouse JSON 格式响应；params 走原生参数绑定
 async fn raw_query(
     config: &ConnConfig,
@@ -39,8 +222,15 @@ async fn raw_query(
     sql: &str,
     params: &[(&str, &str)],
 ) -> Result<serde_json::Value, String> {
-    let mut req = client()?
-        .post(base_url(config))
+    let tunnel = open_tunnel(config, config.port.unwrap_or(8123)).await?;
+    let (host, port) = if let Some(t) = tunnel.as_ref() {
+        if config.use_ssl {
+            (config.host.as_deref().unwrap_or("127.0.0.1"), config.port.unwrap_or(8123))
+        } else { ("127.0.0.1", t.local_port) }
+    } else { (config.host.as_deref().unwrap_or("127.0.0.1"), config.port.unwrap_or(8123)) };
+    let client = client_for_tunnel(config, tunnel.as_ref().filter(|_| config.use_ssl).map(|t| t.local_port))?;
+    let mut req = client
+        .post(base_url_at(config, host, port))
         .query(&[("default_format", "JSON")])
         .header("X-ClickHouse-User", config.username.as_deref().unwrap_or("default"));
     if let Some(p) = password.filter(|p| !p.is_empty()) {
@@ -85,6 +275,7 @@ fn cell_to_string(v: &serde_json::Value) -> Option<String> {
 }
 
 pub async fn query(config: &ConnConfig, password: Option<&str>, sql: &str) -> Result<QueryResult, String> {
+    validate_transport_config(config)?;
     // 原生 TCP 开关：仅 chProtocol="tcp" 时走 TCP，否则保持原 HTTP 实现不变
     if super::clickhouse_tcp::use_tcp(config) {
         return super::clickhouse_tcp::query(config, password, sql).await;
@@ -121,6 +312,7 @@ pub async fn query(config: &ConnConfig, password: Option<&str>, sql: &str) -> Re
 }
 
 pub async fn schemas(config: &ConnConfig, password: Option<&str>) -> Result<Vec<String>, String> {
+    validate_transport_config(config)?;
     if super::clickhouse_tcp::use_tcp(config) {
         return super::clickhouse_tcp::schemas(config, password).await;
     }
@@ -132,6 +324,7 @@ pub async fn schemas(config: &ConnConfig, password: Option<&str>) -> Result<Vec<
 }
 
 pub async fn tables(config: &ConnConfig, password: Option<&str>, schema: &str) -> Result<Vec<TableInfo>, String> {
+    validate_transport_config(config)?;
     if super::clickhouse_tcp::use_tcp(config) {
         return super::clickhouse_tcp::tables(config, password, schema).await;
     }
@@ -154,6 +347,7 @@ pub async fn columns(
     schema: &str,
     table: &str,
 ) -> Result<Vec<ColumnInfo>, String> {
+    validate_transport_config(config)?;
     if super::clickhouse_tcp::use_tcp(config) {
         return super::clickhouse_tcp::columns(config, password, schema, table).await;
     }
@@ -177,6 +371,32 @@ pub async fn columns(
             })
         }).collect()
     }).unwrap_or_default())
+}
+
+/// 获取 ClickHouse 表/视图定义。对象名通过 ClickHouse 原生参数绑定，避免标识符拼接注入。
+pub async fn table_ddl(
+    config: &ConnConfig,
+    password: Option<&str>,
+    schema: &str,
+    table: &str,
+) -> Result<String, String> {
+    validate_transport_config(config)?;
+    let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+    let sql = format!("SHOW CREATE TABLE {}.{}", quote(schema), quote(table));
+    if super::clickhouse_tcp::use_tcp(config) {
+        let result = super::clickhouse_tcp::query(config, password, &sql).await?;
+        return result.rows.first().and_then(|row| row.first()).and_then(|value| value.as_deref())
+            .map(str::to_string)
+            .ok_or_else(|| format!("ClickHouse 未返回对象定义: {schema}.{table}"));
+    }
+    let v = raw_query(config, password, &sql, &[]).await?;
+    v["data"].as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.as_object())
+        .and_then(|row| row.values().next())
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("ClickHouse 未返回对象定义: {schema}.{table}"))
 }
 
 /// 连接测试：SELECT 1
@@ -425,6 +645,77 @@ pub async fn ch_mv_lineage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tls_tunnel_routes_ip_and_hostname_to_local_forward() {
+        use tokio::io::AsyncReadExt;
+        for host in ["127.0.0.2", "dbterm-tunnel.invalid"] {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let tunnel_port = listener.local_addr().unwrap().port();
+            let mut config = config_with_extra("{}");
+            config.id = format!("tunnel-route-{host}");
+            config.host = Some(host.into());
+            config.port = Some(9); // deliberately differs from the ephemeral SSH forward
+            config.use_ssl = true;
+            let client = client_for_tunnel(&config, Some(tunnel_port)).unwrap();
+            let request = tokio::spawn(async move { client.get(base_url(&config)).send().await });
+            let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept()).await.expect("TLS request bypassed SSH forward").unwrap();
+            let mut prefix = [0u8; 5];
+            tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_exact(&mut prefix)).await.unwrap().unwrap();
+            assert_eq!(prefix[0], 22, "forward must receive original TLS handshake");
+            assert_eq!(prefix[1], 3);
+            let mut hello = vec![0; u16::from_be_bytes([prefix[3], prefix[4]]) as usize];
+            tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_exact(&mut hello)).await.unwrap().unwrap();
+            if host.ends_with(".invalid") {
+                assert!(hello.windows(host.len()).any(|bytes| bytes == host.as_bytes()), "TLS must retain the original host for SNI/certificate verification");
+            }
+            request.abort();
+            invalidate_client(&format!("tunnel-route-{host}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidated_tunnel_proxy_closes_listener_and_accepted_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (port, proxy) = tunnel_http_proxy(target.local_addr().unwrap().port()).unwrap();
+        let mut source = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        source.write_all(b"CONNECT database.invalid:8443 HTTP/1.1\r\nHost: database.invalid:8443\r\n\r\n").await.unwrap();
+        let (mut forwarded, _) = target.accept().await.unwrap();
+        let mut response = [0; 39];
+        source.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        drop(proxy);
+        let mut byte = [0];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), forwarded.read(&mut byte)).await.expect("invalidated proxy retained accepted target socket");
+        assert!(matches!(read, Ok(0) | Err(_)));
+        assert!(tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await.is_err());
+    }
+
+    fn config_with_extra(extra: &str) -> ConnConfig {
+        serde_json::from_value(serde_json::json!({
+            "id":"ch-config-test", "name":"test", "type":"clickHouse",
+            "host":"localhost", "port":8123, "useSsl":false,
+            "createdAt":0, "updatedAt":0, "extraJson":extra
+        })).unwrap()
+    }
+
+    #[test]
+    fn tunnel_and_tls_options_are_accepted_only_with_tls_for_certificates() {
+        assert!(validate_transport_config(&config_with_extra(r#"{"sshTunnel":true,"sshHost":"jump","sshUser":"user"}"#)).is_ok());
+        assert!(validate_transport_config(&config_with_extra(r#"{"sslCa":"/tmp/ca.pem"}"#)).is_err());
+        let mut tls = config_with_extra(r#"{"sslCa":"/tmp/ca.pem"}"#);
+        tls.use_ssl = true;
+        assert!(validate_transport_config(&tls).is_ok());
+        assert!(validate_transport_config(&config_with_extra("{}")).is_ok());
+    }
+
+    #[test]
+    fn client_certificate_requires_both_certificate_and_key() {
+        let mut config = config_with_extra(r#"{"sslCert":"/tmp/client.pem"}"#);
+        config.use_ssl = true;
+        assert!(client_for(&config).err().unwrap().contains("必须同时配置"));
+    }
 
     #[test]
     fn test_base_url_http() {

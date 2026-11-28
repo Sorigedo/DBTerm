@@ -9809,6 +9809,38 @@ fn empty_query_result() -> crate::models::QueryResult {
     }
 }
 
+const PG_DICTIONARY_INDEX_SQL: &str = "SELECT i.relname, array_to_string(array_agg(pg_get_indexdef(i.oid, ia.ord::int, true) ORDER BY ia.ord), ', '), \
+                                      ix.indisunique, am.amname \
+                               FROM pg_index ix \
+                               JOIN pg_class t ON t.oid = ix.indrelid \
+                               JOIN pg_class i ON i.oid = ix.indexrelid \
+                               JOIN pg_am am ON am.oid = i.relam \
+                               JOIN pg_namespace n ON n.oid = t.relnamespace \
+                               CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS ia(attnum, ord) \
+                               WHERE t.relname = $1 AND n.nspname = $2 \
+                               GROUP BY i.oid, i.relname, ix.indisunique, am.amname ORDER BY i.relname";
+
+#[cfg(test)]
+mod dictionary_index_tests {
+    #[tokio::test]
+    #[ignore = "requires isolated DBTERM_DRAFT_PG_URL"]
+    async fn postgres_dictionary_keeps_expression_and_mixed_indexes() {
+        use sqlx::{Connection, Row};
+        let url = std::env::var("DBTERM_DRAFT_PG_URL").unwrap();
+        let mut db = sqlx::PgConnection::connect(&url).await.unwrap();
+        let schema = format!("dictionary_{}", uuid::Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.items(id integer, name text); CREATE INDEX expr_only ON {schema}.items(lower(name)); CREATE INDEX mixed ON {schema}.items(id, (upper(name)))")).execute(&mut db).await.unwrap();
+        let result = sqlx::query(super::PG_DICTIONARY_INDEX_SQL).bind("items").bind(&schema).fetch_all(&mut db).await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&mut db).await.unwrap();
+        let rows = result.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<String, _>(0), "expr_only");
+        assert!(rows[0].get::<String, _>(1).contains("lower(name)"));
+        assert!(rows[1].get::<String, _>(1).contains("upper(name)"));
+        assert!(rows[1].get::<String, _>(1).starts_with("id, "));
+    }
+}
+
 #[tauri::command]
 pub async fn db_data_dictionary(
     id:      String,
@@ -9908,7 +9940,7 @@ pub async fn db_data_dictionary(
 
             let tbl_sql = "SELECT c.relname, obj_description(c.oid) \
                            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                           WHERE c.relkind = 'r' AND n.nspname = $1 ORDER BY c.relname";
+                           WHERE c.relkind IN ('r', 'p') AND n.nspname = $1 ORDER BY c.relname";
             let tbl_rows = sqlx::query(tbl_sql).bind(schema_name).fetch_all(&mut conn).await
                 .map_err(|e| format!("{e}"))?;
 
@@ -9918,12 +9950,15 @@ pub async fn db_data_dictionary(
                 if let Some(ref set) = only { if !set.contains(&tname) { continue; } }
                 let tcomment: Option<String> = trow.try_get(1).unwrap_or(None);
 
-                let col_sql = "SELECT column_name, data_type, is_nullable, '', column_default, '', \
-                                      col_description((table_schema||'.'||table_name)::regclass::oid, ordinal_position::int) \
-                               FROM information_schema.columns \
-                               WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position";
+                let col_sql = "SELECT c.column_name, c.data_type, c.is_nullable, '', c.column_default, '', \
+                                      col_description(t.oid, a.attnum) \
+                               FROM information_schema.columns c \
+                               JOIN pg_namespace n ON n.nspname = c.table_schema \
+                               JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name \
+                               JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name \
+                               WHERE c.table_schema = $1 AND c.table_name = $2 ORDER BY c.ordinal_position";
                 let col_rows = sqlx::query(col_sql).bind(schema_name).bind(&tname)
-                    .fetch_all(&mut conn).await.unwrap_or_default();
+                    .fetch_all(&mut conn).await.map_err(|e| format!("读取 PostgreSQL 列信息失败: {e}"))?;
                 let columns = col_rows.iter().map(|r| DictColumn {
                     name:        r.try_get(0).unwrap_or_default(),
                     data_type:   r.try_get(1).unwrap_or_default(),
@@ -9934,19 +9969,9 @@ pub async fn db_data_dictionary(
                     comment:     r.try_get::<Option<String>, _>(6).unwrap_or(None).unwrap_or_default(),
                 }).collect();
 
-                let idx_sql = "SELECT i.relname, array_to_string(array_agg(a.attname ORDER BY ia.ord), ', '), \
-                                      ix.indisunique, am.amname \
-                               FROM pg_index ix \
-                               JOIN pg_class t  ON t.oid  = ix.indrelid \
-                               JOIN pg_class i  ON i.oid  = ix.indexrelid \
-                               JOIN pg_am am    ON am.oid = i.relam \
-                               JOIN pg_namespace n ON n.oid = t.relnamespace \
-                               CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS ia(attnum, ord) \
-                               JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ia.attnum \
-                               WHERE t.relname = $1 AND n.nspname = $2 \
-                               GROUP BY i.relname, ix.indisunique, am.amname ORDER BY i.relname";
+                let idx_sql = PG_DICTIONARY_INDEX_SQL;
                 let idx_rows = sqlx::query(idx_sql).bind(&tname).bind(schema_name)
-                    .fetch_all(&mut conn).await.unwrap_or_default();
+                    .fetch_all(&mut conn).await.map_err(|e| format!("读取 PostgreSQL 索引信息失败: {e}"))?;
                 let indexes = idx_rows.iter().map(|r| DictIndex {
                     name:       r.try_get(0).unwrap_or_default(),
                     columns:    r.try_get(1).unwrap_or_default(),
@@ -9963,13 +9988,14 @@ pub async fn db_data_dictionary(
             Ok(tables)
         }
         ConnType::Duckdb => {
-            // DD8.3 DuckDB 数据字典（information_schema.columns）
-            let schema_name = if schema.is_empty() { "main" } else { &schema };
+            // DuckDB schema 参数使用 catalog<US>schema；旧调用仍按 catalog.main 解释。
+            let (catalog_name, schema_name) = schema.split_once('\u{1f}')
+                .map(|(c, s)| (c, s)).unwrap_or((if schema.is_empty() { "memory" } else { &schema }, "main"));
             let sql = format!(
                 "SELECT table_name, column_name, data_type, is_nullable, column_default \
-                 FROM information_schema.columns WHERE table_schema = '{}' \
+                 FROM information_schema.columns WHERE table_catalog = '{}' AND table_schema = '{}' \
                  ORDER BY table_name, ordinal_position",
-                schema_name.replace('\'', "''")
+                catalog_name.replace('\'', "''"), schema_name.replace('\'', "''")
             );
             let result = dispatch_duck_query(&id, &cfg, &sql, &duck_pool, &registry).await?;
 
@@ -9991,8 +10017,8 @@ pub async fn db_data_dictionary(
             }
             let idx_sql = format!(
                 "SELECT table_name, index_name, is_unique, sql FROM duckdb_indexes() \
-                 WHERE schema_name = '{}' ORDER BY table_name, index_name",
-                schema_name.replace('\'', "''")
+                 WHERE database_name = '{}' AND schema_name = '{}' ORDER BY table_name, index_name",
+                catalog_name.replace('\'', "''"), schema_name.replace('\'', "''")
             );
             let idx_result = dispatch_duck_query(&id, &cfg, &idx_sql, &duck_pool, &registry)
                 .await

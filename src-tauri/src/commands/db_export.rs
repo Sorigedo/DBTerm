@@ -1875,13 +1875,21 @@ fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn clickhouse_http_request(
+async fn clickhouse_http_request(
     config: &crate::models::ConnConfig,
     sql: &str,
-) -> Result<reqwest::RequestBuilder, String> {
+) -> Result<(reqwest::RequestBuilder, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>), String> {
     let password = crate::keychain::get_password(&config.id)?;
-    let mut req = crate::commands::clickhouse::client()?
-        .post(crate::commands::clickhouse::base_url(config))
+    let port = config.port.unwrap_or(8123);
+    let tunnel = crate::commands::clickhouse::open_tunnel(config, port).await?;
+    let (host, port) = if let Some(t) = tunnel.as_ref() {
+        if config.use_ssl {
+            (config.host.as_deref().unwrap_or("127.0.0.1"), port)
+        } else { ("127.0.0.1", t.local_port) }
+    } else { (config.host.as_deref().unwrap_or("127.0.0.1"), port) };
+    let client = crate::commands::clickhouse::client_for_tunnel(config, tunnel.as_ref().filter(|_| config.use_ssl).map(|t| t.local_port))?;
+    let mut req = client
+        .post(crate::commands::clickhouse::base_url_at(config, host, port))
         .header("X-ClickHouse-User", config.username.as_deref().unwrap_or("default"));
     if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
         req = req.header("X-ClickHouse-Key", p);
@@ -1889,7 +1897,7 @@ fn clickhouse_http_request(
     if let Some(db) = config.database.as_deref().filter(|s| !s.is_empty()) {
         req = req.query(&[("database", db)]);
     }
-    Ok(req.body(sql.to_string()))
+    Ok((req.body(sql.to_string()), tunnel))
 }
 
 async fn export_clickhouse_http_rows(
@@ -1904,7 +1912,8 @@ async fn export_clickhouse_http_rows(
     validate_export_readonly_sql(config,sql)?;
     let base = sql.trim().trim_end_matches(';');
     let stream_sql = format!("SELECT * FROM ({base}) FORMAT JSONCompactEachRowWithNamesAndTypes");
-    let resp = clickhouse_http_request(config, &stream_sql)?
+    let (request, _tunnel) = clickhouse_http_request(config, &stream_sql).await?;
+    let resp = request
         .send().await
         .map_err(|e| format!("ClickHouse 请求失败: {e}"))?;
     let status = resp.status();
@@ -1989,7 +1998,8 @@ async fn export_clickhouse_http(
         // invalid UTF-8, large decimals, and nested type information.
         let base = sql.trim().trim_end_matches(';');
         let query = format!("SELECT * FROM ({base}) FORMAT SQLInsert");
-        let response = clickhouse_http_request(config, &query)?
+        let (request, _tunnel) = clickhouse_http_request(config, &query).await?;
+        let response = request
             .query(&[("output_format_sql_insert_table_name", *table),
                 ("output_format_sql_insert_include_column_names", "1"),
                 ("output_format_sql_insert_quote_names", "1"),

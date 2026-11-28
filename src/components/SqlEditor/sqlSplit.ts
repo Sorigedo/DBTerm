@@ -17,14 +17,17 @@ function isMysqlFamily(dialect?: SqlSplitDialect) {
   return ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(String(dialect))
 }
 
-function lineDirective(line: string, dialect?: SqlSplitDialect): { kind: 'delimiter'; value: string } | { kind: 'separator' } | null {
+function lineDirective(line: string, dialect?: SqlSplitDialect): { kind: 'delimiter'; value: string } | { kind: 'separator'; repeat: number } | null {
   const trimmed = line.trim()
   if (isMysqlFamily(dialect)) {
     const match = /^DELIMITER(?:\s+(\S+))?\s*$/i.exec(trimmed)
     if (match) return { kind: 'delimiter', value: match[1] || ';' }
   }
-  if (dialect === 'sqlServer' && /^GO(?:\s+\d+)?$/i.test(trimmed)) return { kind: 'separator' }
-  if (dialect === 'oracle' && trimmed === '/') return { kind: 'separator' }
+  if (dialect === 'sqlServer') {
+    const match = /^GO(?:\s+(\d+))?$/i.exec(trimmed)
+    if (match) return { kind: 'separator', repeat: Math.max(1, Number(match[1] ?? 1)) }
+  }
+  if (dialect === 'oracle' && trimmed === '/') return { kind: 'separator', repeat: 1 }
   return null
 }
 
@@ -49,6 +52,8 @@ export function splitSqlStatements(sql: string, dialect?: SqlSplitDialect): stri
   const len = sql.length
   let lineStart = true
   let oracleBlock = false
+  let batchStart = 0
+  const dollarQuotes = ['postgres', 'kingBase', 'openGauss'].includes(String(dialect))
 
   while (i < len) {
     if (lineStart) {
@@ -66,6 +71,11 @@ export function splitSqlStatements(sql: string, dialect?: SqlSplitDialect): stri
       if (directive?.kind === 'separator') {
         pushStatement(stmts, cur)
         cur = ''
+        if (dialect === 'sqlServer' && directive.repeat > 1) {
+          const batch = stmts.slice(batchStart)
+          for (let repeat = 1; repeat < directive.repeat; repeat++) stmts.push(...batch)
+        }
+        batchStart = stmts.length
         oracleBlock = false
         i = lineEnd === -1 ? len : lineEnd + 1
         lineStart = true
@@ -88,6 +98,16 @@ export function splitSqlStatements(sql: string, dialect?: SqlSplitDialect): stri
       cur += block
       i = end === -1 ? len : end + 2
       lineStart = block.endsWith('\n')
+    } else if (dollarQuotes && ch === '$' && !/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[i - 1] ?? '')
+      && /^(?:\$\$|\$[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*\$)/.test(sql.slice(i))) {
+      // PostgreSQL bodies are opaque: quotes, comments and semicolons inside
+      // must survive until the exact same dollar tag closes the body.
+      const tag = /^(?:\$\$|\$[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*\$)/.exec(sql.slice(i))![0]
+      const end = sql.indexOf(tag, i + tag.length)
+      const j = end === -1 ? len : end + tag.length
+      cur += sql.slice(i, j)
+      i = j
+      lineStart = false
     } else if (ch === "'" || ch === '"' || ch === '`') {
       const q = ch
       let j = i + 1

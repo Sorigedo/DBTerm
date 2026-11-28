@@ -18,6 +18,15 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { addSavedQuery, renameSavedQuery, updateSavedQuery } from '../../utils/savedQueries'
 
 const ExportDialog = lazy(() => import('../shared/ExportDialog'))
+const IMPORT_DIALOGS = {
+  'OpenSSH Config': lazy(() => import('../Settings/SshConfigImportDialog')),
+  PuTTY: lazy(() => import('../Settings/PuttyImportDialog')),
+  SecureCRT: lazy(() => import('../Settings/SecureCrtImportDialog')),
+  Tabby: lazy(() => import('../Settings/TabbyImportDialog')),
+  Xshell: lazy(() => import('../Settings/XshellImportDialog')),
+  FinalShell: lazy(() => import('../Settings/FinalShellImportDialog')),
+}
+
 const KnownHostsManager = lazy(() => import('./KnownHostsManager'))
 const MigrationWizard = lazy(() => import('../DbTools/MigrationWizard'))
 const DbSchemaTree = lazy(() => import('./DbSchemaTree'))
@@ -325,6 +334,12 @@ export default function AssetPanel({ open, width }: Props) {
   const [notice, setNotice]         = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [showExport, setShowExport] = useState(false)
+  const [exportGroupId, setExportGroupId] = useState<string | null>(null)
+  const [selectedConnIds, setSelectedConnIds] = useState<Set<string>>(new Set())
+  const [exportConnIds, setExportConnIds] = useState<string[] | null>(null)
+  const [importMenu, setImportMenu] = useState<{ x: number; y: number } | null>(null)
+  const [importSource, setImportSource] = useState<keyof typeof IMPORT_DIALOGS | null>(null)
+  const ImportDialog = importSource ? IMPORT_DIALOGS[importSource] : null
   const importRef = useRef<HTMLInputElement>(null)
 
   const flash = (msg: string, ms = 2000) => {
@@ -339,7 +354,30 @@ export default function AssetPanel({ open, width }: Props) {
     flash('已刷新')
   }
 
-  const handleExport = () => setShowExport(true)
+  const openConnectionExport = (ids: string[] | null) => {
+    setExportGroupId(null)
+    setExportConnIds(ids)
+    setShowExport(true)
+  }
+  const handleExport = () => {
+    const ids = connections.filter(c => selectedConnIds.has(c.id)).map(c => c.id)
+    openConnectionExport(ids.length ? ids : null)
+  }
+  const selectConnection = (id: string, additive: boolean) => {
+    setSelectedConnIds(prev => {
+      if (!additive) return new Set([id])
+      const next = new Set(prev)
+      next.has(id) ? next.delete(id) : next.add(id)
+      return next
+    })
+  }
+  const IMPORT_MENU: MenuItem[] = [
+    { label: '从 DBterm 导入（JSON）', onClick: () => importRef.current?.click() },
+    ...Object.keys(IMPORT_DIALOGS).map(source => ({
+      label: '从 ' + source + ' 导入',
+      onClick: () => setImportSource(source as keyof typeof IMPORT_DIALOGS),
+    })),
+  ]
 
   const handleImport = async (file: File) => {
     try {
@@ -348,12 +386,27 @@ export default function AssetPanel({ open, width }: Props) {
       const conns: ConnConfig[] = Array.isArray(json) ? json : (json.connections ?? [])
       if (!Array.isArray(conns) || conns.length === 0) { flash('格式错误或无有效连接'); return }
       let count = 0
+      const importedGroupIds = new Map<string, string>()
+      const incomingGroups: { id: string; name: string }[] = Array.isArray(json.groups) ? json.groups : []
+      for (const g of incomingGroups) {
+        if (typeof g?.id === 'string' && typeof g?.name === 'string' && g.name.trim()) {
+          importedGroupIds.set(g.id, addGroup(g.name.trim()))
+        }
+      }
+      const importedConnectionIds = new Map<string, string>()
       for (const c of conns) {
         if (!c.type || !c.name) continue
         try {
-          await saveConnection({ ...c, id: '', createdAt: 0, updatedAt: 0 })
+          const saved = await saveConnection({ ...c, id: '', createdAt: 0, updatedAt: 0 })
+          if (typeof c.id === 'string') importedConnectionIds.set(c.id, saved.id)
           count++
         } catch { /* skip invalid */ }
+      }
+      const incomingMap: Record<string, string> = json.connectionGroups ?? {}
+      for (const [oldConnId, oldGroupId] of Object.entries(incomingMap)) {
+        const connId = importedConnectionIds.get(oldConnId)
+        const groupId = importedGroupIds.get(oldGroupId)
+        if (connId && groupId) moveToGroup(connId, groupId)
       }
       await loadConnections()
       flash(`已导入 ${count} 个连接`)
@@ -407,7 +460,7 @@ export default function AssetPanel({ open, width }: Props) {
     { label: '全部展开', icon: <ChevronsUpDown size={13} />, onClick: expandAll,  disabled: groups.length === 0 },
     { label: '全部折叠', icon: <ChevronsDownUp size={13} />, onClick: collapseAll, disabled: groups.length === 0 },
     { label: undefined },
-    { label: '导入连接配置', icon: <FileInput  size={13} />, onClick: () => importRef.current?.click() },
+    { label: '导入连接配置', icon: <FileInput  size={13} />, submenu: IMPORT_MENU },
     { label: '导出连接配置', icon: <FileOutput size={13} />, onClick: handleExport, disabled: connections.length === 0 },
     { label: '管理已信任主机', icon: <ShieldCheck size={13} />, onClick: () => setKnownHostsOpen(true) },
     { label: undefined },
@@ -449,6 +502,7 @@ export default function AssetPanel({ open, width }: Props) {
     return [
       { label: '全部打开', icon: <LogIn size={13} />, disabled: groupConns.length === 0, onClick: openAll },
       { label: '全部关闭', icon: <LogOut size={13} />, disabled: !groupConns.some(c => tabs.some(t => t.connectionId === c.id)), onClick: closeAll },
+      { label: '导出此分组', icon: <FileOutput size={13} />, disabled: groupConns.length === 0, onClick: () => { setExportConnIds(null); setExportGroupId(groupId); setShowExport(true) } },
       { label: undefined },
       { label: '重命名分组', icon: <Pencil size={13} />, onClick: () => setRenamingGroup(groupId) },
       { label: '解散分组', icon: <FolderMinus size={13} />, onClick: ungroupAll },
@@ -609,6 +663,10 @@ export default function AssetPanel({ open, width }: Props) {
         >
           <ConnectionItem
             conn={c}
+            selected={selectedConnIds.has(c.id)}
+            onSelect={additive => selectConnection(c.id, additive)}
+            onContextSelect={() => { if (!selectedConnIds.has(c.id)) selectConnection(c.id, false) }}
+            onExport={() => openConnectionExport(selectedConnIds.has(c.id) ? connections.filter(item => selectedConnIds.has(item.id)).map(item => item.id) : [c.id])}
             isActive={isDb ? false : c.id === activeConnId}
             onDragStart={onConnDragStart}
             treeExpanded={isDb ? isExp : undefined}
@@ -680,7 +738,10 @@ export default function AssetPanel({ open, width }: Props) {
                 <Search size={13} strokeWidth={2} />
               </button>
               <button className="asset-panel__icon-btn" data-tip="导入连接配置"
-                onClick={() => importRef.current?.click()}>
+                onClick={e => {
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setImportMenu({ x: rect.left, y: rect.bottom })
+                }}>
                 <FileInput size={13} strokeWidth={2} />
               </button>
               <button className="asset-panel__icon-btn" data-tip="导出连接配置"
@@ -843,10 +904,17 @@ export default function AssetPanel({ open, width }: Props) {
         />
       )}
 
+      {importMenu && <ContextMenu x={importMenu.x} y={importMenu.y} items={IMPORT_MENU} onClose={() => setImportMenu(null)} />}
+      {ImportDialog && <Suspense fallback={<LazyAssetModalFallback />}><ImportDialog onClose={() => setImportSource(null)} /></Suspense>}
+
       {showExport && (
         <Suspense fallback={<LazyAssetModalFallback />}>
           <ExportDialog
             connections={connections}
+            groups={groups}
+            connGroupMap={connGroupMap}
+            initialGroupId={exportGroupId}
+            initialConnectionIds={exportConnIds}
             onClose={() => setShowExport(false)}
           />
         </Suspense>

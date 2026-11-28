@@ -839,6 +839,14 @@ impl OracleTxPool {
     pub fn new() -> Self {
         Self(std::sync::Mutex::new(std::collections::HashMap::new()))
     }
+
+    pub fn remove(&self, conn_id: &str) {
+        if let Ok(mut guard) = self.0.lock() { guard.remove(conn_id); }
+    }
+
+    pub fn contains(&self, conn_id: &str) -> Result<bool, String> {
+        self.0.lock().map(|guard| guard.contains_key(conn_id)).map_err(|e| e.to_string())
+    }
 }
 
 /// 开始 Oracle 事务：建立持久连接并存入池
