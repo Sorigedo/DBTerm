@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import {createServer} from 'vite';
+import react from '@vitejs/plugin-react';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+const {chromium}=await import(process.env.DBTERM_PLAYWRIGHT_MODULE||'playwright');
+const fixture=await mkdtemp(join(tmpdir(),'dbterm-update-prompt-'));
+const entry="import React from 'react';import{createRoot}from'react-dom/client';import AppUpdateDialog from '/src/components/AppUpdateDialog.tsx';import{attachAppUpdateCheck,checkAppUpdate,useAppUpdateStore}from'/src/stores/appUpdateStore.ts';import '/src/index.css';window.checkUpdate=checkAppUpdate;window.updateStore=useAppUpdateStore;window.stopUpdates=attachAppUpdateCheck();createRoot(document.getElementById('root')).render(React.createElement(AppUpdateDialog));window.ready=true;";
+const server=await createServer({root:process.cwd(),configFile:false,cacheDir:join(fixture,'cache'),plugins:[react(),{name:'update-prompt-fixture',configureServer(s){s.middlewares.use(async(req,res,next)=>{if(req.url==='/__prompt'){res.setHeader('Content-Type','text/html');res.end(await s.transformIndexHtml('/__prompt','<html><body><button id=outside>工作区</button><div id=root></div><script type=module src=/__prompt.tsx></script></body></html>'));}else next();});},resolveId(id){if(id==='/__prompt.tsx')return '\0prompt-fixture';},load(id){if(id==='\0prompt-fixture')return entry;}}],server:{host:'127.0.0.1',port:0}});
+let browser;
+try {
+ await server.listen();browser=await chromium.launch({executablePath:process.env.DBTERM_TEST_CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});const page=await browser.newPage({viewport:{width:1000,height:700}});const errors=[];page.on('pageerror',error=>errors.push(error.message));
+ await page.addInitScript(()=>{window.latest='v0.2.3';window.failCheck=false;window.failOpen=false;window.opened=[];window.__TAURI_INTERNALS__={invoke:async(command,args)=>{if(command==='plugin:app|version')return '0.2.2';if(command==='check_app_update'){if(window.failCheck)throw Error('offline');return{currentVersion:'0.2.2',latestVersion:window.latest,releaseUrl:'https://github.com/Sorigedo/DBTerm/releases/latest'};}if(command==='open_url'){if(window.failOpen)throw Error('failed');window.opened.push(args.url);return;}throw Error(command)}};});
+ const url='http://127.0.0.1:'+server.httpServer.address().port+'/__prompt';
+ await page.goto(url);await page.waitForFunction(()=>window.ready);await page.locator('#outside').focus();
+ const dialog=page.getByRole('dialog',{name:'发现新版本'});await dialog.waitFor({timeout:15000});assert.ok((await dialog.innerText()).includes('0.2.3'));assert.ok((await dialog.innerText()).includes('0.2.2'));assert.equal(await page.getByRole('button',{name:'稍后提醒',exact:true}).evaluate(button=>button===document.activeElement),true);
+ await page.getByRole('button',{name:'跳过此版本',exact:true}).click();assert.equal(await dialog.count(),0);assert.equal(await page.locator('#outside').evaluate(button=>button===document.activeElement),true);assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('dbterm-update-preference')).skippedVersion),'v0.2.3');assert.ok(await page.evaluate(()=>!!window.updateStore.getState().release),'skip preserves update badge data');
+ await page.reload();await page.waitForFunction(()=>window.ready);await page.evaluate(()=>window.checkUpdate());assert.equal(await dialog.count(),0,'skip survives restart');
+ await page.evaluate(()=>{window.latest='v0.2.4';return window.checkUpdate()});await dialog.waitFor();await page.getByRole('button',{name:'稍后提醒',exact:true}).click();assert.ok(await page.evaluate(()=>JSON.parse(localStorage.getItem('dbterm-update-preference')).remindAfter>Date.now()+23*3600*1000));
+ await page.reload();await page.waitForFunction(()=>window.ready);await page.evaluate(()=>{window.latest='v0.2.4';return window.checkUpdate()});assert.equal(await dialog.count(),0,'delay survives restart');
+ await page.evaluate(()=>window.checkUpdate(true));await dialog.waitFor();await page.keyboard.press('Escape');assert.equal(await dialog.count(),0);
+ await page.evaluate(()=>window.checkUpdate(true));await dialog.waitFor();await page.evaluate(()=>{window.failOpen=true});await page.getByRole('button',{name:'前往更新',exact:true}).click();assert.equal(await dialog.count(),1,'failed browser launch keeps dialog');await page.evaluate(()=>{window.failOpen=false});
+ await page.screenshot({path:'/tmp/dbterm-update-dialog-light.png'});await page.evaluate(async()=>{const{applyTheme}=await import('/src/stores/settingsStore.ts');applyTheme('jetbrainsGraphite',false)});await page.screenshot({path:'/tmp/dbterm-update-dialog-dark.png'});
+ await page.getByRole('button',{name:'前往更新',exact:true}).click();assert.equal(await dialog.count(),0);assert.deepEqual(await page.evaluate(()=>window.opened),['https://github.com/Sorigedo/DBTerm/releases/latest']);
+ await page.evaluate(()=>{window.failCheck=true;return window.checkUpdate()});assert.equal(await dialog.count(),0,'offline automatic check remains silent');
+ await page.evaluate(()=>{window.failCheck=false;window.latest='v0.2.2';return window.checkUpdate(true)});assert.equal(await dialog.count(),0,'installed latest does not prompt');
+ await page.evaluate(()=>{window.latest='v0.2.4';return window.checkUpdate(true)});await dialog.waitFor();await page.setViewportSize({width:360,height:640});assert.ok(await dialog.evaluate(element=>element.getBoundingClientRect().right<=window.innerWidth&&element.getBoundingClientRect().left>=0));
+ await page.evaluate(()=>window.stopUpdates());assert.deepEqual(errors,[]);console.log('PASS startup prompt, persistent skip/delay, new-version prompt, manual override, Escape/focus, open failure recovery, release link, offline/latest silence, badge data preservation and narrow layout; mocked native IPC.');
+} finally {await browser?.close();await server.close();await rm(fixture,{recursive:true,force:true});}

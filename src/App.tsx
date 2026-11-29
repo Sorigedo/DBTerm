@@ -3,6 +3,7 @@ import ActivityBar from './components/ActivityBar'
 import AssetPanel from './components/AssetPanel'
 import Workspace from './components/Workspace'
 import Toaster from './components/Toaster'
+import AppUpdateDialog from './components/AppUpdateDialog'
 import ExportTaskDock from './components/ExportTaskDock'
 import DbErrorBar from './components/DbErrorBar'
 import GlobalTooltip from './components/GlobalTooltip'
@@ -338,6 +339,7 @@ export default function App() {
         </Suspense>
       )}
       <Toaster />
+      <AppUpdateDialog />
       <ExportTaskDock />
       <ConfirmDialog />
       <QuitGuard />

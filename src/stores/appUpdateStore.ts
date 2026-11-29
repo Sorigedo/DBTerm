@@ -3,12 +3,14 @@ import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import appPackage from '../../package.json'
 import { isNewerRelease } from '../utils/appUpdateVersion'
+import { shouldPromptUpdate, type UpdatePreference } from '../utils/appUpdatePrompt'
 import { toast } from './toastStore'
 
 const LATEST_RELEASE_URL = 'https://github.com/Sorigedo/DBTerm/releases/latest'
 
 interface ReleaseInfo { currentVersion: string; latestVersion: string; releaseUrl: string }
 interface UpdateState {
+  promptOpen: boolean
   currentVersion: string
   release: ReleaseInfo | null
   checking: boolean
@@ -18,6 +20,7 @@ interface UpdateState {
 }
 
 export const useAppUpdateStore = create<UpdateState>(() => ({
+  promptOpen: false,
   currentVersion: appPackage.version,
   release: null,
   checking: false,
@@ -25,6 +28,26 @@ export const useAppUpdateStore = create<UpdateState>(() => ({
   manualCheck: false,
   error: '',
 }))
+
+const PREFERENCE_KEY = 'dbterm-update-preference'
+let dismissedVersion = ''
+function updatePreference(): UpdatePreference {
+  try {
+    const value = JSON.parse(localStorage.getItem(PREFERENCE_KEY) || '{}')
+    return { skippedVersion: typeof value?.skippedVersion === 'string' ? value.skippedVersion : undefined, remindAfter: typeof value?.remindAfter === 'number' ? value.remindAfter : undefined }
+  } catch { return {} }
+}
+export function dismissUpdatePrompt(action: 'later' | 'skip' | 'opened' = 'later') {
+  const release = useAppUpdateStore.getState().release
+  if (release) {
+    dismissedVersion = release.latestVersion
+    const preference = updatePreference()
+    if (action === 'skip') preference.skippedVersion = release.latestVersion
+    if (action === 'later' || action === 'opened') preference.remindAfter = Date.now() + 24 * 60 * 60 * 1000
+    try { localStorage.setItem(PREFERENCE_KEY, JSON.stringify(preference)) } catch { /* 当前窗口仍不重复提示 */ }
+  }
+  useAppUpdateStore.setState({ promptOpen: false })
+}
 
 let versionRequest: Promise<void> | undefined
 export function loadAppVersion(): Promise<void> {
@@ -37,8 +60,10 @@ export function loadAppVersion(): Promise<void> {
 export async function openAppRelease() {
   try {
     await invoke('open_url', { url: LATEST_RELEASE_URL })
+    return true
   } catch (error) {
     toast.error('无法打开下载页面：' + String(error), { transient: true })
+    return false
   }
 }
 
@@ -73,7 +98,9 @@ export function checkAppUpdate(manual = false): Promise<void> {
       const info = await invoke<ReleaseInfo | null>('check_app_update')
       const currentVersion = info?.currentVersion ?? useAppUpdateStore.getState().currentVersion
       const release = info && isNewerRelease(info.latestVersion, currentVersion) ? info : null
-      useAppUpdateStore.setState({ currentVersion, release, checked: true, error: '' })
+      const manual = useAppUpdateStore.getState().manualCheck
+      const promptOpen = !!release && (manual || (dismissedVersion !== release.latestVersion && shouldPromptUpdate(release.latestVersion, currentVersion, updatePreference(), Date.now())))
+      useAppUpdateStore.setState({ currentVersion, release, checked: true, error: '', promptOpen })
     } catch (error) {
       useAppUpdateStore.setState({ error: '检查更新失败，请稍后重试：' + String(error) })
     } finally {
