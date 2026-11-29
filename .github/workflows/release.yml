@@ -241,7 +241,14 @@ jobs:
           if [ -n "${INPUT_RELEASE_NOTES:-}" ]; then
             printf '%s\n\n' "$INPUT_RELEASE_NOTES" > release-notes.md
           else
-            cp docs/releases/0.2.1.md release-notes.md
+            cat > release-notes.md <<'NOTES'
+          ## DBTerm v${{ steps.app-version.outputs.version }}
+
+          - 优化资源占用与安装包体积，提升使用流畅度。
+          - 完善常用工具与搜索交互体验。
+          - 改进版本更新提示与应用信息展示。
+          - 调整部分界面布局，修复已知问题。
+          NOTES
           fi
 
           cat >> release-notes.md <<'EOF'

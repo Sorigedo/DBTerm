@@ -3,6 +3,18 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
+# Local documentation and audit material
+/docs/
+*.md
+*.mdx
+*.rst
+*.adoc
+*.pdf
+*.doc
+*.docx
+# Vendored documentation is embedded into Rust sources at compile time.
+!src-tauri/vendor/**
+
 # Rust local configuration
 .cargo/
 
