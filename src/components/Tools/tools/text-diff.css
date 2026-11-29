@@ -1,0 +1,48 @@
+.text-diff-tool { max-width: 1480px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.text-diff-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.text-diff-status { color: var(--text-muted); font-size: 12px; }
+.text-diff-navigation, .text-diff-footer > div { display: flex; gap: 7px; }
+.text-diff-tool button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
+.text-diff-tool button:hover:not(:disabled) { background: var(--surface-hover); }
+.text-diff-tool button:disabled { opacity: .45; cursor: default; }
+.text-diff-panel { min-width: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.text-diff-headings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.text-diff-headings > div { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 10px 12px; }
+.text-diff-headings > div + div { border-left: 1px solid var(--border); }
+.text-diff-headings > div > span { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
+.text-diff-headings strong { font-size: 12px; font-weight: 600; color: var(--text-bright); }
+.text-diff-headings small { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text-diff-headings button { flex-shrink: 0; }
+/* MergeView shares this vertical viewport: aligned lines always scroll together. */
+.text-diff-editors .cm-mergeView { height: clamp(320px, calc(100vh - 265px), 850px); overflow: auto; background: var(--surface); }
+.text-diff-editors .cm-mergeViewEditors { min-height: 100%; }
+.text-diff-editors .cm-mergeViewEditor { min-width: 0; }
+.text-diff-editors .cm-mergeViewEditor + .cm-mergeViewEditor { border-left: 1px solid var(--border); }
+.text-diff-editors .cm-editor { min-height: 100%; }
+.text-diff-editors .cm-editor.cm-focused { outline: none; }
+.text-diff-editors .cm-content { padding: 9px 0; line-height: 1.7; }
+.text-diff-editors .cm-placeholder { color: var(--text-muted); }
+.text-diff-editors .cm-merge-a .cm-changedLine { background: color-mix(in srgb, var(--error) 11%, transparent) !important; }
+.text-diff-editors .cm-merge-b .cm-changedLine { background: color-mix(in srgb, var(--success) 12%, transparent) !important; }
+.text-diff-editors .cm-merge-a .cm-changedText { background: color-mix(in srgb, var(--error) 24%, transparent) !important; text-decoration: none; }
+.text-diff-editors .cm-merge-b .cm-changedText { background: color-mix(in srgb, var(--success) 26%, transparent) !important; text-decoration: none; }
+.text-diff-editors .cm-merge-a .cm-changedLineGutter { background: var(--error) !important; }
+.text-diff-editors .cm-merge-b .cm-changedLineGutter { background: var(--success) !important; }
+.text-diff-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.text-diff-legend { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--text-muted); font-size: 11px; }
+.text-diff-legend i { width: 8px; height: 8px; border-radius: 2px; }
+.text-diff-legend--deleted { background: var(--error); }
+.text-diff-legend--inserted { background: var(--success); margin-left: 8px; }
+@media (max-width: 650px) {
+  .text-diff-headings > div { padding: 9px 7px; gap: 5px; flex-wrap: wrap; }
+  .text-diff-headings > div > span { flex-basis: 100%; }
+  .text-diff-footer { flex-wrap: wrap; }
+  .text-diff-editors .cm-mergeView { height: 420px; }
+  .text-diff-toolbar { align-items: flex-start; }
+}
+
+.text-diff-editors .cm-panels { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+.text-diff-editors .cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 8px; font-size: 11px; }
+.text-diff-editors .cm-search input[type=text] { min-width: 70px; width: 130px; border: 1px solid var(--border); border-radius: 5px; padding: 4px 6px; background: var(--surface); color: var(--text); }
+.text-diff-editors .cm-search label { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.text-diff-editors .cm-search button { min-height: 24px; padding: 3px 6px; font-size: 11px; }

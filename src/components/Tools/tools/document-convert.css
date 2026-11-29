@@ -1,0 +1,73 @@
+.tool-page--documentConvert .tool-page__header,
+.tool-page--documentConvert .docconvert-tool,
+.tool-page--documentConvert .tool-shell.docconvert-shell { width: 100%; max-width: 1080px; }
+.docconvert-shell { max-width: 1080px; gap: 16px; }
+.docflow-intro { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.docflow-intro p { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.docflow-link { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 6px; padding: 4px 0; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
+.docflow-link:hover { text-decoration: underline; }
+.docflow-empty { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(280px, 1fr); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--surface); }
+.docflow-picker { min-height: 290px; padding: 30px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; border: 0; border-right: 1px solid var(--border-subtle); background: var(--surface); color: var(--text-muted); font-size: 12px; line-height: 1.6; text-align: center; cursor: pointer; }
+.docflow-picker:hover { background: var(--surface-hover); }
+.docflow-picker__icon { color: var(--accent); margin-bottom: 2px; }
+.docflow-picker strong { font-size: 15px; color: var(--text-bright); }
+.docflow-picker__action { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 16px; margin-top: 7px; border: 1px solid var(--border); border-radius: 8px; color: var(--text-bright); background: var(--surface-2); }
+.docflow-support { padding: 24px; display: flex; flex-direction: column; gap: 9px; }
+.docflow-support h3 { margin: 0 0 8px; color: var(--text-bright); font-size: 13px; font-weight: 600; }
+.docflow-support > div { display: grid; grid-template-columns: minmax(0, 1fr) 14px 78px; align-items: center; gap: 12px; color: var(--text); font-size: 12px; }
+.docflow-support strong { color: var(--text-bright); font-size: 12px; font-weight: 500; }
+.docflow-support svg { color: var(--text-muted); }
+.docflow-support small { margin: -3px 0 9px; color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+.docflow-footnote { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 20px; border-top: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+.docconvert-tool .docflow-workbench { display: flex; flex-direction: column; gap: 0; padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.docflow-source { display: flex; align-items: center; gap: 12px; padding: 18px 20px; background: var(--surface-2); }
+.docflow-step { display: inline-flex; width: 21px; height: 21px; flex-shrink: 0; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 50%; color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.docflow-source__icon { display: inline-flex; flex-shrink: 0; color: var(--accent); }
+.docflow-source__name { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 5px; }
+.docflow-source__name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--text-bright); }
+.docflow-source__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-size: 11px; }
+.docflow-filetype { flex-shrink: 0; color: var(--text-muted); font-size: 11px; }
+.docflow-section { padding: 20px; border-top: 1px solid var(--border-subtle); }
+.docflow-section__heading { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.docflow-section__heading h3 { margin: 0; color: var(--text-bright); font-size: 13px; font-weight: 600; }
+.docconvert-tool .docflow-targets { display: flex; flex-wrap: wrap; gap: 9px; width: auto; }
+.docconvert-tool .docflow-targets > button { display: inline-flex; align-items: center; justify-content: flex-start; min-width: 142px; min-height: 38px; gap: 8px; padding: 8px 12px; border-radius: 8px; }
+.docflow-targets button > span { flex: 1; text-align: left; }
+.docflow-format-note { margin: 10px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.7; }
+.docflow-text-workspace { padding: 0 20px 20px; }
+.docflow-text-workspace .docconvert-text-editor { padding: 0; margin: 0 0 14px; border: 1px solid var(--border-subtle); border-radius: 8px; overflow: hidden; }
+.docflow-text-workspace .docconvert-text-editor__head { padding: 9px 12px; background: var(--surface-2); border-bottom: 1px solid var(--border-subtle); }
+.docflow-text-workspace .docconvert-text-editor .tool-textarea { display: block; min-height: 200px; max-height: 480px; border: 0; border-radius: 0; margin: 0; }
+.docflow-advanced { border: 1px solid var(--border-subtle); border-radius: 8px; }
+.docflow-advanced summary { display: flex; align-items: center; gap: 8px; min-height: 39px; padding: 8px 12px; color: var(--text); cursor: pointer; list-style: none; font-size: 12px; }
+.docflow-advanced summary::-webkit-details-marker { display: none; }
+.docflow-advanced summary small { margin-left: auto; color: var(--text-muted); font-size: 11px; }
+.docflow-advanced summary > svg:last-child { transition: transform .15s; }
+.docflow-advanced[open] summary > svg:last-child { transform: rotate(180deg); }
+.docflow-advanced__body { padding: 14px 12px; border-top: 1px solid var(--border-subtle); }
+.docflow-advanced__body .docconvert-switch { justify-content: flex-start; margin-bottom: 14px; }
+.docflow-advanced__body .docconvert-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.docflow-save__row { display: flex; align-items: stretch; gap: 10px; }
+.docflow-save__path { min-width: 0; flex: 1; display: flex; align-items: center; gap: 9px; padding: 9px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; color: var(--text-muted); font-size: 12px; cursor: pointer; }
+.docflow-save__path > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; flex: 1; }
+.docflow-save__path:hover { border-color: var(--accent); color: var(--text); }
+.docconvert-tool .docflow-save__row .docconvert-run-btn { flex-shrink: 0; min-width: 120px; height: auto; min-height: 38px; }
+.docflow-complete { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--text); font-size: 12px; }
+.docflow-complete > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.docflow-complete > svg { flex-shrink: 0; color: var(--accent); }
+.docflow-complete .docflow-link { margin-left: auto; }
+@media (max-width: 760px) {
+  .docflow-empty { grid-template-columns: minmax(0, 1fr); }
+  .docflow-picker { min-height: 230px; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  .docflow-support { padding: 20px; }
+  .docflow-footnote { flex-direction: column; align-items: flex-start; }
+  .docflow-source { gap: 9px; padding: 15px; }
+  .docflow-filetype { display: none; }
+  .docflow-section { padding: 16px; }
+  .docflow-text-workspace { padding: 0 16px 16px; }
+  .docflow-save__row { flex-wrap: wrap; }
+  .docflow-save__path { flex-basis: 100%; }
+  .docconvert-tool .docflow-save__row .docconvert-run-btn { width: 100%; }
+}
+
+.docflow-support .docflow-support__reverse { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border-subtle); }

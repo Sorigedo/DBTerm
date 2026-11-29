@@ -1,5 +1,9 @@
-import { CheckCircle2, ChevronRight, Copy, FileInput, Languages, Minimize2, Save, Trash2, Undo2 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FileInput, Languages, Minimize2, Save, Search, Trash2, Undo2 } from 'lucide-react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { COMMON_ZONES, formatZonedTime, parseTimestamp, parseZonedTime, timezoneItems, zoneOffsetLabel, type TimestampUnit, type TimePrecision } from './timezone'
+import './timestamp.css'
+import { parseColor } from './color'
 import { toast } from '../../../stores/toastStore'
 
 function copyText(text: string) {
@@ -40,12 +44,12 @@ function Result({ value }: { value: string }) {
   )
 }
 
-function ToolFooter({ value, onClear, filename }: { value: string; onClear: () => void; filename: string }) {
+function ToolFooter({ value, onClear, filename, canClear = !!value }: { value: string; onClear: () => void; filename: string; canClear?: boolean }) {
   return (
     <div className="tool-actions tool-actions--right">
       <button className="tool-actions__copy" onClick={() => copyText(value)} disabled={!value}><Copy size={13} />复制</button>
       <button onClick={() => saveText(value, filename)} disabled={!value}><Save size={13} />保存本地</button>
-      <button className="tool-btn-danger" onClick={() => { onClear(); toast.success('已清空') }} disabled={!value}><Trash2 size={14} /> 清空</button>
+      <button className="tool-btn-danger" onClick={() => { onClear(); toast.success('已清空') }} disabled={!canClear}><Trash2 size={14} /> 清空</button>
     </div>
   )
 }
@@ -139,13 +143,55 @@ function JsonTreeRowView({ row, line, onToggle }: {
 }
 
 export function JsonTool() {
+  const jsonRoot = useRef<HTMLDivElement>(null)
+  const resultViewport = useRef<HTMLDivElement>(null)
+  const sourceViewport = useRef<HTMLTextAreaElement>(null)
+  const [resultWindow, setResultWindow] = useState({ top: 0, height: 700 })
+  const [sourceWindow, setSourceWindow] = useState({ top: 0, height: 700 })
+  useEffect(() => {
+    const result = resultViewport.current
+    const source = sourceViewport.current
+    if (!result || !source) return
+    let frame = 0
+    const measure = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        setResultWindow(previous => previous.top === result.scrollTop && previous.height === result.clientHeight ? previous : { top: result.scrollTop, height: result.clientHeight })
+        setSourceWindow(previous => previous.top === source.scrollTop && previous.height === source.clientHeight ? previous : { top: source.scrollTop, height: source.clientHeight })
+      })
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(result)
+    observer.observe(source)
+    result.addEventListener('scroll', measure, { passive: true })
+    source.addEventListener('scroll', measure, { passive: true })
+    measure()
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); result.removeEventListener('scroll', measure); source.removeEventListener('scroll', measure) }
+  }, [])
+  const [searchQuery, setSearchQuery] = useState('')
+  useEffect(() => {
+    const root = jsonRoot.current?.closest('.tool-page')
+    if (!root) return
+    const update = (event: Event) => setSearchQuery((event as CustomEvent<string>).detail ?? '')
+    root.addEventListener('tool-search-query', update)
+    return () => root.removeEventListener('tool-search-query', update)
+  }, [])
   const [source, setSource] = useState(() => localStorage.getItem('tool-json-draft') ?? '')
   const [result, setResult] = useState('')
   const [err, setErr] = useState('')
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const sourceLines = useMemo(() => Math.max(1, source.split('\n').length), [source])
   const resultJson = useMemo(() => parseMaybeJson(result), [result])
-  const resultRows = useMemo(() => resultJson ? flattenJsonRows(resultJson, collapsed) : [], [resultJson, collapsed])
+  const searching = Boolean(searchQuery)
+  const resultRows = useMemo(() => !searching && resultJson ? flattenJsonRows(resultJson, collapsed) : [], [resultJson, collapsed, searching])
+  const virtualTree = resultRows.length > 500
+  const firstResultRow = virtualTree ? Math.max(0, Math.min(resultRows.length - 1, Math.floor(resultWindow.top / 23)) - 8) : 0
+  const lastResultRow = virtualTree ? Math.min(resultRows.length, firstResultRow + Math.ceil(resultWindow.height / 23) + 17) : resultRows.length
+  const visibleResultRows = virtualTree ? resultRows.slice(firstResultRow, lastResultRow) : resultRows
+  const gutterLineHeight = 12.5 * 1.55
+  const virtualGutter = sourceLines > 500
+  const firstSourceLine = virtualGutter ? Math.max(0, Math.floor(sourceWindow.top / gutterLineHeight) - 4) : 0
+  const visibleSourceLines = virtualGutter ? Math.min(sourceLines - firstSourceLine, Math.ceil(sourceWindow.height / gutterLineHeight) + 9) : sourceLines
 
   useEffect(() => {
     localStorage.setItem('tool-json-draft', source)
@@ -232,15 +278,18 @@ export function JsonTool() {
   }
 
   return (
-    <div className="json-tool">
+    <div ref={jsonRoot} className="json-tool">
       <div className="json-editors">
         <div className="json-editor-wrap">
           <div className="json-editor__title">原文输入</div>
           <div className="json-editor">
-            <div className="json-editor__lines" aria-hidden="true">
-              {Array.from({ length: sourceLines }, (_, i) => <span key={i}>{i + 1}</span>)}
+            <div className="json-editor__lines" aria-hidden="true" style={{ position: 'relative', minHeight: 0 }}>
+              <div style={{ position: 'absolute', top: 10, right: 0, left: 0, transform: 'translateY(' + (firstSourceLine * gutterLineHeight - sourceWindow.top) + 'px)' }}>
+                {Array.from({ length: Math.max(0, visibleSourceLines) }, (_, i) => <span key={firstSourceLine + i}>{firstSourceLine + i + 1}</span>)}
+              </div>
             </div>
             <textarea
+              ref={sourceViewport}
               className="json-editor__textarea"
               value={source}
               placeholder="粘贴 JSON..."
@@ -261,10 +310,14 @@ export function JsonTool() {
               </span>
             )}
           </div>
-          <div className="json-result-view">
-            {resultJson ? (
-              <div className="json-tree">
-                {resultRows.map((row, i) => <JsonTreeRowView key={row.key} row={row} line={i + 1} onToggle={toggleNode} />)}
+          <div ref={resultViewport} className="json-result-view">
+            {searchQuery && result ? (
+              <pre data-tool-search-full-json>{result}</pre>
+            ) : resultJson ? (
+              <div className="json-tree" style={virtualTree ? { height: resultRows.length * 23, position: 'relative' } : undefined}>
+                <div style={virtualTree ? { position: 'absolute', top: firstResultRow * 23, minWidth: '100%' } : undefined}>
+                  {visibleResultRows.map((row, i) => <JsonTreeRowView key={row.key} row={row} line={firstResultRow + i + 1} onToggle={toggleNode} />)}
+                </div>
               </div>
             ) : result ? (
               <pre>{result}</pre>
@@ -297,7 +350,7 @@ export function JsonTool() {
 
 export function Base64Tool() {
   const [input, setInput] = useState('')
-  const [output, setOutput] = useState('')
+  const [output, setOutput] = useState<string | null>(null)
   const encode = () => setOutput(btoa(unescape(encodeURIComponent(input))))
   const decode = () => {
     try { setOutput(decodeURIComponent(escape(atob(input.trim())))) }
@@ -313,22 +366,22 @@ export function Base64Tool() {
   }
   return (
     <ToolShell>
-      <TextArea value={input} onChange={setInput} placeholder="输入文本或 Base64..." />
+      <TextArea value={input} onChange={value => { setInput(value); setOutput(null) }} placeholder="输入文本或 Base64..." />
       <div className="tool-actions">
         <button onClick={encode}>编码</button>
         <button onClick={decode}>解码</button>
         <button onClick={encodeUrl}>URL Safe 编码</button>
         <button onClick={decodeUrl}>URL Safe 解码</button>
       </div>
-      <Result value={output} />
-      <ToolFooter value={output || input} onClear={() => { setInput(''); setOutput('') }} filename="base64.txt" />
+      <Result value={output ?? ''} />
+      <ToolFooter canClear={!!input || output !== null} value={output ?? input} onClear={() => { setInput(''); setOutput(null) }} filename="base64.txt" />
     </ToolShell>
   )
 }
 
 export function UrlTool() {
   const [input, setInput] = useState('')
-  const [output, setOutput] = useState('')
+  const [output, setOutput] = useState<string | null>(null)
   const params = useMemo(() => {
     try {
       const u = input.includes('://') ? new URL(input) : new URL(`http://x.local/?${input.replace(/^\?/, '')}`)
@@ -337,7 +390,7 @@ export function UrlTool() {
   }, [input])
   return (
     <ToolShell>
-      <TextArea value={input} onChange={setInput} placeholder="输入 URL、查询字符串或普通文本..." />
+      <TextArea value={input} onChange={value => { setInput(value); setOutput(null) }} placeholder="输入 URL、查询字符串或普通文本..." />
       <div className="tool-actions">
         <button onClick={() => setOutput(encodeURIComponent(input))}>组件编码</button>
         <button onClick={() => {
@@ -351,67 +404,176 @@ export function UrlTool() {
         }}>整段 URL 解码</button>
         <button onClick={() => setOutput(params || '未发现查询参数')}>解析参数</button>
       </div>
-      <Result value={output || params} />
-      <ToolFooter value={output || params || input} onClear={() => { setInput(''); setOutput('') }} filename="url-result.txt" />
+      <Result value={output ?? params} />
+      <ToolFooter canClear={!!input || output !== null} value={output ?? (params || input)} onClear={() => { setInput(''); setOutput(null) }} filename="url-result.txt" />
     </ToolShell>
   )
 }
 
+function TimestampZoneSelect({ value, onChange, multiple = false }: { value: string[]; onChange: (zones: string[]) => void; multiple?: boolean }) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [position, setPosition] = useState<{ top?: number; bottom?: number; left: number; width: number; maxHeight: number }>()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const search = useRef<HTMLInputElement>(null)
+  const items = useMemo(timezoneItems, [])
+  useEffect(() => {
+    if (!open) return
+    const place = () => {
+      const rect = trigger.current?.getBoundingClientRect()
+      if (!rect) return
+      const below = window.innerHeight - rect.bottom - 12
+      const above = rect.top - 12
+      const up = below < 240 && above > below
+      const width = Math.min(Math.max(rect.width, 300), window.innerWidth - 24)
+      setPosition({
+        ...(up ? { bottom: window.innerHeight - rect.top + 5 } : { top: rect.bottom + 5 }),
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+        width, maxHeight: Math.min(380, Math.max(100, up ? above : below)),
+      })
+    }
+    const outside = (event: MouseEvent) => {
+      if (!trigger.current?.contains(event.target as Node) && !panel.current?.contains(event.target as Node)) setOpen(false)
+    }
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); trigger.current?.focus() }
+    }
+    place()
+    const focus = window.setTimeout(() => search.current?.focus(), 0)
+    document.addEventListener('mousedown', outside, true)
+    document.addEventListener('keydown', keydown, true)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', place, true)
+    return () => {
+      window.clearTimeout(focus)
+      document.removeEventListener('mousedown', outside, true)
+      document.removeEventListener('keydown', keydown, true)
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', place, true)
+    }
+  }, [open])
+  const filtered = items.filter(item => (item.label + ' ' + item.value).toLowerCase().includes(query.trim().toLowerCase()))
+  const selected = items.find(item => item.value === value[0])
+  return <>
+    <button ref={trigger} type="button" className="timestamp-zone-trigger" aria-expanded={open} aria-haspopup="dialog"
+      aria-label={multiple ? '选择展示时区' : '选择输入时区'} title={multiple ? '添加或移除展示时区，UTC 始终显示' : selected?.label}
+      onClick={() => { setQuery(''); setOpen(current => !current) }}>
+      <span>{multiple ? '选择时区（' + value.length + '）' : selected?.label ?? value[0]}</span><ChevronDown size={13} />
+    </button>
+    {open && position && createPortal(<div ref={panel} className="timestamp-zone-menu" role="dialog" aria-label={multiple ? '展示时区' : '输入时区'} style={position}>
+      <div className="timestamp-zone-search"><Search size={14} /><input ref={search} value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索城市或时区" aria-label="搜索时区" /></div>
+      <div className="timestamp-zone-options">
+        {filtered.map(item => {
+          const active = value.includes(item.value)
+          const fixed = multiple && item.value === 'UTC'
+          return <button key={item.value} type="button" className={active ? 'is-selected' : ''} aria-pressed={active} disabled={fixed}
+            onClick={() => { onChange(multiple ? (active ? value.filter(zone => zone !== item.value) : [...value, item.value]) : [item.value]); if (!multiple) setOpen(false) }}>
+            <span>{item.label}{fixed && <small> 默认</small>}</span>{active && <Check size={14} />}
+          </button>
+        })}
+        {!filtered.length && <div className="timestamp-zone-empty">未找到匹配的时区</div>}
+      </div>
+      {multiple && <div className="timestamp-zone-menu-footer"><span>UTC 始终显示</span><button type="button" onClick={() => { setOpen(false); trigger.current?.focus() }}>完成</button></div>}
+    </div>, document.body)}
+  </>
+}
+
 export function TimestampTool() {
-  const [ts, setTs] = useState(String(Date.now()))
-  const [dateText, setDateText] = useState('')
-  const n = Number(ts.trim())
-  const ms = Number.isFinite(n) ? (ts.trim().length <= 10 ? n * 1000 : n) : NaN
-  const date = Number.isFinite(ms) ? new Date(ms) : null
-  const fromDateText = () => {
-    const d = new Date(dateText)
-    if (!Number.isNaN(d.getTime())) setTs(String(d.getTime()))
+  const [initialTime] = useState(Date.now)
+  const [localZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
+  const [mode, setMode] = useState<'timestamp' | 'date'>('timestamp')
+  const [unit, setUnit] = useState<TimestampUnit>('milliseconds')
+  const [ts, setTs] = useState(String(initialTime))
+  const [dateText, setDateText] = useState(() => formatZonedTime(initialTime, localZone, 'millisecond'))
+  const [sourceZone, setSourceZone] = useState(localZone)
+  const [zones, setZones] = useState(() => [...new Set(['UTC', localZone])])
+  const [showSeconds, setShowSeconds] = useState(true)
+  const [showMilliseconds, setShowMilliseconds] = useState(false)
+  const [occurrence, setOccurrence] = useState('')
+  const conversion = useMemo(() => {
+    const input = mode === 'timestamp' ? ts : dateText
+    if (!input.trim()) return { candidates: [] as number[], error: '' }
+    try {
+      return { candidates: mode === 'timestamp' ? [parseTimestamp(ts, unit)] : parseZonedTime(dateText, sourceZone), error: '' }
+    } catch (error) { return { candidates: [] as number[], error: error instanceof Error ? error.message : '无法转换此时间' } }
+  }, [mode, ts, dateText, unit, sourceZone])
+  const ambiguous = conversion.candidates.length > 1
+  const ms = conversion.candidates[ambiguous ? Number(occurrence) : 0]
+  const valid = ms !== undefined && (!ambiguous || occurrence !== '')
+  const precision: TimePrecision = showMilliseconds ? 'millisecond' : showSeconds ? 'second' : 'minute'
+  const resultRows = valid ? zones.map(zone => ({
+    zone, label: COMMON_ZONES[zone] ?? zone, time: formatZonedTime(ms, zone, precision), offset: zoneOffsetLabel(ms, zone),
+  })) : []
+  const result = valid ? ['时间戳（秒）：' + ms / 1000, '时间戳（毫秒）：' + ms, ...resultRows.map(row => row.label + '（' + row.zone + '，' + row.offset + '）：' + row.time)].join('\n') : ''
+  const switchMode = (next: 'timestamp' | 'date') => {
+    if (valid) {
+      if (next === 'timestamp') setTs(String(unit === 'seconds' ? ms / 1000 : ms))
+      else setDateText(formatZonedTime(ms, sourceZone, 'millisecond'))
+    }
+    setOccurrence(''); setMode(next)
   }
-  const result = date
-    ? `本地时间：${date.toLocaleString()}\nISO：${date.toISOString()}\nUTC：${date.toUTCString()}\n秒：${Math.floor(ms / 1000)}\n毫秒：${ms}`
-    : '时间戳无效'
-  return (
-    <div className="time-tool">
-      <div className="time-tool__grid">
-        <section className="time-tool__panel">
-          <div className="time-tool__label">时间戳转时间</div>
-          <input className="tool-input" value={ts} onChange={e => setTs(e.target.value)} placeholder="支持秒或毫秒" />
-          <div className="tool-actions">
-            <button onClick={() => setTs(String(Date.now()))}>当前毫秒</button>
-            <button onClick={() => setTs(String(Math.floor(Date.now() / 1000)))}>当前秒</button>
-          </div>
-        </section>
-
-        <section className="time-tool__panel">
-          <div className="time-tool__label">时间转时间戳</div>
-          <div className="tool-row">
-            <input className="tool-input" value={dateText} onChange={e => setDateText(e.target.value)} placeholder="2026-07-22 12:30:00" />
-            <button className="tool-inline-btn" onClick={fromDateText}>转换</button>
-          </div>
-        </section>
-      </div>
-
-      <div className="time-tool__result">
-        <div className="time-tool__result-head">
-          <span>转换结果</span>
+  const useNow = () => {
+    const now = Date.now()
+    setTs(String(unit === 'seconds' ? now / 1000 : now))
+    setDateText(formatZonedTime(now, sourceZone, 'millisecond'))
+    setOccurrence('')
+  }
+  return <div className="timestamp-tool">
+    <section className="timestamp-input-section">
+      <div className="timestamp-toolbar">
+        <div className="timestamp-mode" aria-label="转换方式">
+          <button type="button" className={mode === 'timestamp' ? 'is-active' : ''} onClick={() => switchMode('timestamp')}>时间戳转时间</button>
+          <button type="button" className={mode === 'date' ? 'is-active' : ''} onClick={() => switchMode('date')}>时间转时间戳</button>
         </div>
-        <div className="time-tool__result-grid">
-          {date ? (
-            <>
-              <div><span>本地时间</span><strong>{date.toLocaleString()}</strong></div>
-              <div><span>ISO</span><strong>{date.toISOString()}</strong></div>
-              <div><span>UTC</span><strong>{date.toUTCString()}</strong></div>
-              <div><span>秒</span><strong>{Math.floor(ms / 1000)}</strong></div>
-              <div><span>毫秒</span><strong>{ms}</strong></div>
-            </>
-          ) : (
-            <div><span>状态</span><strong>时间戳无效</strong></div>
-          )}
+        <button type="button" className="timestamp-now" onClick={useNow}>当前时间</button>
+      </div>
+      <div className="timestamp-input-row">
+        <label className="timestamp-main-input"><span>{mode === 'timestamp' ? 'Unix 时间戳' : '日期时间'}</span>
+          <input className="tool-input" aria-label={mode === 'timestamp' ? 'Unix 时间戳' : '日期时间'} spellCheck={false}
+            value={mode === 'timestamp' ? ts : dateText} placeholder={mode === 'timestamp' ? '输入时间戳' : 'YYYY-MM-DD HH:mm:ss.SSS'}
+            onChange={event => { if (mode === 'timestamp') setTs(event.target.value); else setDateText(event.target.value); setOccurrence('') }} />
+        </label>
+        <div className="timestamp-source"><span>{mode === 'timestamp' ? '时间戳单位' : '输入时区'}</span>
+          {mode === 'timestamp' ? <select aria-label="时间戳单位" value={unit} onChange={event => {
+            const nextUnit = event.target.value as TimestampUnit
+            if (valid) setTs(String(nextUnit === 'seconds' ? ms / 1000 : ms))
+            setUnit(nextUnit)
+          }}><option value="seconds">秒（s）</option><option value="milliseconds">毫秒（ms）</option></select>
+            : <TimestampZoneSelect value={[sourceZone]} onChange={next => {
+              setSourceZone(next[0]); setOccurrence('')
+            }} />}
         </div>
       </div>
-      <ToolFooter value={result} onClear={() => { setTs(''); setDateText('') }} filename="timestamp.txt" />
+      {conversion.error && <p className="timestamp-message" role="status">{conversion.error}</p>}
+      {ambiguous && <label className="timestamp-ambiguity"><span>此时间在夏令时切换时出现两次，请选择</span>
+        <select aria-label="重复时间选择" value={occurrence} onChange={event => setOccurrence(event.target.value)}>
+          <option value="" disabled>选择对应时刻</option>{conversion.candidates.map((candidate, index) => <option key={candidate} value={index}>{index === 0 ? '较早一次' : '较晚一次'} · {zoneOffsetLabel(candidate, sourceZone)}</option>)}
+        </select>
+      </label>}
+    </section>
+    <section className="timestamp-results-section">
+      <div className="timestamp-results-heading"><span>时区对照</span><div className="timestamp-display-options">
+        <label><input type="checkbox" checked={showSeconds} onChange={event => { setShowSeconds(event.target.checked); if (!event.target.checked) setShowMilliseconds(false) }} />显示秒</label>
+        <label><input type="checkbox" checked={showMilliseconds} onChange={event => { setShowMilliseconds(event.target.checked); if (event.target.checked) setShowSeconds(true) }} />显示毫秒</label>
+        <TimestampZoneSelect value={zones} onChange={setZones} multiple />
+      </div></div>
+      {valid ? <>
+        <div className="timestamp-values"><div><span>时间戳 · 秒</span><strong>{ms / 1000}</strong><button type="button" title="复制秒时间戳" onClick={() => copyText(String(ms / 1000))}><Copy size={13} /></button></div>
+          <div><span>时间戳 · 毫秒</span><strong>{ms}</strong><button type="button" title="复制毫秒时间戳" onClick={() => copyText(String(ms))}><Copy size={13} /></button></div></div>
+        <div className="timestamp-zone-rows">{resultRows.map(row => <div key={row.zone} className="timestamp-zone-row">
+          <div className="timestamp-zone-name"><strong>{row.label}{row.zone === localZone && <small> 当地</small>}</strong><span>{row.zone}</span></div>
+          <div className="timestamp-zone-time"><strong>{row.time}</strong><span>{row.offset}</span></div>
+          <button type="button" title={'复制' + row.label + '时间'} onClick={() => copyText(row.time)}><Copy size={13} /></button>
+        </div>)}</div>
+      </> : <div className="timestamp-empty">{conversion.error ? '检查输入后将自动转换' : ambiguous ? '选择对应时刻后显示转换结果' : '输入时间戳或日期时间，查看各时区的对应时间'}</div>}
+    </section>
+    <div className="tool-actions tool-actions--right">
+      <button className="tool-actions__copy" onClick={() => copyText(result)} disabled={!result}><Copy size={13} />复制</button>
+      <button onClick={() => saveText(result, 'timestamp.txt')} disabled={!result}><Save size={13} />保存本地</button>
+      <button className="tool-btn-danger" disabled={!ts && !dateText} onClick={() => { setTs(''); setDateText(''); setOccurrence(''); toast.success('已清空') }}><Trash2 size={14} />清空</button>
     </div>
-  )
+  </div>
 }
 
 export function UuidTool() {
@@ -444,9 +606,12 @@ export function HashTool() {
   const [output, setOutput] = useState('')
   useEffect(() => {
     if (!input) { setOutput(''); return }
+    let active = true
+    setOutput('')
     crypto.subtle.digest(algo, new TextEncoder().encode(input))
-      .then(buf => setOutput(Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')))
-      .catch(() => setOutput('当前环境不支持该算法'))
+      .then(buf => { if (active) setOutput(Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')) })
+      .catch(() => { if (active) setOutput('当前环境不支持该算法') })
+    return () => { active = false }
   }, [input, algo])
   return (
     <ToolShell>
@@ -455,7 +620,7 @@ export function HashTool() {
       </select>
       <TextArea value={input} onChange={setInput} placeholder="输入文本..." />
       <Result value={output} />
-      <ToolFooter value={output} onClear={() => { setInput(''); setOutput('') }} filename={`${algo.toLowerCase()}-hash.txt`} />
+      <ToolFooter value={output} canClear={!!input || !!output} onClear={() => { setInput(''); setOutput('') }} filename={`${algo.toLowerCase()}-hash.txt`} />
     </ToolShell>
   )
 }
@@ -497,7 +662,7 @@ export function RegexTool() {
       const matchFlags = flags.includes('g') ? flags : `${flags}g`
       const re = new RegExp(pattern, matchFlags)
       const matches = Array.from(text.matchAll(re)).map((m, i) => `${i + 1}. ${m[0]}${m.length > 1 ? ` | 分组：${m.slice(1).join(', ')}` : ''}`)
-      const replaced = replace ? `\n\n替换预览\n${text.replace(re, replace)}` : ''
+      const replaced = pattern ? `\n\n替换预览\n${text.replace(re, replace)}` : ''
       return (matches.join('\n') || '无匹配') + replaced
     } catch (e) { return `正则错误：${e instanceof Error ? e.message : String(e)}` }
   }, [pattern, flags, text, replace])
@@ -515,23 +680,13 @@ export function RegexTool() {
   )
 }
 
-function parseColor(input: string): [number, number, number] | null {
-  const raw = input.trim()
-  const rgbMatch = raw.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/i)
-  if (rgbMatch) return [rgbMatch[1], rgbMatch[2], rgbMatch[3]].map(v => Math.max(0, Math.min(255, Number(v)))) as [number, number, number]
-  const h = raw.replace(/^#/, '')
-  if (!/^[\da-f]{3}$|^[\da-f]{6}$/i.test(h)) return null
-  const full = h.length === 3 ? h.split('').map(c => c + c).join('') : h
-  return [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16)) as [number, number, number]
-}
-
 export function ColorTool() {
   const [input, setInput] = useState('#86b9ff')
   const rgb = parseColor(input)
   const output = useMemo(() => {
-    if (!rgb) return 'HEX 颜色无效'
-    const [r, g, b] = rgb
-    const hex = `#${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')}`
+    if (!rgb) return '颜色无效，请输入 HEX、RGB 或 HSL'
+    const [r, g, b, alpha] = rgb
+    const hex = `#${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')}${alpha < 1 ? Math.round(alpha * 255).toString(16).padStart(2, '0') : ''}`
     const rn = r / 255, gn = g / 255, bn = b / 255
     const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn)
     const l = (max + min) / 2
@@ -540,13 +695,13 @@ export function ColorTool() {
     let h = 0
     if (d !== 0) h = max === rn ? ((gn - bn) / d) % 6 : max === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4
     h = Math.round(h * 60); if (h < 0) h += 360
-    return `HEX：${hex}\nRGB：rgb(${r}, ${g}, ${b})\nRGBA：rgba(${r}, ${g}, ${b}, 1)\nHSL：hsl(${h}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%)\nCSS 变量：--color: ${hex};`
+    return `HEX：${hex}\nRGB：rgb(${r}, ${g}, ${b})\nRGBA：rgba(${r}, ${g}, ${b}, ${Number(alpha.toFixed(4))})\nHSL：${alpha < 1 ? 'hsla' : 'hsl'}(${h}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%${alpha < 1 ? ', ' + Number(alpha.toFixed(4)) : ''})\nCSS 变量：--color: ${hex};`
   }, [rgb])
   return (
     <ToolShell>
       <div className="tool-row">
-        <input className="tool-input" value={input} onChange={e => setInput(e.target.value)} placeholder="#86b9ff 或 rgb(134,185,255)" />
-        <span className="tool-color-swatch" style={{ background: rgb ? `rgb(${rgb.join(',')})` : 'var(--surface-2)' }} />
+        <input className="tool-input" value={input} onChange={e => setInput(e.target.value)} placeholder="HEX、rgb(...) 或 hsl(...)" />
+        <span className="tool-color-swatch" style={{ background: rgb ? `rgba(${rgb.join(',')})` : 'var(--surface-2)' }} />
       </div>
       <Result value={output} />
       <ToolFooter value={output} onClear={() => setInput('')} filename="color.txt" />
@@ -556,7 +711,7 @@ export function ColorTool() {
 
 export function TextStatsTool() {
   const [text, setText] = useState('')
-  const [output, setOutput] = useState('')
+  const [output, setOutput] = useState<string | null>(null)
   const stats = useMemo(() => {
     const chars = text.length
     const charsNoSpace = text.replace(/\s/g, '').length
@@ -568,15 +723,15 @@ export function TextStatsTool() {
   const lines = () => text.split(/\r\n|\r|\n/)
   return (
     <ToolShell>
-      <TextArea value={text} onChange={setText} placeholder="输入文本..." />
+      <TextArea value={text} onChange={value => { setText(value); setOutput(null) }} placeholder="输入文本..." />
       <div className="tool-actions">
         <button onClick={() => setOutput(lines().map(s => s.trim()).join('\n'))}>去首尾空格</button>
         <button onClick={() => setOutput(lines().filter(Boolean).join('\n'))}>删除空行</button>
         <button onClick={() => setOutput(Array.from(new Set(lines())).join('\n'))}>行去重</button>
         <button onClick={() => setOutput([...lines()].sort((a, b) => a.localeCompare(b)).join('\n'))}>行排序</button>
       </div>
-      <Result value={output || stats} />
-      <ToolFooter value={output || stats} onClear={() => { setText(''); setOutput('') }} filename="text-result.txt" />
+      <Result value={output ?? stats} />
+      <ToolFooter canClear={!!text || output !== null} value={output ?? stats} onClear={() => { setText(''); setOutput(null) }} filename="text-result.txt" />
     </ToolShell>
   )
 }
@@ -621,7 +776,7 @@ export function PasswordTool() {
   }, [lower, upper, digit, symbol, customSymbols, avoidQuotes, avoidBrackets])
   const entropy = Math.round(Math.log2(Math.max(1, poolSize)) * Math.max(4, length))
   const strength = entropy >= 100 ? '强' : entropy >= 70 ? '中' : '弱'
-  const generate = (mode: 'password' | 'token' | 'pin', opts?: { length?: number; count?: number; separator?: 'line' | 'comma' | 'space' }) => {
+  const generate = (mode: 'password' | 'token' | 'pin', opts?: { length?: number; count?: number; separator?: 'line' | 'comma' | 'space'; preset?: boolean }) => {
     const pools = {
       lower: excludeSimilar ? 'abcdefghijkmnopqrstuvwxyz' : 'abcdefghijklmnopqrstuvwxyz',
       upper: excludeSimilar ? 'ABCDEFGHJKLMNPQRSTUVWXYZ' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
@@ -631,10 +786,10 @@ export function PasswordTool() {
         .replace(avoidBrackets ? /[()[\]{}<>]/g : /$^/, ''),
     }
     const selectedPools = [
-      lower ? pools.lower : '',
-      upper ? pools.upper : '',
-      digit ? pools.digit : '',
-      symbol ? pools.symbol : '',
+      (opts?.preset || lower) ? pools.lower : '',
+      (opts?.preset || upper) ? pools.upper : '',
+      (opts?.preset || digit) ? pools.digit : '',
+      (opts?.preset || symbol) ? pools.symbol : '',
     ].filter(Boolean)
     const chars = mode === 'token'
       ? `${pools.lower}${pools.upper}${pools.digit}`
@@ -679,11 +834,11 @@ export function PasswordTool() {
         </div>
         <label className="tool-field"><span>特殊字符集合</span><input className="tool-input" value={customSymbols} onChange={e => setCustomSymbols(e.target.value)} disabled={!symbol} /></label>
         <div className="tool-actions">
-        <button onClick={() => { setLength(16); setCount(5); setLower(true); setUpper(true); setDigit(true); setSymbol(true); generate('password', { length: 16, count: 5 }) }}>常用强密码</button>
+        <button onClick={() => { setLength(16); setCount(5); setLower(true); setUpper(true); setDigit(true); setSymbol(true); generate('password', { length: 16, count: 5, preset: true }) }}>常用强密码</button>
         <button onClick={() => { setLength(32); setCount(5); setLower(true); setUpper(true); setDigit(true); setSymbol(false); generate('token', { length: 32, count: 5 }) }}>API Token</button>
         <button onClick={() => generate('password')}>生成密码</button>
         <button onClick={() => generate('token')}>生成 Token</button>
-        <button onClick={() => { setLength(6); generate('pin') }}>生成 PIN</button>
+        <button onClick={() => { setLength(6); generate('pin', { length: 6 }) }}>生成 PIN</button>
         </div>
       </div>
       <Result value={output} />
@@ -705,7 +860,7 @@ function cap(s: string) {
 
 export function CaseTool() {
   const [input, setInput] = useState('')
-  const [output, setOutput] = useState('')
+  const [output, setOutput] = useState<string | null>(null)
   const convert = (mode: string) => {
     const ws = wordsOf(input)
     if (mode === 'upper') setOutput(input.toUpperCase())
@@ -719,7 +874,7 @@ export function CaseTool() {
   }
   return (
     <ToolShell>
-      <TextArea value={input} onChange={setInput} placeholder="输入变量名、标题或任意文本..." />
+      <TextArea value={input} onChange={value => { setInput(value); setOutput(null) }} placeholder="输入变量名、标题或任意文本..." />
       <div className="tool-actions">
         <button onClick={() => convert('upper')}>大写</button>
         <button onClick={() => convert('lower')}>小写</button>
@@ -729,39 +884,16 @@ export function CaseTool() {
         <button onClick={() => convert('kebab')}>kebab-case</button>
         <button onClick={() => convert('title')}>Title Case</button>
       </div>
-      <Result value={output} />
-      <ToolFooter value={output || input} onClear={() => { setInput(''); setOutput('') }} filename="case-result.txt" />
+      <Result value={output ?? ''} />
+      <ToolFooter canClear={!!input || output !== null} value={output ?? input} onClear={() => { setInput(''); setOutput(null) }} filename="case-result.txt" />
     </ToolShell>
   )
 }
 
+const LazyTextDiffTool = lazy(() => import('./TextDiffTool'))
+
 export function DiffTool() {
-  const [left, setLeft] = useState('')
-  const [right, setRight] = useState('')
-  const diff = useMemo(() => {
-    const a = left.split(/\r\n|\r|\n/)
-    const b = right.split(/\r\n|\r|\n/)
-    const max = Math.max(a.length, b.length)
-    const rows: string[] = []
-    for (let i = 0; i < max; i++) {
-      if ((a[i] ?? '') === (b[i] ?? '')) rows.push(`  ${i + 1}  ${a[i] ?? ''}`)
-      else {
-        if (a[i] !== undefined) rows.push(`- ${i + 1}  ${a[i]}`)
-        if (b[i] !== undefined) rows.push(`+ ${i + 1}  ${b[i]}`)
-      }
-    }
-    return rows.join('\n')
-  }, [left, right])
-  return (
-    <ToolShell>
-      <div className="tool-split">
-        <TextArea value={left} onChange={setLeft} placeholder="左侧文本..." />
-        <TextArea value={right} onChange={setRight} placeholder="右侧文本..." />
-      </div>
-      <Result value={diff} />
-      <ToolFooter value={diff} onClear={() => { setLeft(''); setRight('') }} filename="diff.txt" />
-    </ToolShell>
-  )
+  return <Suspense fallback={<div className="tool-shell" role="status">正在加载文本对比…</div>}><LazyTextDiffTool /></Suspense>
 }
 
 export function NumberTool() {

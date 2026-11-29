@@ -1572,7 +1572,7 @@ body.tab-dragging .tab.active:hover {
   flex-shrink: 0;
 }
 .settings-sidebar-header {
-  padding: 22px 16px 16px;
+  padding: 18px 16px 14px;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -1605,7 +1605,7 @@ body.tab-dragging .tab.active:hover {
   gap: 2px;
 }
 .settings-nav-group + .settings-nav-group {
-  margin-top: 8px;
+  margin-top: 6px;
 }
 .settings-nav-group-label {
   padding: 0 10px 3px;
@@ -1620,7 +1620,7 @@ body.tab-dragging .tab.active:hover {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 8px 12px;
+  padding: 6px 12px;
   border-radius: 8px;
   font-size: 13px;
   color: var(--text-muted);
@@ -12073,3 +12073,54 @@ html[data-color-scheme="dark"] {
   padding: 0;
 }
 .ssh-action-btn--menu:hover::after { content: none; }
+
+.about-update {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.about-update__status { width: 100%; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+
+/* 导入来源：扁平列表，格式说明与箭头同行，避免按钮卡片层层嵌套。 */
+.ssh-import-chooser__body { padding: 4px 20px 16px; }
+.ssh-import-chooser__hint { margin: 0 0 10px; color: var(--text-muted); font-size: 12px; }
+.ssh-import-chooser__list { border-top: 1px solid var(--border-subtle); }
+.ssh-import-chooser__row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 48px;
+  gap: 12px;
+  padding: 10px 4px;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  color: var(--text);
+  cursor: pointer;
+}
+.ssh-import-chooser__row:hover { background: var(--surface-hover); }
+.ssh-import-chooser__row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ssh-import-chooser__name { flex: 1; min-width: 0; font-size: 13px; font-weight: 500; }
+.ssh-import-chooser__format { color: var(--text-muted); font-size: 11px; text-align: right; }
+.ssh-import-chooser__row > svg { flex-shrink: 0; color: var(--text-muted); }
+.ssh-import-chooser__note { margin: 12px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+
+.app-update-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.app-update-dot--corner { position: absolute; top: 6px; right: 6px; }
+.settings-nav-item > .app-update-dot { margin-left: auto; }
+.about-release-button { display: inline-flex; align-items: center; gap: 7px; }
+
+/* Search navigation only marks the current matching sidebar row. */
+.asset-panel [data-search-current="true"] { outline: 1px solid var(--accent); outline-offset: -1px; background: var(--surface-hover); }

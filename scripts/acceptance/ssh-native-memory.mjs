@@ -21,7 +21,7 @@ const processes = () => execFileSync('/bin/ps', ['-axo','pid=,ppid=,rss=,comm=']
 }).filter(Boolean);
 let server, child;
 try {
-  await build({root:process.cwd(),configFile:false,plugins:[react(),plugin],build:{outDir:dir,minify:true,rollupOptions:{input:'/__ssh_memory.tsx',output:{entryFileNames:'entry.js'}}},logLevel:'error'});
+  await build({root:process.cwd(),configFile:false,plugins:[react(),plugin],esbuild:{minifyWhitespace:true,minifyIdentifiers:false,minifySyntax:false},build:{outDir:dir,minify:'esbuild',rollupOptions:{input:'/__ssh_memory.tsx',output:{entryFileNames:'entry.js'}}},logLevel:'error'});
   const css=(await readdir(join(dir,'assets'))).filter(file=>file.endsWith('.css'));
   await writeFile(join(dir,'index.html'), '<html><head>'+css.map(file=>'<link rel="stylesheet" href="/assets/'+file+'">').join('')+'</head><body style="margin:0"><div id="root" style="height:780px"></div><script type="module" src="/entry.js"></script></body></html>');
   const html=await readFile(join(dir,'index.html'),'utf8');

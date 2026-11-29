@@ -2,8 +2,22 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'fontsource-modern-webview',
+    enforce: 'pre',
+    transform(code, id) {
+      // Tauri v2 webviews support WOFF2. Keep every family and unicode subset;
+      // omit only the duplicate WOFF fallback from Fontsource stylesheets.
+      if (!/node_modules[/\\]@fontsource[/\\].*\.css(?:\?|$)/.test(id)) return
+      return code.replace(/(format\(['"]woff2['"]\))\s*,\s*url\([^)]*\.woff\)\s*format\(['"]woff['"]\)/g, '$1')
+    },
+  }],
   clearScreen: false,
+  esbuild: {
+    minifyWhitespace: true,
+    minifyIdentifiers: false,
+    minifySyntax: false,
+  },
   server: {
     port: 1420,
     strictPort: true,
@@ -22,10 +36,7 @@ export default defineConfig({
         },
       },
     },
-    // 关闭压缩：生产 esbuild 压缩会把变量名折叠复用，在某条代码路径上压出越界引用
-    // （运行时 ReferenceError: Can't find variable: s），导致打包版 xterm 解析器解析特定转义序列时抛错、
-    // 写队列中毒，vim/less/tmux 等全屏应用「按键无反应、画面卡死」。dev 不压缩故正常。
-    // 桌面应用从本地加载、体积无影响，关压缩换取正确性。详见排查：xterm 解析增量写入卡死问题。
-    minify: false,
+    // 仅移除空白，保留变量名和表达式结构。此前完整压缩导致 xterm 运行时异常。
+    minify: 'esbuild',
   },
 })

@@ -684,6 +684,14 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     return sortDir === 'asc' ? cmp : -cmp
   })
 
+  function moveSearchMatch(direction: number) {
+    if (!filter || !sorted.length) return
+    const current = sorted.findIndex(item => selected.has(item.name))
+    const index = current < 0 ? (direction > 0 ? 0 : sorted.length - 1) : (current + direction + sorted.length) % sorted.length
+    setSelected(new Set([sorted[index].name])); setLastSelected(sorted[index].name)
+    requestAnimationFrame(() => rootRef.current?.querySelectorAll<HTMLElement>('.sb-tr, .sb-card')[index]?.scrollIntoView({ block: 'nearest' }))
+  }
+
   function toggleSort(key: SortKey) {
     if (sortKey === key) setSortDir(d => d === 'asc' ? 'desc' : 'asc')
     else { setSortKey(key); setSortDir('asc') }
@@ -1132,9 +1140,11 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
               <input ref={filterRef} className="sb-filter__input" placeholder="筛选名称/注释…"
                 value={filter} autoFocus
                 onChange={e => setFilter(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Escape') { setFilter(''); setSearchOpen(false) } }}
+                onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); moveSearchMatch(e.shiftKey ? -1 : 1) } else if (e.key === 'Escape') { setFilter(''); setSearchOpen(false) } }}
                 onBlur={() => { if (!filter) setSearchOpen(false) }}
               />
+              <button className="sb-toolbar__btn sb-toolbar__btn--icon" aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!filter || !sorted.length} onMouseDown={e => e.preventDefault()} onClick={() => moveSearchMatch(-1)}><ChevronUp size={13} /></button>
+              <button className="sb-toolbar__btn sb-toolbar__btn--icon" aria-label="下一个匹配" title="下一个（Enter）" disabled={!filter || !sorted.length} onMouseDown={e => e.preventDefault()} onClick={() => moveSearchMatch(1)}><ChevronDown size={13} /></button>
             </div>
           ) : (
             <button className="sb-toolbar__btn sb-toolbar__btn--icon" data-tip="搜索" data-shortcut={sc('dbTreeSearch')}
@@ -1256,7 +1266,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
             {detailError && !detailLoading && <div className="sb-msg sb-msg--err">{detailError}</div>}
             {!detailLoading && !detailError && detailTab === 'ddl' && (
               detailDdl
-                ? <SqlCodeView code={detailDdl} connType={connType} className="sb-detail__ddl-cm" />
+                ? <SqlCodeView code={detailDdl} connType={connType} className="sb-detail__ddl-cm" enableSearch toggleSelectAll />
                 : <pre className="sb-detail__ddl">（无 DDL）</pre>
             )}
             {!detailLoading && !detailError && detailTab === 'cols' && (

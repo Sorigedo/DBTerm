@@ -1,8 +1,8 @@
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
-import { TOOLS } from './catalog'
-import { openToolTab } from './openToolTab'
+import ToolDirectory from './ToolDirectory'
+import './tools-layout.css'
 
 interface Props {
   onClose: () => void
@@ -19,35 +19,18 @@ export default function ToolsLauncher({ onClose }: Props) {
 
   return createPortal(
     <div className="tools-launcher-mask" onMouseDown={onClose}>
-      <div className="tools-launcher" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="tools-launcher" role="dialog" aria-modal="true" aria-labelledby="tools-launcher-title" onMouseDown={(e) => e.stopPropagation()}>
         <div className="tools-launcher__head">
           <div>
-            <div className="tools-launcher__title">工具</div>
-            <div className="tools-launcher__sub">选择一个工具打开为标签</div>
+            <div className="tools-launcher__title" id="tools-launcher-title">工具</div>
+            <div className="tools-launcher__sub">按分类选择工具</div>
           </div>
-          <button className="tools-launcher__close" onClick={onClose} data-tip="关闭">
+          <button className="tools-launcher__close" onClick={onClose} aria-label="关闭工具" data-tip="关闭">
             <X size={16} />
           </button>
         </div>
 
-        <div className="tools-launcher__grid">
-          {TOOLS.map(({ id, title, desc, Icon }) => (
-            <button
-              key={id}
-              className="tool-card"
-              onClick={() => {
-                openToolTab(id, title)
-                onClose()
-              }}
-            >
-              <span className="tool-card__icon"><Icon size={22} strokeWidth={1.8} /></span>
-              <span className="tool-card__body">
-                <span className="tool-card__title">{title}</span>
-                <span className="tool-card__desc">{desc}</span>
-              </span>
-            </button>
-          ))}
-        </div>
+        <ToolDirectory gridClassName="tools-launcher__grid" onOpen={onClose} />
       </div>
     </div>,
     document.body

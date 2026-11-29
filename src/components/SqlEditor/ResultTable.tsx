@@ -384,6 +384,19 @@ export default function ResultTable({
     return sortAsc ? cmp : -cmp
   } : undefined), [result, filterText, filterCol, sortCol, sortAsc])
   const filteredRows = resultView.rows
+  const filterMatchIndex = useRef(-1)
+  useEffect(() => { filterMatchIndex.current = -1 }, [resultView])
+  function moveFilterMatch(direction: number) {
+    if (!filterText.trim() || !filteredRows.length) return
+    const current = filterMatchIndex.current
+    const index = current < 0 ? (direction > 0 ? 0 : filteredRows.length - 1) : (current + direction + filteredRows.length) % filteredRows.length
+    filterMatchIndex.current = index
+    const absRow = sourceIndexAt(resultView, index)
+    const col = filterCol >= 0 ? filterCol : Math.max(0, filteredRows[index].findIndex(value => (value ?? '').toLowerCase().includes(filterText.trim().toLowerCase())))
+    setFocusedCell({ absRow, col }); setSelectedRows(new Set([String(absRow)]))
+    if (viewMode === 'form') setFormIdx(index)
+    if (tableScrollRef.current) { tableScrollRef.current.scrollTop = index * GRID_ROW_HEIGHT; syncGridViewport() }
+  }
   const [showFilter, setShowFilter] = useState(dbResultFilterDefaultOpen) // 过滤栏默认值来自偏好设置，Mod+F 可临时切换
   const [viewMode, setViewMode] = useState<DbResultDefaultView | 'form'>(dbResultDefaultView) // 结果展示形态
   const [viewMenuOpen, setViewMenuOpen] = useState(false) // 展示方式上弹菜单
@@ -1365,9 +1378,12 @@ export default function ResultTable({
           ref={filterInputRef}
           value={filterText}
           onChange={e => { setFilterText(e.target.value); setPage(0) }}
+          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); moveFilterMatch(e.shiftKey ? -1 : 1) } }}
           placeholder="过滤结果（不回库）..."
           style={{ flex: 1, padding: '3px 6px', borderRadius: 5, border: '1px solid var(--border)', background: 'var(--surface-2)', color: 'var(--text)', fontSize: 11 }}
         />
+        <button aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!filterText.trim() || !filteredRows.length} onClick={() => moveFilterMatch(-1)}><ChevronLeft size={13} /></button>
+        <button aria-label="下一个匹配" title="下一个（Enter）" disabled={!filterText.trim() || !filteredRows.length} onClick={() => moveFilterMatch(1)}><ChevronRight size={13} /></button>
         <SearchableSelect
           value={String(filterCol)}
           onChange={v => setFilterCol(Number(v))}

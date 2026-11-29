@@ -1,0 +1,35 @@
+.about-section.about-section--flat {
+  display: flex; flex: 1; flex-direction: column; align-items: center;
+  justify-content: center; gap: 0; min-height: min-content; padding: 8px 0 12px;
+  text-align: center; border: 0; border-radius: 0; background: transparent;
+}
+.about-app-icon { flex-shrink: 0; object-fit: contain; width: 56px; height: 56px; margin-bottom: 10px; }
+.about-section--flat .about-identity { display: flex; flex-direction: column; align-items: center; gap: 7px; }
+.about-section--flat .about-logo {
+  margin: 0; color: var(--text-bright); font-size: 28px;
+  font-weight: var(--fw-semibold); line-height: 36px; letter-spacing: -.5px;
+}
+.about-section--flat .about-version {
+  margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--text-muted); font-family: var(--font-mono); font-size: 12px; line-height: 20px;
+}
+.about-section--flat .about-desc { width: 100%; max-width: 520px; margin: 16px 0 20px; color: var(--text); font-size: 13px; line-height: 22px; text-align: left; }
+.about-desc p { margin: 0; }
+.about-desc p + p { margin-top: 10px; }
+.about-section--flat .about-update {
+  display: flex; flex-direction: column; align-items: center; gap: 12px; width: 100%; margin: 0;
+}
+.about-section--flat .about-update__actions {
+  display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px;
+}
+.about-section--flat .about-update button { min-height: 32px; padding: 6px 14px; font-size: 12px; line-height: 18px; }
+.about-section--flat .about-update__status {
+  margin: 0; max-width: 420px; color: var(--text-muted); font-size: 12px; line-height: 20px;
+}
+.about-section--flat .about-footer { margin-top: 20px; color: var(--text-muted); }
+.about-section--flat .about-copy { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 20px; opacity: 1; }
+@media (max-height: 650px) {
+  .about-section.about-section--flat { padding-top: 12px; }
+  .about-app-icon { width: 48px; height: 48px; margin-bottom: 8px; }
+  .about-section--flat .about-footer { margin-top: 24px; }
+}

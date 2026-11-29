@@ -78,6 +78,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
       if (e.key === 'Escape') {
         onClose()
         return
@@ -266,7 +267,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
           <div ref={ddlWrapRef} onMouseDown={() => setActiveRegion('ddl')}>
             {!ddlLoading && !ddlError && (
               ddl
-                ? <SqlCodeView code={ddl} connType={connType} className="table-peek__ddl-cm" wrap />
+                ? <SqlCodeView code={ddl} connType={connType} className="table-peek__ddl-cm" wrap enableSearch toggleSelectAll />
                 : <pre className="table-peek__ddl">（无 DDL）</pre>
             )}
           </div>

@@ -8,7 +8,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Search, RefreshCw, Loader2, Database, Plus,
-  ChevronRight, ChevronDown, Layers,
+  ChevronRight, ChevronLeft, ChevronDown, Layers,
   Copy, Pencil, Clock3, Trash2,
 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
@@ -138,6 +138,20 @@ export default function RedisBrowser({ connectionId, active = true }: Props) {
 
   const genRef = useRef(0)
   const searchInputRef = useRef<HTMLInputElement>(null)
+
+  function navigateKeyMatch(direction: number) {
+    if (!allKeys.length) return
+    const current = allKeys.findIndex(key => key.key === selected)
+    const index = current < 0 ? (direction > 0 ? 0 : allKeys.length - 1) : (current + direction + allKeys.length) % allKeys.length
+    const key = allKeys[index].key
+    setExpandedNodes(previous => {
+      const next = new Set(previous); const parts = key.split(separator)
+      for (let i = 1; i < parts.length; i++) next.add(parts.slice(0, i).join(separator) + separator)
+      return next
+    })
+    setSelected(key)
+    requestAnimationFrame(() => searchInputRef.current?.closest('.redis-search')?.parentElement?.querySelector('.redis-key-row.active')?.scrollIntoView({ block: 'nearest' }))
+  }
 
   // KB4 Redis 快捷键
   useShortcuts('redis', {
@@ -477,6 +491,8 @@ export default function RedisBrowser({ connectionId, active = true }: Props) {
             onChange={e => setPattern(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter') scan(pattern, 0, false) }}
           />
+          <button className="ssh-panel__btn" aria-label="上一个匹配" title="上一个匹配" disabled={!allKeys.length} onClick={() => navigateKeyMatch(-1)}><ChevronLeft size={12} /></button>
+          <button className="ssh-panel__btn" aria-label="下一个匹配" title="下一个匹配" disabled={!allKeys.length} onClick={() => navigateKeyMatch(1)}><ChevronRight size={12} /></button>
         </div>
 
         {error && <div className="redis-error">{error}</div>}

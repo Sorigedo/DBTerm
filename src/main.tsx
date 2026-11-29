@@ -1,6 +1,7 @@
+import { lazy, Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
-import FileManagerWindow from './components/SshPanels/FileManagerWindow'
+const FileManagerWindow = lazy(() => import('./components/SshPanels/FileManagerWindow'))
 import './index.css'
 
 // 根据系统在 <html> 加 is-mac 类，供 CSS 按平台切换快捷键提示文字
@@ -37,6 +38,6 @@ const fileManagerConnId = params.get('fileManager') === '1' ? params.get('connId
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   fileManagerConnId
-    ? <FileManagerWindow connId={fileManagerConnId} initialRemotePath={params.get('remotePath') ?? undefined} />
+    ? <Suspense fallback={<div role="status">正在加载文件管理器…</div>}><FileManagerWindow connId={fileManagerConnId} initialRemotePath={params.get('remotePath') ?? undefined} /></Suspense>
     : <App />
 )

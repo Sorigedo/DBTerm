@@ -156,7 +156,7 @@ fn validate_local_path(path: &str, action: &str) -> Result<PathBuf, String> {
 fn find_command(candidates: &[PathBuf], version_arg: &str) -> Option<PathBuf> {
     for path in candidates {
         let output = Command::new(path).arg(version_arg).output();
-        if output.is_ok() {
+        if output.is_ok_and(|output| output.status.success()) {
             return Some(path.clone());
         }
     }
@@ -326,7 +326,36 @@ fn write_local_bytes(path: String, bytes: Vec<u8>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn document_converter_probe(app: tauri::AppHandle) -> DocumentConverterProbe {
+fn write_document_pdf(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    use base64::Engine;
+    let encoded = request.headers().get("x-dbterm-output-path")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "缺少 PDF 保存路径".to_string())?;
+    let path_bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+        .map_err(|error| format!("PDF 保存路径无效：{error}"))?;
+    let path = String::from_utf8(path_bytes).map_err(|error| error.to_string())?;
+    let output = validate_local_path(&path, "写入")?;
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => std::fs::write(output, bytes).map_err(|error| error.to_string()),
+        _ => Err("PDF 数据格式无效".to_string()),
+    }
+}
+
+#[tauri::command]
+fn document_converter_probe(
+    app: tauri::AppHandle,
+    input_format: Option<String>,
+    output_format: Option<String>,
+) -> DocumentConverterProbe {
+    if input_format.as_deref() == Some("pdf") && output_format.as_deref() == Some("txt") {
+        if let Some(path) = find_pdftotext(Some(&app)) {
+            return DocumentConverterProbe {
+                available: true,
+                path: Some(path.to_string_lossy().to_string()),
+                message: "已找到本机 PDF 文本提取组件".to_string(),
+            };
+        }
+    }
     if let Some(path) = find_soffice(Some(&app)) {
         return DocumentConverterProbe {
             available: true,
@@ -805,7 +834,7 @@ async fn install_document_converter_components(
     match result {
         Ok(()) => {
             emit_converter_install_progress(&app, "全部组件", "安装完成", 0, 0, true, None);
-            Ok(document_converter_probe(app))
+            Ok(document_converter_probe(app, None, None))
         }
         Err(error) => {
             emit_converter_install_progress(
@@ -823,7 +852,20 @@ async fn install_document_converter_components(
 }
 
 #[tauri::command]
-fn convert_document_file(
+async fn convert_document_file(
+    app: tauri::AppHandle,
+    input_path: String,
+    output_path: String,
+    output_format: String,
+) -> Result<DocumentConvertResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        convert_document_file_blocking(app, input_path, output_path, output_format)
+    })
+    .await
+    .map_err(|error| format!("文档转换任务失败：{error}"))?
+}
+
+fn convert_document_file_blocking(
     app: tauri::AppHandle,
     input_path: String,
     output_path: String,
@@ -873,8 +915,18 @@ fn convert_document_file(
     })?;
     let temp_dir =
         std::env::temp_dir().join(format!("dbterm-doc-convert-{}", uuid::Uuid::new_v4()));
+    // This guard only owns this conversion's UUID directory, including error exits.
+    struct ConversionTempDir(PathBuf);
+    impl Drop for ConversionTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _temp_dir_cleanup = ConversionTempDir(temp_dir.clone());
     std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
     let profile_dir = temp_dir.join("profile");
+    let profile_url = tauri::Url::from_directory_path(&profile_dir)
+        .map_err(|_| "无法生成文档转换临时配置目录地址".to_string())?;
 
     let mut cmd = Command::new(&soffice);
     cmd.arg("--headless")
@@ -882,10 +934,7 @@ fn convert_document_file(
         .arg("--nofirststartwizard")
         .arg("--nodefault")
         .arg("--nolockcheck")
-        .arg(format!(
-            "-env:UserInstallation=file://{}",
-            profile_dir.to_string_lossy()
-        ));
+        .arg(format!("-env:UserInstallation={profile_url}"));
     if input_ext == "pdf" && matches!(target_ext.as_str(), "doc" | "docx" | "odt" | "rtf" | "txt") {
         cmd.arg("--infilter=writer_pdf_import");
     }
@@ -901,7 +950,6 @@ fn convert_document_file(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(format!("转换失败：{}{}", stdout, stderr));
     }
 
@@ -910,14 +958,12 @@ fn convert_document_file(
         Err(error) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
-        let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(format!("{error}。转换器输出：{}{}", stdout, stderr));
         }
     };
     std::fs::rename(&generated, &output)
         .or_else(|_| std::fs::copy(&generated, &output).map(|_| ()))
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(DocumentConvertResult {
         path: output.to_string_lossy().to_string(),
         engine: soffice.to_string_lossy().to_string(),
@@ -1488,6 +1534,7 @@ pub fn run() {
             read_local_file,
             write_local_file,
             write_local_bytes,
+            write_document_pdf,
             document_converter_probe,
             open_document_converter_dir,
             install_document_converter_components,
@@ -1671,6 +1718,7 @@ pub fn run() {
             commands::driver::download::dr_download,
             commands::driver::download::dr_download_version,
             commands::driver::download::dr_run_cmd,
+            commands::app_update::check_app_update,
             current_os,
             open_url,
             confirm_app_exit,

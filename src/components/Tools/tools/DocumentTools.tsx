@@ -1,8 +1,9 @@
 import MarkdownIt from 'markdown-it'
-import { ArrowRight, Download, FileDown, FileInput, FileSpreadsheet, FileText, FileType2, FolderOpen, Loader2, Presentation, RefreshCw, Save, Settings2, X } from 'lucide-react'
+import { ChevronDown, Check, ArrowRight, Download, FileDown, FileInput, FileSpreadsheet, FileText, FileType2, FolderOpen, Loader2, Presentation, RefreshCw, Save, Settings2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { toast } from '../../../stores/toastStore'
+import './document-convert.css'
 
 const A4_WIDTH_PX = 794
 const A4_HEIGHT_PX = Math.round(A4_WIDTH_PX * 297 / 210)
@@ -131,27 +132,32 @@ function createWatermarkImage({ text, columns, rows, angle, opacity, color }: {
   const canvas = document.createElement('canvas')
   canvas.width = A4_WIDTH_PX * scale
   canvas.height = A4_HEIGHT_PX * scale
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return ''
-  ctx.scale(scale, scale)
-  ctx.fillStyle = color
-  ctx.globalAlpha = opacity
-  ctx.font = '700 30px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  const radians = angle * Math.PI / 180
-  for (let row = 0; row < rows; row += 1) {
-    for (let column = 0; column < columns; column += 1) {
-      const x = (column + 0.5) * A4_WIDTH_PX / columns
-      const y = (row + 0.5) * A4_HEIGHT_PX / rows
-      ctx.save()
-      ctx.translate(x, y)
-      ctx.rotate(radians)
-      ctx.fillText(text, 0, 0)
-      ctx.restore()
+  try {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return ''
+    ctx.scale(scale, scale)
+    ctx.fillStyle = color
+    ctx.globalAlpha = opacity
+    ctx.font = '700 30px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const radians = angle * Math.PI / 180
+    for (let row = 0; row < rows; row += 1) {
+      for (let column = 0; column < columns; column += 1) {
+        const x = (column + 0.5) * A4_WIDTH_PX / columns
+        const y = (row + 0.5) * A4_HEIGHT_PX / rows
+        ctx.save()
+        ctx.translate(x, y)
+        ctx.rotate(radians)
+        ctx.fillText(text, 0, 0)
+        ctx.restore()
+      }
     }
+    return canvas.toDataURL('image/png')
+  } finally {
+    canvas.width = 0
+    canvas.height = 0
   }
-  return canvas.toDataURL('image/png')
 }
 
 function createCoverImage({ title, subtitle, coverBg, coverTextColor, watermark }: {
@@ -165,60 +171,65 @@ function createCoverImage({ title, subtitle, coverBg, coverTextColor, watermark 
   const canvas = document.createElement('canvas')
   canvas.width = A4_WIDTH_PX * scale
   canvas.height = A4_HEIGHT_PX * scale
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return ''
-  ctx.scale(scale, scale)
-  ctx.fillStyle = coverBg
-  ctx.fillRect(0, 0, A4_WIDTH_PX, A4_HEIGHT_PX)
-  ctx.fillStyle = coverTextColor
-  ctx.globalAlpha = 0.14
-  ctx.fillRect(A4_WIDTH_PX * 0.71, 0, A4_WIDTH_PX * 0.29, A4_HEIGHT_PX)
-
-  if (watermark.enabled && watermark.text.trim()) {
-    ctx.save()
+  try {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return ''
+    ctx.scale(scale, scale)
+    ctx.fillStyle = coverBg
+    ctx.fillRect(0, 0, A4_WIDTH_PX, A4_HEIGHT_PX)
     ctx.fillStyle = coverTextColor
-    ctx.globalAlpha = Math.min(watermark.opacity + 0.02, 0.18)
-    ctx.font = '700 30px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    const radians = watermark.angle * Math.PI / 180
-    for (let row = 0; row < watermark.rows; row += 1) {
-      for (let column = 0; column < watermark.columns; column += 1) {
-        const x = (column + 0.5) * A4_WIDTH_PX / watermark.columns
-        const y = (row + 0.5) * A4_HEIGHT_PX / watermark.rows
-        ctx.save()
-        ctx.translate(x, y)
-        ctx.rotate(radians)
-        ctx.fillText(watermark.text, 0, 0)
-        ctx.restore()
+    ctx.globalAlpha = 0.14
+    ctx.fillRect(A4_WIDTH_PX * 0.71, 0, A4_WIDTH_PX * 0.29, A4_HEIGHT_PX)
+
+    if (watermark.enabled && watermark.text.trim()) {
+      ctx.save()
+      ctx.fillStyle = coverTextColor
+      ctx.globalAlpha = Math.min(watermark.opacity + 0.02, 0.18)
+      ctx.font = '700 30px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      const radians = watermark.angle * Math.PI / 180
+      for (let row = 0; row < watermark.rows; row += 1) {
+        for (let column = 0; column < watermark.columns; column += 1) {
+          const x = (column + 0.5) * A4_WIDTH_PX / watermark.columns
+          const y = (row + 0.5) * A4_HEIGHT_PX / watermark.rows
+          ctx.save()
+          ctx.translate(x, y)
+          ctx.rotate(radians)
+          ctx.fillText(watermark.text, 0, 0)
+          ctx.restore()
+        }
+      }
+      ctx.restore()
+    }
+
+    ctx.globalAlpha = 1
+    ctx.fillStyle = coverTextColor
+    ctx.fillRect(106, 210, 68, 5)
+    ctx.font = '700 40px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+    const maxWidth = 570
+    const words = title.split('')
+    const lines: string[] = []
+    let line = ''
+    for (const word of words) {
+      const next = `${line}${word}`
+      if (ctx.measureText(next).width > maxWidth && line) {
+        lines.push(line)
+        line = word
+      } else {
+        line = next
       }
     }
-    ctx.restore()
+    if (line) lines.push(line)
+    lines.slice(0, 4).forEach((item, index) => ctx.fillText(item, 106, 330 + index * 54))
+    ctx.globalAlpha = 0.86
+    ctx.font = '650 18px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+    ctx.fillText(subtitle || new Date().toLocaleDateString('zh-CN'), 106, 330 + Math.min(lines.length, 4) * 54 + 38)
+    return canvas.toDataURL('image/png')
+  } finally {
+    canvas.width = 0
+    canvas.height = 0
   }
-
-  ctx.globalAlpha = 1
-  ctx.fillStyle = coverTextColor
-  ctx.fillRect(106, 210, 68, 5)
-  ctx.font = '700 40px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
-  const maxWidth = 570
-  const words = title.split('')
-  const lines: string[] = []
-  let line = ''
-  for (const word of words) {
-    const next = `${line}${word}`
-    if (ctx.measureText(next).width > maxWidth && line) {
-      lines.push(line)
-      line = word
-    } else {
-      line = next
-    }
-  }
-  if (line) lines.push(line)
-  lines.slice(0, 4).forEach((item, index) => ctx.fillText(item, 106, 330 + index * 54))
-  ctx.globalAlpha = 0.86
-  ctx.font = '650 18px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
-  ctx.fillText(subtitle || new Date().toLocaleDateString('zh-CN'), 106, 330 + Math.min(lines.length, 4) * 54 + 38)
-  return canvas.toDataURL('image/png')
 }
 
 type PaginationState = {
@@ -487,19 +498,10 @@ function DocumentView({ html, preview = false }: {
 }
 
 function targetOptionsForSource(ext: string) {
-  if (!ext) return ['pdf', ...PDF_TARGETS]
+  if (!ext) return []
   if (ext === 'pdf') return PDF_TARGETS
   if (DOC_TO_PDF_EXTS.includes(ext)) return ['pdf']
   return ['pdf']
-}
-
-function formatShortLabel(ext: string) {
-  if (ext === 'pdf') return 'PDF'
-  if (ext === 'docx') return 'Word'
-  if (ext === 'xlsx') return 'Excel'
-  if (ext === 'pptx') return 'PPT'
-  if (ext === 'txt') return 'TXT'
-  return ext.toUpperCase()
 }
 
 function formatLabel(ext: string) {
@@ -547,8 +549,8 @@ function ConverterMissingModal({ installing, progress, onClose, onInstall, onRet
       <div className="docconvert-modal" role="dialog" aria-modal="true" aria-label="文档转换组件">
         <div className="docconvert-modal__head">
           <div>
-            <strong>需要安装文档转换组件</strong>
-            <span>Office / PDF 互转需要本地转换组件。点击安装后软件会自动下载、校验并放到 DBTerm 组件目录。</span>
+            <strong>本地文档转换组件</strong>
+            <span>Office / PDF 转换使用本地组件。可先重新检测；需要安装时，组件会下载到 DBTerm 组件目录。</span>
           </div>
           <button onClick={onClose} aria-label="关闭" disabled={installing}><X size={16} /></button>
         </div>
@@ -586,13 +588,14 @@ function ConverterMissingModal({ installing, progress, onClose, onInstall, onRet
 export function DocumentConvertTool() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const exportRef = useRef<HTMLDivElement>(null)
-  const [source, setSource] = useState(() => localStorage.getItem('tool-mdpdf-draft') ?? '')
+  const [source, setSource] = useState('')
   const [sourceName, setSourceName] = useState('')
+  const [hasDraft] = useState(() => Boolean(localStorage.getItem('tool-mdpdf-draft')))
   const [inputPath, setInputPath] = useState('')
   const [outputPath, setOutputPath] = useState('')
   const [lastOutputPath, setLastOutputPath] = useState('')
   const [targetFormat, setTargetFormat] = useState('pdf')
-  const [title, setTitle] = useState(() => firstHeading(localStorage.getItem('tool-mdpdf-draft') ?? ''))
+  const [title, setTitle] = useState('')
   const [subtitle, setSubtitle] = useState('文档转 PDF')
   const [coverBg, setCoverBg] = useState('#172b3f')
   const [coverTextColor, setCoverTextColor] = useState('#ffffff')
@@ -612,18 +615,12 @@ export function DocumentConvertTool() {
   const targetOptions = useMemo(() => targetOptionsForSource(inputExt), [inputExt])
   const hasSelectedSource = Boolean(inputPath || sourceName)
   const canUseTextPdf = targetFormat === 'pdf' && hasSelectedSource && TEXT_EXTS.includes(inputExt)
-  const [renderedHtml, setRenderedHtml] = useState(() => styledSourceToHtml(source, sourceName))
-  const mermaidRenderPromise = useRef<Promise<void>>(Promise.resolve())
+  const [renderedHtml, setRenderedHtml] = useState('')
   const effectiveTitle = title.trim() || firstHeading(source) || stripExt(sourceName || inputPath) || '文档'
   const sourceDisplayName = hasSelectedSource ? baseName(inputPath || sourceName) : '选择文件'
   const sourceDisplayPath = hasSelectedSource ? (inputPath || sourceName) : 'Word、Excel、PPT、PDF、Markdown、TXT、CSV、HTML'
   const outputDisplayPath = outputPath || '请选择保存路径'
   const sourceFormatLabel = inputExt ? inputExt.toUpperCase() : '自动识别'
-  const hintText = inputExt === 'pdf'
-    ? 'PDF 源文件可转为 Word 或 TXT。'
-    : inputExt
-      ? `${inputExt.toUpperCase()} 源文件当前可转为 ${targetFormat.toUpperCase()}。`
-      : '导入文件后自动匹配可用目标格式。'
   const watermark = {
     enabled: watermarkEnabled,
     text: watermarkText,
@@ -632,22 +629,6 @@ export function DocumentConvertTool() {
     angle: watermarkAngle,
     opacity: watermarkOpacity,
   }
-
-  useEffect(() => {
-    let cancelled = false
-    const render = async () => {
-      const html = styledSourceToHtml(source, sourceName)
-      const rendered = await renderMermaidBlocks(html)
-      if (!cancelled) setRenderedHtml(rendered)
-    }
-    const promise = render().catch(() => {
-      if (!cancelled) setRenderedHtml(styledSourceToHtml(source, sourceName))
-    })
-    mermaidRenderPromise.current = promise
-    return () => {
-      cancelled = true
-    }
-  }, [source, sourceName])
 
   useEffect(() => {
     if (!targetOptions.includes(targetFormat)) setTargetFormat(targetOptions[0] ?? 'pdf')
@@ -687,8 +668,7 @@ export function DocumentConvertTool() {
   const setStyledSource = (content: string, name = '') => {
     setSource(content)
     setSourceName(name)
-    const heading = firstHeading(content)
-    if (heading) setTitle(heading)
+    setTitle(firstHeading(content) || stripExt(name))
     localStorage.setItem('tool-mdpdf-draft', content)
   }
 
@@ -696,6 +676,10 @@ export function DocumentConvertTool() {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
+    if (!TEXT_EXTS.includes(extName(file.name))) {
+      toast.error('Office / PDF 文件请在桌面应用中转换')
+      return
+    }
     setStyledSource(await file.text(), file.name)
     setInputPath('')
     setOutputPath('')
@@ -717,6 +701,8 @@ export function DocumentConvertTool() {
       })
       const path = Array.isArray(selected) ? selected[0] : selected
       if (!path) return
+      setSource('')
+      setRenderedHtml('')
       setInputPath(path)
       setSourceName(path)
       setOutputPath('')
@@ -727,6 +713,9 @@ export function DocumentConvertTool() {
         const { invoke } = await import('@tauri-apps/api/core')
         const content = await invoke<string>('read_local_file', { path })
         setStyledSource(content, path)
+      } else {
+        setSource('')
+        setRenderedHtml('')
       }
     } catch (error) {
       toast.error(`选择失败：${String(error)}`)
@@ -784,14 +773,15 @@ export function DocumentConvertTool() {
     }
     const finalOutputPath = selectedOutputPath || outputPath || await chooseOutputPath()
     if (!finalOutputPath) return
-    const node = exportRef.current
-    if (!node) return
     setBusy(true)
     let paginatedDoc: HTMLElement | null = null
     try {
-      await mermaidRenderPromise.current
-      // Wait for React to commit the rendered SVG into the hidden export host.
-      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+      const html = await renderMermaidBlocks(styledSourceToHtml(source, sourceName))
+      setRenderedHtml(html)
+      // Mount the export DOM only while generating the PDF.
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      const node = exportRef.current
+      if (!node) throw new Error('未找到 PDF 导出容器')
       const { jsPDF } = await import('jspdf')
       const html2canvas = (await import('html2canvas')).default
       const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait', compress: true })
@@ -821,9 +811,15 @@ export function DocumentConvertTool() {
           x: 0,
           y: 0,
         })
-        if (hasCover || index > 0) pdf.addPage()
-        const image = canvas.toDataURL('image/jpeg', 0.94)
-        pdf.addImage(image, 'JPEG', 0, 0, PDF_PAGE_WIDTH_MM, PDF_PAGE_HEIGHT_MM, undefined, 'FAST')
+        try {
+          if (hasCover || index > 0) pdf.addPage()
+          const image = canvas.toDataURL('image/jpeg', 0.94)
+          pdf.addImage(image, 'JPEG', 0, 0, PDF_PAGE_WIDTH_MM, PDF_PAGE_HEIGHT_MM, undefined, 'FAST')
+        } finally {
+          canvas.width = 0
+          canvas.height = 0
+          page.remove()
+        }
       }
       pdf.setProperties({ title: effectiveTitle, subject: subtitle, creator: '文档互转' })
       if (enhancedPdf && watermark.enabled) {
@@ -840,7 +836,8 @@ export function DocumentConvertTool() {
       if (isTauri()) {
         const { invoke } = await import('@tauri-apps/api/core')
         const bytes = new Uint8Array(pdf.output('arraybuffer'))
-        await invoke('write_local_bytes', { path: finalOutputPath, bytes: Array.from(bytes) })
+        const encodedPath = btoa(Array.from(new TextEncoder().encode(finalOutputPath), byte => String.fromCharCode(byte)).join(''))
+        await invoke('write_document_pdf', bytes, { headers: { 'x-dbterm-output-path': encodedPath } })
         setLastOutputPath(finalOutputPath)
         toast.success(`PDF 已保存：${finalOutputPath}`)
       } else {
@@ -852,6 +849,7 @@ export function DocumentConvertTool() {
       toast.error(`导出失败：${String(error)}`)
     } finally {
       paginatedDoc?.remove()
+      setRenderedHtml('')
       setBusy(false)
     }
   }
@@ -873,7 +871,7 @@ export function DocumentConvertTool() {
     }
     const { invoke } = await import('@tauri-apps/api/core')
     try {
-      const probe = await invoke<ConverterProbe>('document_converter_probe')
+      const probe = await invoke<ConverterProbe>('document_converter_probe', { inputFormat: inputExt, outputFormat: targetFormat })
       if (!probe.available) {
         setConverterModalOpen(true)
         return
@@ -931,55 +929,83 @@ export function DocumentConvertTool() {
   return (
     <div className="docconvert-tool">
       <input ref={fileInputRef} className="mdpdf-file-input" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.html,.htm,.rtf,.odt,.ods,.odp,.md,.markdown,text/markdown,text/plain" onChange={onFileInput} />
-      <div className="tool-shell">
-        <section className="docconvert-workbench">
-          <div className={`docconvert-taskbar ${hasSelectedSource ? 'has-source' : ''}`}>
-            <button className={`docconvert-import ${hasSelectedSource ? 'has-file' : ''}`} onClick={pickConvertFile}>
-              <span className="docconvert-import__icon"><FileInput size={18} /></span>
-              <span className="docconvert-import__body">
-                <span>源文件</span>
-                <strong>{sourceDisplayName}</strong>
-                <small>{sourceDisplayPath}</small>
-              </span>
+      <div className="tool-shell docconvert-shell">
+        <header className="docflow-intro">
+          <p>选择文件，自动匹配可用格式。转换在本机完成。</p>
+          {isTauri() && <button className="docflow-link" onClick={() => setConverterModalOpen(true)} disabled={busy}><Settings2 size={14} />转换组件</button>}
+        </header>
+        {!hasSelectedSource ? (
+          <section className="docflow-empty">
+            <button className="docflow-picker" onClick={pickConvertFile}>
+              <span className="docflow-picker__icon"><FileInput size={28} strokeWidth={1.5} /></span>
+              <strong>选择要转换的文件</strong>
+              <span>支持 Office、PDF、Markdown 和常用文本文档</span>
+              <span className="docflow-picker__action"><FolderOpen size={15} />选择文件</span>
             </button>
+            <div className="docflow-support">
+              <h3>文档转 PDF</h3>
+              <div><span>Word · Excel · PowerPoint</span><ArrowRight size={14} /><strong>PDF</strong></div>
+              <small>DOC / DOCX · XLS / XLSX · PPT / PPTX · ODT / ODS / ODP</small>
+              <div><span>Markdown · TXT</span><ArrowRight size={14} /><strong>PDF</strong></div>
+              <small>支持编辑正文、设置封面与水印</small>
+              <div><span>CSV · HTML · RTF</span><ArrowRight size={14} /><strong>PDF</strong></div>
+              <h3 className="docflow-support__reverse">PDF 转其他格式</h3>
+              <div><span>PDF</span><ArrowRight size={14} /><strong>Word / TXT</strong></div>
+              <small>仅支持转 Word 或 TXT，不支持转 Excel / PPT；TXT 不含 OCR</small>
 
-            {hasSelectedSource && (
-              <div className="docconvert-route" aria-label="转换方向">
-                <span>{sourceFormatLabel}</span>
-                <ArrowRight size={16} />
-                <strong>{formatShortLabel(targetFormat)}</strong>
-              </div>
-            )}
-          </div>
-
-          <div className="docconvert-formatbar">
-            <div className="docconvert-formatbar__label">目标格式</div>
-            <div className="docconvert-targets">
-              {targetOptions.map(ext => (
-                <button key={ext} className={targetFormat === ext ? 'active' : ''} onClick={() => setTargetFormat(ext)}>
-                  {targetIcon(ext)}
-                  {formatShortLabel(ext)}
-                </button>
-              ))}
             </div>
-          </div>
-
-          {canUseTextPdf && (
-            <div className="docconvert-pdf-options">
-              <div className="docconvert-pdf-options__head">
-                <div>
-                  <span><Settings2 size={14} />PDF 选项</span>
-                  <small>Markdown / TXT 转 PDF 时可设置水印和首页背景</small>
-                </div>
-                <label className="docconvert-switch">
-                  <input type="checkbox" checked={enhancedPdf} onChange={event => setEnhancedPdf(event.target.checked)} />
-                  启用增强
-                </label>
+            <div className="docflow-footnote">
+              <span>Office / PDF 转换使用本地 LibreOffice / Poppler 组件，按需安装。</span>
+              {hasDraft && <button className="docflow-link" onClick={() => setStyledSource(localStorage.getItem('tool-mdpdf-draft') || '', '未保存草稿.md')}>恢复 Markdown 草稿</button>}
+            </div>
+          </section>
+        ) : (
+          <section className="docconvert-workbench docflow-workbench">
+            <div className="docflow-source">
+              <span className="docflow-step">1</span>
+              <span className="docflow-source__icon"><FileInput size={23} /></span>
+              <div className="docflow-source__name"><strong>{sourceDisplayName}</strong><span title={sourceDisplayPath}>{sourceDisplayPath}</span></div>
+              <span className="docflow-filetype">{sourceFormatLabel}</span>
+              <button className="docconvert-path-btn" onClick={pickConvertFile} disabled={busy}>更换文件</button>
+            </div>
+            <div className="docflow-section">
+              <div className="docflow-section__heading"><span className="docflow-step">2</span><h3>转换为</h3></div>
+              <div className="docconvert-targets docflow-targets">
+                {targetOptions.map(ext => (
+                  <button key={ext} className={targetFormat === ext ? 'active' : ''} onClick={() => setTargetFormat(ext)} disabled={busy} aria-pressed={targetFormat === ext}>
+                    {targetIcon(ext)}<span>{formatLabel(ext)}</span>{targetFormat === ext && <Check size={14} />}
+                  </button>
+                ))}
               </div>
-
-              {enhancedPdf && (
-                <div className="docconvert-pdf-options__body">
-                  <div className="docconvert-settings-grid">
+              <p className="docflow-format-note">{inputExt === 'pdf'
+                ? targetFormat === 'docx' ? '适合继续编辑文档；复杂表格、字体与分页的版式可能变化。' : '提取 PDF 中可选中的文字；扫描图片不含 OCR 识别。'
+                : canUseTextPdf ? '保留 Markdown 排版，可编辑正文并设置封面、水印。' : '由本地转换组件生成 PDF，保留原文档的页面排版。'}</p>
+            </div>
+            {canUseTextPdf && (
+              <div className="docflow-text-workspace">
+                <div className="docconvert-text-editor">
+                    <div className="docconvert-text-editor__head">
+                      <span>Markdown / TXT 内容</span>
+                      <button onClick={() => exportStyledPdf()} disabled={busy || !source.trim()}><Save size={13} />导出当前内容</button>
+                    </div>
+                    <textarea
+                      className="tool-textarea"
+                      value={source}
+                      placeholder="选择 Markdown / TXT 文件后可在这里调整内容..."
+                      spellCheck={false}
+                      disabled={busy}
+                      onChange={(event) => {
+                        const value = event.target.value
+                        setSource(value)
+                        localStorage.setItem('tool-mdpdf-draft', value)
+                      }}
+                    />
+                  </div>
+                <details className="docflow-advanced">
+                  <summary><Settings2 size={14} /><span>PDF 高级选项</span><small>封面 · 水印</small><ChevronDown size={14} /></summary>
+                  <div className="docflow-advanced__body">
+                    <label className="docconvert-switch"><input type="checkbox" checked={enhancedPdf} onChange={event => setEnhancedPdf(event.target.checked)} disabled={busy} />启用封面与水印</label>
+                    {enhancedPdf && (<div className="docconvert-settings-grid">
                     <label className="tool-field">
                       <span>首页标题</span>
                       <input className="tool-input" value={title} onChange={event => setTitle(event.target.value)} placeholder="默认使用第一个一级标题" />
@@ -1020,68 +1046,24 @@ export function DocumentConvertTool() {
                       <span>透明度</span>
                       <input className="tool-input" type="number" min={0.01} max={0.25} step={0.01} value={watermarkOpacity} onChange={event => setWatermarkOpacity(Number(event.target.value) || 0.06)} disabled={!watermarkEnabled} />
                     </label>
+                  </div>)}
                   </div>
-
-                  <div className="docconvert-text-editor">
-                    <div className="docconvert-text-editor__head">
-                      <span>Markdown / TXT 内容</span>
-                      <button onClick={() => exportStyledPdf()} disabled={busy || !source.trim()}><Save size={13} />导出当前内容</button>
-                    </div>
-                    <textarea
-                      className="tool-textarea"
-                      value={source}
-                      placeholder="选择 Markdown / TXT 文件后可在这里调整内容..."
-                      spellCheck={false}
-                      onChange={(event) => {
-                        const value = event.target.value
-                        setSource(value)
-                        localStorage.setItem('tool-mdpdf-draft', value)
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {hasSelectedSource && !canUseTextPdf && targetFormat === 'pdf' && (
-            <div className="docconvert-pdf-note">
-              <Settings2 size={14} />
-              <div>
-                <strong>PDF 增强选项</strong>
-                <span>Office、Excel、PPT 等文件转 PDF 走本机转换器；水印和首页背景当前用于 Markdown / TXT 转 PDF。</span>
+                </details>
               </div>
-            </div>
-          )}
-
-          <div className="docconvert-action-row">
-            <div className="docconvert-output">
-              <span className="docconvert-action-row__hint">{hintText}</span>
-              <div className="docconvert-output__path" title={outputDisplayPath}>{outputDisplayPath}</div>
-            </div>
-            <button className="docconvert-path-btn" onClick={chooseOutputPath} disabled={busy || !hasSelectedSource}>
-              <Save size={15} />
-              选择保存路径
-            </button>
-            {lastOutputPath && isTauri() && (
-              <button className="docconvert-path-btn" onClick={openOutputFolder} disabled={busy}>
-                <FolderOpen size={15} />
-                打开目录
-              </button>
             )}
-            <button className="docconvert-run-btn" onClick={convertFile} disabled={busy || !hasSelectedSource}>
-              {busy ? <Loader2 size={16} className="spin" /> : <FileDown size={16} />}
-              {busy ? '转换中...' : `开始转换`}
-            </button>
-          </div>
-        </section>
+            <div className="docflow-section docflow-save">
+              <div className="docflow-section__heading"><span className="docflow-step">3</span><h3>保存与转换</h3></div>
+              <div className="docflow-save__row">
+                <button className="docflow-save__path" onClick={chooseOutputPath} disabled={busy} title={outputDisplayPath}><Save size={15} /><span>{outputPath || '选择保存位置与文件名'}</span><FolderOpen size={15} /></button>
+                <button className="docconvert-run-btn" onClick={convertFile} disabled={busy || !hasSelectedSource}>{busy ? <Loader2 size={16} className="spin" /> : <FileDown size={16} />}{busy ? '正在转换…' : '开始转换'}</button>
+              </div>
+              {!outputPath && <p className="docflow-format-note">也可直接开始转换，随后选择保存位置。</p>}
+              {lastOutputPath && <div className="docflow-complete"><Check size={15} /><span title={lastOutputPath}>已保存：{baseName(lastOutputPath)}</span>{isTauri() && <button className="docflow-link" onClick={openOutputFolder}>在文件夹中显示</button>}</div>}
+            </div>
+          </section>
+        )}
       </div>
-
-          <div className="mdpdf-export-host" aria-hidden="true">
-        <div ref={exportRef}>
-          <DocumentView html={renderedHtml} />
-        </div>
-      </div>
+      {busy && canUseTextPdf && renderedHtml && <div className="mdpdf-export-host" aria-hidden="true"><div ref={exportRef}><DocumentView html={renderedHtml} /></div></div>}
       {converterModalOpen && (
         <ConverterMissingModal
           installing={converterInstalling}

@@ -1,5 +1,5 @@
-import { TOOLS } from './catalog'
-import { openToolTab } from './openToolTab'
+import ToolDirectory from './ToolDirectory'
+import './tools-layout.css'
 
 export default function ToolsHome() {
   return (
@@ -11,17 +11,7 @@ export default function ToolsHome() {
         </div>
       </div>
 
-      <div className="tools-grid">
-        {TOOLS.map(({ id, title, desc, Icon }) => (
-          <button key={id} className="tool-card" onClick={() => openToolTab(id, title)}>
-            <span className="tool-card__icon"><Icon size={22} strokeWidth={1.8} /></span>
-            <span className="tool-card__body">
-              <span className="tool-card__title">{title}</span>
-              <span className="tool-card__desc">{desc}</span>
-            </span>
-          </button>
-        ))}
-      </div>
+      <ToolDirectory gridClassName="tools-grid" />
     </div>
   )
 }

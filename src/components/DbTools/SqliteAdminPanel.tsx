@@ -2,7 +2,7 @@
 // 仅对 SQLite 连接显示，与 SQL 侧通用工具面板并列
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { Loader2, RefreshCw, CheckCircle2, XCircle, AlertTriangle, X } from 'lucide-react'
+import { Loader2, RefreshCw, CheckCircle2, XCircle, AlertTriangle, X, ChevronUp, ChevronDown, Search } from 'lucide-react'
 import ConfirmDialog from '../shared/ConfirmDialog'
 import { useQueryHistoryStore } from '../../stores/queryHistoryStore'
 import { useSchemaHistoryStore } from '../../stores/schemaHistoryStore'
@@ -85,6 +85,23 @@ export default function SqliteAdminPanel({ connectionId, onClose }: Props) {
   const [space,         setSpace]       = useState<SpaceStats | null>(null)
   const [wal,           setWal]         = useState<WalStatus | null>(null)
   const [pragmas,       setPragmas]     = useState<PragmaEntry[]>([])
+  const [pragmaSearchOpen, setPragmaSearchOpen] = useState(false)
+  const [pragmaQuery, setPragmaQuery] = useState('')
+  const [pragmaCurrent, setPragmaCurrent] = useState<string | null>(null)
+  const pragmaInputRef = useRef<HTMLInputElement>(null)
+  const pragmaListRef = useRef<HTMLDivElement>(null)
+  const matchingPragmas = useMemo(() => {
+    const query = pragmaQuery.trim().toLowerCase()
+    return query ? pragmas.filter(item => [item.name, item.value, item.group].some(value => value.toLowerCase().includes(query))) : []
+  }, [pragmas, pragmaQuery])
+  function movePragmaMatch(direction: number) {
+    if (!matchingPragmas.length) return
+    const current = matchingPragmas.findIndex(item => item.name === pragmaCurrent)
+    const index = current < 0 ? (direction > 0 ? 0 : matchingPragmas.length - 1) : (current + direction + matchingPragmas.length) % matchingPragmas.length
+    setPragmaCurrent(matchingPragmas[index].name)
+    requestAnimationFrame(() => pragmaListRef.current?.querySelector('[data-pragma-current="true"]')?.scrollIntoView({ block: 'nearest' }))
+  }
+
   const [loading,       setLoading]     = useState(false)
   const [error,         setError]       = useState('')
   const [vacuumPath,    setVacuumPath]  = useState('')
@@ -379,6 +396,10 @@ export default function SqliteAdminPanel({ connectionId, onClose }: Props) {
       else if (tab === 'WAL') loadWal()
       else if (tab === 'PRAGMA') loadPragmas()
     },
+    sqliteFilter: () => {
+      setTab('PRAGMA'); setPragmaSearchOpen(true)
+      requestAnimationFrame(() => pragmaInputRef.current?.focus())
+    },
     sqliteIntegrity: () => loadIntegrity(false),
   })
 
@@ -642,14 +663,23 @@ export default function SqliteAdminPanel({ connectionId, onClose }: Props) {
 
       {/* PRAGMA tab */}
       {tab === 'PRAGMA' && (
-        <div style={{ flex: 1, overflow: 'auto' }}>
+        <div ref={pragmaListRef} style={{ flex: 1, overflow: 'auto' }}>
+          {pragmaSearchOpen && <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 12px', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>
+            <Search size={12} />
+            <input ref={pragmaInputRef} aria-label="搜索 PRAGMA" placeholder="搜索 PRAGMA 名称、分组或值" value={pragmaQuery} style={{ flex: 1, minWidth: 0, color: 'var(--text)', background: 'var(--surface-2)', border: '1px solid var(--border)', borderRadius: 5, padding: '4px 6px' }} onChange={event => { setPragmaQuery(event.target.value); setPragmaCurrent(null) }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); movePragmaMatch(event.shiftKey ? -1 : 1) } else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setPragmaSearchOpen(false); setPragmaQuery(''); setPragmaCurrent(null) } }} />
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{matchingPragmas.length} 个匹配</span>
+            <button className="ssh-panel__btn" aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!matchingPragmas.length} onClick={() => movePragmaMatch(-1)}><ChevronUp size={12} /></button>
+            <button className="ssh-panel__btn" aria-label="下一个匹配" title="下一个（Enter）" disabled={!matchingPragmas.length} onClick={() => movePragmaMatch(1)}><ChevronDown size={12} /></button>
+            <button className="ssh-panel__btn" aria-label="关闭 PRAGMA 搜索" onClick={() => { setPragmaSearchOpen(false); setPragmaQuery(''); setPragmaCurrent(null) }}><X size={12} /></button>
+          </div>}
+
           <table className="redis-hash-table">
             <thead>
               <tr><th style={{ width: 60 }}>分组</th><th>PRAGMA</th><th>当前值</th><th style={{ width: 40 }}></th></tr>
             </thead>
             <tbody>
               {pragmas.map(p => (
-                <tr key={p.name}>
+                <tr key={p.name} data-pragma-current={pragmaCurrent === p.name} style={pragmaCurrent === p.name ? { background: 'var(--surface-hover)', outline: '1px solid var(--accent)', outlineOffset: -1 } : undefined}>
                   <td style={{ color: 'var(--text-muted)', fontSize: 11 }}>{p.group}</td>
                   <td className="redis-hash-field">{p.name}</td>
                   <td className="redis-hash-value">

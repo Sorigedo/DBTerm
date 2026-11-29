@@ -3,7 +3,7 @@ import CodeMirror from '@uiw/react-codemirror'
 import { EditorView } from '@codemirror/view'
 import { keymap } from '@codemirror/view'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { Prec } from '@codemirror/state'
+import { EditorState, Prec } from '@codemirror/state'
 import { sql, StandardSQL, MySQL, MariaSQL, PostgreSQL, SQLite, MSSQL } from '@codemirror/lang-sql'
 import type { ConnType } from '../../types'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -104,13 +104,15 @@ export default function SqlCodeView({
   }, [connType])
 
   const interactionExt = useMemo(() => [
+    EditorState.phrases.of({ 'Find': '查找', 'Replace': '替换', 'next': '下一个', 'previous': '上一个', 'all': '全部', 'match case': '区分大小写', 'regexp': '正则表达式', 'by word': '全词匹配', 'replace': '替换', 'replace all': '全部替换', 'close': '关闭' }),
     EditorView.contentAttributes.of({
       tabindex: '0',
       role: 'textbox',
       'aria-readonly': 'true',
     }),
     Prec.highest(EditorView.domEventHandlers({
-      mousedown(_event, view) {
+      mousedown(event, view) {
+        if (event.target instanceof Element && event.target.closest('.cm-panels')) return false
         // editable=false 的 CodeMirror 默认不一定进入键盘焦点链，点击后主动聚焦。
         window.setTimeout(() => view.focus(), 0)
         return false

@@ -1,0 +1,138 @@
+/* Only launcher/home directory styles; detail pages keep their existing layout. */
+.tool-directory {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+}
+
+.tool-directory__breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.tool-directory__breadcrumb button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tool-directory__breadcrumb button:hover {
+  color: var(--accent);
+}
+
+:is(.tools-launcher__grid, .tools-grid) {
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+  align-items: stretch;
+}
+
+:is(.tools-launcher__grid, .tools-grid) > .tool-card {
+  position: relative;
+  min-width: 0;
+  min-height: 96px;
+  padding: 17px 15px;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+:is(.tools-launcher__grid, .tools-grid) .tool-card--group {
+  padding-right: 28px;
+}
+
+:is(.tools-launcher__grid, .tools-grid) .tool-card__icon {
+  width: 32px;
+  height: 32px;
+  margin-top: 2px;
+}
+
+:is(.tools-launcher__grid, .tools-grid) .tool-card__body {
+  display: grid;
+  grid-template-rows: auto auto;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+:is(.tools-launcher__grid, .tools-grid) .tool-card__title {
+  line-height: 20px;
+  white-space: normal;
+}
+
+:is(.tools-launcher__grid, .tools-grid) .tool-card__desc {
+  line-height: 18px;
+  text-wrap: pretty;
+  overflow-wrap: break-word;
+}
+
+.tool-card__arrow {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+}
+
+.tool-directory button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tools-launcher > .tool-directory {
+  min-height: 0;
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+}
+
+.tools-launcher .tools-launcher__grid {
+  padding: 0;
+  overflow: visible;
+}
+
+.tools-home > .tool-directory {
+  width: 100%;
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.tools-home .tools-grid {
+  width: 100%;
+  margin: 0;
+}
+
+.tools-home .tools-home__header { max-width: 900px; }
+
+.tools-launcher .tools-launcher__head {
+  flex-shrink: 0;
+}
+
+/* Keep the launcher balanced instead of stretching sparse categories across the window. */
+.tools-launcher-mask > .tools-launcher {
+  width: min(840px, calc(100vw - 64px));
+  max-height: calc(100vh - 64px);
+}
+.tools-launcher > .tool-directory { padding: 20px 22px 22px; gap: 16px; }
+.tools-launcher .tools-launcher__grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.tools-launcher .tools-launcher__grid > .tool-card { min-height: 108px; padding: 19px 16px; }
+.tools-launcher .tools-launcher__grid > .tool-card--group { padding-right: 30px; }
+@media (max-width: 760px) {
+  .tools-launcher-mask:has(.tools-launcher) { padding: 16px; }
+  .tools-launcher-mask > .tools-launcher { width: calc(100vw - 32px); max-height: calc(100vh - 32px); }
+  .tools-launcher .tools-launcher__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 440px) {
+  .tools-launcher > .tool-directory { padding: 14px; }
+  .tools-launcher .tools-launcher__grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .tools-launcher .tools-launcher__grid > .tool-card { min-height: 88px; padding: 15px; }
+}

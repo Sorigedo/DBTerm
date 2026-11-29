@@ -1,7 +1,9 @@
+import './about.css'
+import appIcon from '../../../src-tauri/icons/icon.png'
 import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  X, Monitor, TerminalSquare, Info,
+  X, Monitor, TerminalSquare, Info, ChevronRight,
   Moon, Sun, Laptop, Layers, Plug, Globe, Keyboard,
   RotateCcw, Database, HardDrive, FileOutput, Trash2,
 } from 'lucide-react'
@@ -18,6 +20,7 @@ import type { LucideIcon } from 'lucide-react'
 import { useSettingsStore, FONT_LIST } from '../../stores/settingsStore'
 import { useAppStore } from '../../stores/appStore'
 import { toast } from '../../stores/toastStore'
+import { useAppUpdateStore, loadAppVersion, checkAppUpdate, openAppRelease, shareAppRelease } from '../../stores/appUpdateStore'
 import ConfirmDialog from '../shared/ConfirmDialog'
 import ExportDialog from '../shared/ExportDialog'
 import SearchableSelect from '../DbTools/SearchableSelect'
@@ -144,6 +147,8 @@ function Sel<T extends string>({
 
 export default function Settings({ onClose }: Props) {
   const [section, setSection] = useState<Section>('appearance')
+  const appUpdate = useAppUpdateStore()
+  useEffect(() => { void loadAppVersion() }, [])
   const s = useSettingsStore()
   // 「数据」区：导出全部连接 / 清空本机数据
   const connections = useAppStore(st => st.connections)
@@ -207,13 +212,14 @@ export default function Settings({ onClose }: Props) {
                   >
                     <Icon size={14} strokeWidth={1.8} />
                     {label}
+                    {id === 'about' && appUpdate.release && <span className="app-update-dot" aria-label="有新版本" />}
                   </button>
                 ))}
               </div>
             ))}
           </nav>
           <div className="settings-sidebar-footer">
-            <span className="settings-version">v0.1.0</span>
+            <span className="settings-version">v{appUpdate.currentVersion}</span>
           </div>
         </div>
 
@@ -807,19 +813,32 @@ export default function Settings({ onClose }: Props) {
 
             {/* ══ 关于 ══════════════════════════════ */}
             {section === 'about' && (
-              <div className="about-section">
-                <div className="about-logo">DBTerm</div>
-                <div className="about-version">v0.1.0</div>
+              <div className="about-section about-section--flat">
+                <img className="about-app-icon" src={appIcon} alt="" width={72} height={72} />
+                <div className="about-identity">
+                  <h2 className="about-logo">DBTerm</h2>
+                  <span className="about-version">v{appUpdate.currentVersion}</span>
+                </div>
                 <div className="about-desc">
-                  SSH 终端管理 + 数据库客户端，基于 Tauri + Rust 构建。<br />
-                  稳定、可靠、安全，适用于生产环境。
+                  <p>DBTerm 是一款跨平台的终端与数据库管理工具，面向开发者和运维人员，将远程连接、数据库操作与常用开发工具整合在同一个工作空间。</p>
+                  <p>支持 SSH、本地终端、SFTP 文件管理及多种数据库连接，提供 SQL 编辑、数据浏览和结构查看等功能，并内置文本比对、JSON 格式化、时间转换等实用工具。</p>
+                  <p>以简洁的界面和流畅的操作，减少工具切换，让日常开发与维护更高效。</p>
                 </div>
-                <div className="about-stack">
-                  {['Tauri v2', 'Rust', 'React 18', 'TypeScript'].map(t => (
-                    <span key={t} className="about-tag">{t}</span>
-                  ))}
+                <div className="about-update">
+                  <div className="about-update__actions">
+                    <button className="cdlg-btn cdlg-btn--cancel" disabled={appUpdate.checking && appUpdate.manualCheck} onClick={() => { void checkAppUpdate(true) }}>
+                      {appUpdate.checking && appUpdate.manualCheck ? '检查中…' : '检查更新'}
+                    </button>
+                    <button className="cdlg-btn cdlg-btn--cancel about-release-button" onClick={() => { void openAppRelease() }}>最新发布{appUpdate.release && <span className="app-update-dot" aria-label="有新版本" />}</button>
+                    <button className="cdlg-btn cdlg-btn--cancel" onClick={() => { void shareAppRelease() }}>分享</button>
+                  </div>
+                  {appUpdate.manualCheck && <div role="status" className="about-update__status">
+                    {appUpdate.checking ? '正在检查更新…' : appUpdate.error || (appUpdate.release ? '发现新版本 ' + appUpdate.release.latestVersion + '，可前往最新发布下载。' : appUpdate.checked ? '当前已是最新版本' : '')}
+                  </div>}
                 </div>
-                <div className="about-copy">© 2025 DBTerm. All rights reserved.</div>
+                <div className="about-footer">
+                  <div className="about-copy">© 2025–2026 DBTerm</div>
+                </div>
               </div>
             )}
 
@@ -838,34 +857,32 @@ export default function Settings({ onClose }: Props) {
       {xshellImportOpen && <XshellImportDialog onClose={() => setXshellImportOpen(false)} />}
       {sshImportChooserOpen && createPortal(
         <div className="cdlg-overlay" onMouseDown={() => setSshImportChooserOpen(false)}>
-          <div className="cdlg-box" style={{ width: 480, maxWidth: '90vw' }} onMouseDown={e => e.stopPropagation()}>
+          <div className="cdlg-box ssh-import-chooser" style={{ width: 480, maxWidth: '90vw' }} onMouseDown={e => e.stopPropagation()}>
             <div className="cdlg-head">
               <FileOutput size={15} className="cdlg-head__icon cdlg-head__icon--info" />
               <span className="cdlg-head__title">从其他 SSH 软件导入会话</span>
               <button className="export-dlg__close" onClick={() => setSshImportChooserOpen(false)}><X size={14} /></button>
             </div>
-            <div style={{ padding: 16, display: 'grid', gap: 8 }}>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setSshConfigImportOpen(true) }}>
-                <span><strong>从 OpenSSH Config 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>读取 ~/.ssh/config 中可识别的 Host 配置</span></span><span>›</span>
-              </button>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setPuttyImportOpen(true) }}>
-                <span><strong>从 PuTTY 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 PuTTY 导出的 Windows 注册表 .reg 文件</span></span><span>›</span>
-              </button>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setSecureCrtImportOpen(true) }}>
-                <span><strong>从 SecureCRT 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 SecureCRT SSH2 会话 .ini 文件（可多选）</span></span><span>›</span>
-              </button>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setTabbyImportOpen(true) }}>
-                <span><strong>从 Tabby 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 Tabby config.yaml，仅读取安全 SSH profile 字段</span></span><span>›</span>
-              </button>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setXshellImportOpen(true) }}>
-                <span><strong>从 Xshell 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择 .xsh 会话文件或 .xts 导出包</span></span><span>›</span>
-              </button>
-              <button className="cdlg-btn cdlg-btn--cancel" style={{ justifyContent: 'space-between', minHeight: 42 }} onClick={() => { setSshImportChooserOpen(false); setFinalShellImportOpen(true) }}>
-                <span><strong>从 FinalShell 导入</strong><span style={{ display: 'block', color: 'var(--text-muted)', fontSize: 11, marginTop: 3 }}>选择会话数据目录或导出目录</span></span><span>›</span>
-              </button>
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10, color: 'var(--text-muted)', fontSize: 11, lineHeight: 1.6 }}>
-                这里只把其他软件的 SSH 会话导入 DBterm；各格式仅迁移明确识别的连接字段，不导入密码、密钥库、脚本或代理凭据。
+            <div className="ssh-import-chooser__body">
+              <p className="ssh-import-chooser__hint">选择会话来源，导入已有连接</p>
+              <div className="ssh-import-chooser__list">
+                {[
+                  { name: 'OpenSSH Config', format: '~/.ssh/config', open: () => setSshConfigImportOpen(true) },
+                  { name: 'PuTTY', format: '.reg 注册表文件', open: () => setPuttyImportOpen(true) },
+                  { name: 'SecureCRT', format: '.ini 会话文件', open: () => setSecureCrtImportOpen(true) },
+                  { name: 'Tabby', format: 'config.yaml', open: () => setTabbyImportOpen(true) },
+                  { name: 'Xshell', format: '.xsh / .xts', open: () => setXshellImportOpen(true) },
+                  { name: 'FinalShell', format: '会话数据目录', open: () => setFinalShellImportOpen(true) },
+                ].map(source => (
+                  <button key={source.name} className="ssh-import-chooser__row" aria-label={'从 ' + source.name + ' 导入'}
+                    onClick={() => { setSshImportChooserOpen(false); source.open() }}>
+                    <span className="ssh-import-chooser__name">{source.name}</span>
+                    <span className="ssh-import-chooser__format">{source.format}</span>
+                    <ChevronRight size={14} strokeWidth={1.6} aria-hidden="true" />
+                  </button>
+                ))}
               </div>
+              <p className="ssh-import-chooser__note">导入连接配置，不包含密码、密钥库、脚本或代理凭据。</p>
             </div>
             <div className="cdlg-foot"><button className="cdlg-btn cdlg-btn--cancel" onClick={() => setSshImportChooserOpen(false)}>取消</button></div>
           </div>

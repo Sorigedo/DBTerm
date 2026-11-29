@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState } from 'react'
 import { LayoutGrid, Terminal, Database, Settings, PanelLeftClose, PanelLeftOpen, AppWindow, Wrench } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
+import { useAppUpdateStore } from '../../stores/appUpdateStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { openNewAppWindow } from '../../utils/multiWindow'
 import { toast } from '../../stores/toastStore'
@@ -25,6 +26,7 @@ interface Props {
 export default function ActivityBar({ panelOpen, onTogglePanel }: Props) {
   const { activeView, setActiveView, settingsOpen, openSettings, closeSettings, tabs, activeTabId } = useAppStore()
   const [toolsOpen, setToolsOpen] = useState(false)
+  const hasUpdate = useAppUpdateStore(s => !!s.release)
   const activeTab = tabs.find(t => t.id === activeTabId)
   const shortcuts = useSettingsStore(s => s.shortcuts)
   const scOf = (id: string) => displayShortcutStr(shortcuts[id] ?? DEFAULT_SHORTCUTS[id] ?? '')
@@ -71,8 +73,9 @@ export default function ActivityBar({ panelOpen, onTogglePanel }: Props) {
             <AppWindow size={18} strokeWidth={1.5} />
             <span className="tooltip">新建窗口 <span className="tooltip-sc">{scOf('newWindow')}</span></span>
           </button>
-          <button className="activity-btn" onClick={openSettings}>
+          <button className="activity-btn" aria-label={hasUpdate ? '设置，有新版本' : '设置'} onClick={openSettings}>
             <Settings size={18} strokeWidth={1.5} />
+            {hasUpdate && <span className="app-update-dot app-update-dot--corner" aria-hidden="true" />}
             <span className="tooltip">设置 <span className="tooltip-sc">{scOf('openSettings')}</span></span>
           </button>
         </div>

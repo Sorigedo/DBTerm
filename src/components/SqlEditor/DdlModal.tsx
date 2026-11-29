@@ -22,7 +22,7 @@ export default function DdlModal({ schema, table, ssSchema, ddl, loading, error,
   const [size, setSize] = useState<string>('')
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    const onKey = (e: KeyboardEvent) => { if (!e.defaultPrevented && e.key === 'Escape') onClose() }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
@@ -70,7 +70,7 @@ export default function DdlModal({ schema, table, ssSchema, ddl, loading, error,
           {error && <div className="result-error" style={{ margin: 16 }}>{error}</div>}
           {!loading && !error && (
             ddl
-              ? <SqlCodeView code={ddl} connType={connType} className="ddl-modal__code-cm" />
+              ? <SqlCodeView code={ddl} connType={connType} className="ddl-modal__code-cm" enableSearch toggleSelectAll />
               : <pre className="ddl-modal__code">（无 DDL）</pre>
           )}
         </div>

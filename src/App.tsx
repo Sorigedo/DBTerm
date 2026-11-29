@@ -19,6 +19,7 @@ import { flushQueryStorePersistence, useQueryStore } from './stores/queryStore'
 import { flushQueryHistoryPersistence } from './stores/queryHistoryStore'
 import { attachGlobalWheelScroll } from './utils/wheelScroll'
 import { attachScopedSelectAll } from './utils/scopedSelectAll'
+import { attachAppUpdateCheck } from './stores/appUpdateStore'
 
 const ConnectionForm = lazy(() => import('./components/ConnectionForm'))
 
@@ -155,6 +156,7 @@ export default function App() {
   useEffect(() => onConnectionsChanged(() => { void loadConnections() }), [loadConnections])
   useEffect(() => attachGlobalWheelScroll(), [])
   useEffect(() => attachScopedSelectAll(), [])
+  useEffect(() => attachAppUpdateCheck(), [])
 
   // 应用退出前立即写入 SQL 草稿和查询历史；平时由对应 store 防抖写入。
   useEffect(() => {

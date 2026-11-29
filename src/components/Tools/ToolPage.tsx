@@ -1,3 +1,5 @@
+import { lazy, Suspense, useRef } from 'react'
+import ToolSearch from './ToolSearch'
 import type { ToolId } from '../../types'
 import { getToolInfo } from './catalog'
 import {
@@ -16,19 +18,21 @@ import {
   UrlTool,
   UuidTool,
 } from './tools/BasicTools'
-import { DocumentConvertTool } from './tools/DocumentTools'
+const DocumentConvertTool = lazy(() => import('./tools/DocumentTools').then(module => ({ default: module.DocumentConvertTool })))
 
 export default function ToolPage({ toolId }: { toolId: ToolId }) {
+  const rootRef = useRef<HTMLDivElement>(null)
   const info = getToolInfo(toolId)
   const Icon = info.Icon
   return (
-    <div className={`tool-page tool-page--${toolId}`}>
+    <div ref={rootRef} className={`tool-page tool-page--${toolId}`}>
       <div className="tool-page__header">
         <span className="tool-page__icon"><Icon size={20} strokeWidth={1.8} /></span>
         <div>
           <h1>{info.title}</h1>
           <p>{info.desc}</p>
         </div>
+        {toolId !== 'diff' && <ToolSearch rootRef={rootRef} toolId={toolId} />}
       </div>
       {toolId === 'json' && <JsonTool />}
       {toolId === 'base64' && <Base64Tool />}
@@ -44,7 +48,7 @@ export default function ToolPage({ toolId }: { toolId: ToolId }) {
       {toolId === 'case' && <CaseTool />}
       {toolId === 'diff' && <DiffTool />}
       {toolId === 'number' && <NumberTool />}
-      {toolId === 'documentConvert' && <DocumentConvertTool />}
+      {toolId === 'documentConvert' && <Suspense fallback={<div className="tool-shell" role="status">正在加载文档工具…</div>}><DocumentConvertTool /></Suspense>}
     </div>
   )
 }

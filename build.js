@@ -23,7 +23,7 @@
  */
 
 import { execSync, spawnSync } from 'child_process'
-import { existsSync, readdirSync, writeFileSync, unlinkSync } from 'fs'
+import { existsSync, readdirSync, writeFileSync, unlinkSync, renameSync } from 'fs'
 import { join } from 'path'
 import os from 'os'
 
@@ -37,6 +37,7 @@ function hideDmgVolumeIcon(rustTarget) {
   for (const name of readdirSync(dmgDir).filter(f => f.endsWith('.dmg'))) {
     const dmg = join(dmgDir, name)
     const tmp = join(dmgDir, '__volicon_rw.dmg')
+    const compressed = join(dmgDir, '__volicon_compressed.dmg')
     let mount = null
     const pyTmp = '/tmp/__patch_dsstore.py'
     try {
@@ -88,8 +89,11 @@ function hideDmgVolumeIcon(rustTarget) {
         mount = null
       }
 
-      execSync(`rm -f "${dmg}"`)
-      execSync(`hdiutil convert "${tmp}" -format UDZO -o "${dmg}"`, { stdio: 'pipe' })
+      // Verify lossless compression before replacing the original installer.
+      try { unlinkSync(compressed) } catch {}
+      execSync(`hdiutil convert "${tmp}" -format UDBZ -o "${compressed}"`, { stdio: 'pipe' })
+      execSync(`hdiutil verify "${compressed}"`, { stdio: 'pipe' })
+      renameSync(compressed, dmg)
       console.log(`  ✅ DMG 卷图标文件已移除`)
     } catch (e) {
       if (mount) try { execSync(`hdiutil detach "${mount}" -quiet`, { stdio: 'pipe' }) } catch {}
@@ -97,6 +101,7 @@ function hideDmgVolumeIcon(rustTarget) {
     } finally {
       try { execSync(`rm -f "${tmp}"`, { stdio: 'pipe' }) } catch {}
       try { unlinkSync(pyTmp) } catch {}
+      try { unlinkSync(compressed) } catch {}
     }
   }
 }

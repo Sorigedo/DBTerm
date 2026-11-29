@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod clickhouse;
 pub mod clickhouse_tcp;
 pub mod sqlserver;

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState, useRef, useEffect, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { Plus, RefreshCw, FolderPlus, ChevronRight, Settings, ChevronsDownUp, ChevronsUpDown, FileInput, FileOutput, Folder, Pencil, Trash2, LogIn, LogOut, FolderMinus, Search, X, FileText, ShieldCheck } from 'lucide-react'
+import { Plus, RefreshCw, FolderPlus, ChevronLeft, ChevronRight, Settings, ChevronsDownUp, ChevronsUpDown, FileInput, FileOutput, Folder, Pencil, Trash2, LogIn, LogOut, FolderMinus, Search, X, FileText, ShieldCheck } from 'lucide-react'
 import ConnectionItem, { NEW_CONN_SUBMENU, makeNewConnSubmenu } from './ConnectionItem'
 import type { MigratePreset } from '../../utils/dbCopyPaste'
 import { useAppStore } from '../../stores/appStore'
@@ -430,6 +430,22 @@ export default function AssetPanel({ open, width }: Props) {
     return true
   })
 
+  const searchPosition = useRef(-1)
+  useEffect(() => { searchPosition.current = -1 }, [searchQuery, activeView])
+  function navigateSearch(direction: number) {
+    if (!searchQuery || !panelRef.current) return
+    const query = searchQuery.toLowerCase()
+    const candidates = Array.from(panelRef.current.querySelectorAll<HTMLElement>('[data-connection-id], .dbt-schema-row, .dbt-table-row, .dbt-object-row'))
+      .filter(element => element.getClientRects().length && (element.textContent ?? '').toLowerCase().includes(query))
+    if (!candidates.length) return
+    const current = searchPosition.current
+    const index = current < 0 ? (direction > 0 ? 0 : candidates.length - 1) : (current + direction + candidates.length) % candidates.length
+    searchPosition.current = index
+    panelRef.current.querySelector('[data-search-current]')?.removeAttribute('data-search-current')
+    const item = candidates[index]; item.dataset.searchCurrent = 'true'
+    item.scrollIntoView({ block: 'nearest' })
+  }
+
   // 搜索框失焦且为空时关闭
   function handleSearchBlur() {
     if (!searchQuery) setSearchQuery(null)
@@ -720,9 +736,11 @@ export default function AssetPanel({ open, width }: Props) {
               autoFocus
               value={searchQuery ?? ''}
               onChange={e => setSearchQuery(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Escape') setSearchQuery(null) }}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); navigateSearch(e.shiftKey ? -1 : 1) } else if (e.key === 'Escape') setSearchQuery(null) }}
               onBlur={handleSearchBlur}
             />
+            <button className="asset-panel__search-clear" aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!searchQuery} onMouseDown={e => e.preventDefault()} onClick={() => navigateSearch(-1)}><ChevronLeft size={11} /></button>
+            <button className="asset-panel__search-clear" aria-label="下一个匹配" title="下一个（Enter）" disabled={!searchQuery} onMouseDown={e => e.preventDefault()} onClick={() => navigateSearch(1)}><ChevronRight size={11} /></button>
             <button className="asset-panel__search-clear"
               onMouseDown={e => e.preventDefault()}
               onClick={() => setSearchQuery(null)}>

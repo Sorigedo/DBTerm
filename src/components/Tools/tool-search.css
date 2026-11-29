@@ -1,0 +1,17 @@
+.tool-search{margin-left:auto;display:flex;align-items:center;gap:4px;flex-shrink:0;color:var(--text-muted);font-size:12px}
+.tool-search button{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:28px;padding:0 7px;border:0;border-radius:5px;background:transparent;color:var(--text-muted);cursor:pointer;font-size:12px}
+.tool-search button:hover{background:var(--surface-hover);color:var(--text-bright)}
+.tool-search button:disabled{opacity:.35;cursor:default}
+.tool-search.is-open{border:1px solid var(--border);border-radius:7px;background:var(--surface);padding:3px 4px 3px 9px;max-width:100%;box-sizing:border-box}
+.tool-search-icon{flex-shrink:0}
+.tool-search input{width:160px;min-width:75px;flex:1;height:27px;padding:0 5px;border:0;outline:0;background:transparent;color:var(--text-bright);font-size:12px}
+.tool-search-count{font-family:var(--font-mono);font-size:11px;white-space:nowrap;min-width:30px;text-align:center;color:var(--text-muted)}
+.tool-search-target{outline:1px solid var(--accent);outline-offset:-1px}
+textarea.tool-search-target::selection{background:var(--accent);color:var(--bg)}
+.tool-page__header:has(.tool-search){flex-wrap:wrap;row-gap:10px}
+@media(max-width:760px){.tool-search.is-open{width:100%;margin-left:0}.tool-search input{width:100%}}
+
+.tool-search-textarea-overlay { position: fixed; pointer-events: none; overflow: hidden; z-index: 9000; background: transparent; }
+.tool-search-textarea-mirror { position: relative; box-sizing: border-box; color: transparent; border: 0; margin: 0; }
+.tool-search-textarea-mirror mark { color: transparent; background: color-mix(in srgb, var(--warning) 48%, transparent); border-radius: 2px; }
+.tool-search-textarea-mirror mark.is-current { background: color-mix(in srgb, var(--warning) 75%, transparent); outline: 1px solid var(--warning); }
