@@ -1,5 +1,5 @@
 // G3 — 备份恢复（整库/指定表选择性恢复）
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { X, FolderOpen, AlertTriangle, Play, CheckCircle, XCircle, RotateCcw } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
@@ -29,9 +29,11 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
   const [progress, setProgress] = useState('')
   const [result, setResult] = useState<{ ok: boolean; msg: string }>({ ok: false, msg: '' })
   const [confirmed, setConfirmed] = useState(false)
+  const operationRef = useRef(false)
+  const requestClose = () => { if (!operationRef.current) onClose() }
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !operationRef.current) onClose() }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
@@ -66,7 +68,8 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
   }
 
   const doRestore = async () => {
-    if (!confirmed) return
+    if (!confirmed || operationRef.current) return
+    operationRef.current = true
     setStep('executing')
     setProgress('正在执行 SQL 文件...')
     try {
@@ -79,6 +82,7 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
     } catch (e) {
       setResult({ ok: false, msg: String(e) })
     } finally {
+      operationRef.current = false
       setStep('done')
     }
   }
@@ -87,7 +91,7 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
   const hasIntegrity = integrity.length > 0
 
   return createPortal(
-    <div className="cdlg-overlay" onMouseDown={onClose}>
+    <div className="cdlg-overlay" onMouseDown={requestClose}>
       <div
         className="cdlg-box"
         onMouseDown={e => e.stopPropagation()}
@@ -97,7 +101,7 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
           <RotateCcw size={14} color="var(--accent)" />
           <span style={{ fontWeight: 600, fontSize: 13 }}>备份恢复</span>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>目标库: {schema}</span>
-          <button className="dbt-header-btn" onClick={onClose} style={{ marginLeft: 'auto' }}><X size={12} /></button>
+          <button className="dbt-header-btn" disabled={step === 'executing'} onClick={requestClose} style={{ marginLeft: 'auto' }}><X size={12} /></button>
         </div>
 
         <div style={{ flex: 1, overflow: 'auto', padding: 20 }}>
@@ -209,7 +213,7 @@ export default function BackupRestorePanel({ connectionId, schema, onClose }: Pr
             </button>
           )}
           {(step === 'done' || step === 'select') && (
-            <button className="btn-cancel" onClick={onClose}>关闭</button>
+            <button className="btn-cancel" onClick={requestClose}>关闭</button>
           )}
         </div>
       </div>

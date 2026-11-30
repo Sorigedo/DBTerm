@@ -85,7 +85,7 @@ try {
  if(production){assert.ok(retained.every(alive=>!alive),'production result close must release every result object');assert.ok(retainedRowArrays.every(alive=>!alive),'production result close must release every row array');}
  const reconfiguredBefore=await page.evaluate(()=>window.reconfigurations);
  await page.evaluate(()=>{window.delayQueryMs=1;window.runFixture(Array.from({length:250},(_,i)=>'INSERT INTO fixture VALUES ('+i+');').join('\n'));});
- await page.waitForFunction(()=>document.querySelector('.sql-summary__stats')?.textContent.includes('已处理 250'));
+ await page.waitForFunction(()=>window.executed.length>=265&&!document.querySelector('[data-tip="关闭结果区并释放结果（再次执行自动打开）"]').disabled);
  const reconfiguredBatch=await page.evaluate(()=>window.reconfigurations)-reconfiguredBefore;console.log(JSON.stringify({reconfiguredBatch}));assert.ok(reconfiguredBatch<10,'batch result updates must not reconfigure the SQL editor');
  assert.ok(await page.locator('.sql-summary__row').count()<100,'summary must remain virtualized');
  const summary=page.locator('.sql-summary');await summary.click({position:{x:5,y:5}});await page.keyboard.press('Meta+a');

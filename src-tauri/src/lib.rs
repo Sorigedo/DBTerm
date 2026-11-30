@@ -1719,6 +1719,8 @@ pub fn run() {
             commands::driver::download::dr_download_version,
             commands::driver::download::dr_run_cmd,
             commands::app_update::check_app_update,
+            commands::app_update::download_app_update,
+            commands::app_update::install_app_update,
             current_os,
             open_url,
             confirm_app_exit,

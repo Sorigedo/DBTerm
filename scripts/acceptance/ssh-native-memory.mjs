@@ -6,13 +6,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn, execFileSync} from 'node:child_process';
 const dir = await mkdtemp(join(tmpdir(), 'dbterm-ssh-native-'));
+const extendedLifecycle = process.env.DBTERM_SSH_LIFECYCLE_LONG === '1';
 const entry = await readFile('scripts/acceptance/ssh-native-memory.fixture.tsx', 'utf8');
 const plugin = {name:'ssh-memory', enforce:'pre',
   resolveId(id) {if(id === '/__ssh_memory.tsx') return '\0ssh-memory';},
   load(id) {if(id === '\0ssh-memory') return entry;},
   transform(code, id) {
     if(id.endsWith('/@tauri-apps/api/core.js')) return code.replace('return window.__TAURI_INTERNALS__.invoke(cmd, args, options);', 'return window.fixtureInvoke(cmd, args, options);');
-    if(id.endsWith('/src/components/Terminal/index.tsx')) return code.replace('xtermRef.current = xterm', 'xtermRef.current = xterm; window.fixtureTerminal = xterm').replace('feedServerOutput(decodeSshOutput(ev.payload.data))', '{ const bytes = decodeSshOutput(ev.payload.data); window.fixtureReceive(bytes); feedServerOutput(bytes) }').replace('feedServerOutput(new Uint8Array(data))', '{ const bytes = new Uint8Array(data); window.fixtureReceive(bytes); feedServerOutput(bytes) }');
+    if(id.endsWith('/src/components/Terminal/index.tsx')) return code.replace('xtermRef.current = xterm', 'xtermRef.current = xterm; window.fixtureTerminal = xterm; window.fixtureTrackTerminal(xterm)').replace('feedServerOutput(decodeSshOutput(ev.payload.data))', '{ const bytes = decodeSshOutput(ev.payload.data); window.fixtureReceive(bytes); feedServerOutput(bytes) }').replace('feedServerOutput(new Uint8Array(data))', '{ const bytes = new Uint8Array(data); window.fixtureReceive(bytes); feedServerOutput(bytes) }');
   }
 };
 const processes = () => execFileSync('/bin/ps', ['-axo','pid=,ppid=,rss=,comm='], {encoding:'utf8'}).trim().split('\n').map(line => {
@@ -31,7 +32,7 @@ try {
   const before=new Set(processes().map(process=>process.pid));
   const owned=new Set();
   const code=await new Promise((resolve,reject)=>{
-    child=spawn(join(process.cwd(),'src-tauri/target/debug/examples/ssh_memory_acceptance'),[],{env:{...process.env,DBTERM_SSH_FIXTURE_URL:'http://127.0.0.1:'+server.httpServer.address().port},stdio:['ignore','pipe','pipe']});
+    child=spawn(process.env.DBTERM_SSH_ACCEPTANCE_BINARY||join(process.cwd(),'src-tauri/target/debug/examples/ssh_memory_acceptance'),[],{env:{...process.env,DBTERM_SSH_FIXTURE_URL:'http://127.0.0.1:'+server.httpServer.address().port+(extendedLifecycle?'/?lifecycle=long':'')},stdio:['ignore','pipe','pipe']});
     let pending='';
     child.stdout.on('data',data=>process.stdout.write(data));
     child.stderr.on('data',data=>{
@@ -47,7 +48,7 @@ try {
         } else process.stderr.write(line+'\n');
       }
     });
-    const timeout=setTimeout(()=>{child.kill('SIGTERM');reject(Error('SSH memory acceptance timeout'));},360000);
+    const timeout=setTimeout(()=>{child.kill('SIGTERM');reject(Error('SSH memory acceptance timeout'));},extendedLifecycle?720000:360000);
     child.on('error',error=>{clearTimeout(timeout);reject(error);});
     child.on('exit',code=>{clearTimeout(timeout);resolve(code);});
   });

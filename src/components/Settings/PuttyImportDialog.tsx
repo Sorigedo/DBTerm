@@ -51,6 +51,8 @@ export default function PuttyImportDialog({ onClose }: Props) {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState(false)
   const { connections, saveConnection, loadConnections } = useAppStore()
+  // 刷新连接列表可能失败并清空 store；保留本向导已成功保存的 endpoint，重试不重复创建。
+  const savedEndpoints = useRef(new Set<string>())
   const selectedRows = useMemo(() => rows.filter(row => selected.has(row.name)), [rows, selected])
 
   async function readFile(file?: File) {
@@ -66,22 +68,23 @@ export default function PuttyImportDialog({ onClose }: Props) {
   async function doImport() {
     if (!selectedRows.length) { toast.warning('请至少选择一条会话'); return }
     setBusy(true)
-    const seen = new Set(connections.map(c => `${c.host}|${c.port}|${c.username ?? ''}`))
+    const failures: string[] = []
+    const seen = new Set([...savedEndpoints.current, ...connections.filter(c => c.type === 'ssh').map(c => `${c.host}|${c.port}|${c.username ?? ''}`)])
     let imported = 0, skipped = 0
     for (const row of selectedRows) {
       const key = `${row.host}|${row.port}|${row.username}`
       if (seen.has(key)) { skipped++; continue }
-      seen.add(key)
       const now = Date.now()
       const config: ConnConfig = {
         id: `putty-${now}-${Math.random().toString(36).slice(2)}`, name: row.name, type: 'ssh',
         host: row.host, port: row.port, username: row.username || undefined, sshKeyPath: row.keyPath || undefined,
         useSsl: false, createdAt: now, updatedAt: now,
       }
-      try { await saveConnection(config); imported++ } catch { skipped++ }
+      try { await saveConnection(config); savedEndpoints.current.add(key); seen.add(key); imported++ } catch (error) { failures.push(String(error)) }
     }
     await loadConnections()
     setBusy(false)
+    if (failures.length) { toast.error(`已导入 ${imported} 条，${failures.length} 条保存失败，可重试：${failures[0]}`); return }
     toast.success(`已导入 ${imported} 条 PuTTY 会话${skipped ? `，跳过 ${skipped} 条重复或无效记录` : ''}`)
     onClose()
   }

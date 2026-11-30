@@ -17,6 +17,9 @@ pub mod tx;
 pub mod gridfs;
 pub mod stream;
 
+#[cfg(test)]
+mod isolated_service_tests;
+
 use std::{collections::HashMap, sync::Arc};
 use mongodb::{Client, options::{AuthMechanism, ClientOptions, Credential, Tls, TlsOptions}};
 use serde::Deserialize;

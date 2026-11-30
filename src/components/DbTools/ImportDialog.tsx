@@ -19,6 +19,7 @@ type Tab = 'csv' | 'sql'
 type OnError = 'stop' | 'skip'
 
 interface SqlFileProgress {
+  taskId?: string
   current: number
   total: number
   sql: string
@@ -95,6 +96,11 @@ export default function ImportDialog({ connectionId, schema, table, columns, tab
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
   }, [onClose])
+
+  // 对象列表先打开弹窗再异步加载字段；不能只读取首次渲染时的空 columns。
+  useEffect(() => {
+    if (table && columns.length === 0) void changeTarget(table)
+  }, [connectionId, schema, table])
 
   // Cleanup event listener on unmount
   useEffect(() => {
@@ -215,12 +221,14 @@ export default function ImportDialog({ connectionId, schema, table, columns, tab
     setSqlDone(false)
     setSqlError('')
 
+    const taskId = crypto.randomUUID()
     // cleanup previous listener
     unlistenRef.current?.()
 
     try {
       const { listen } = await import('@tauri-apps/api/event')
       const unlisten = await listen<SqlFileProgress>('sql_file_progress', (event) => {
+        if (event.payload.taskId !== taskId) return
         setSqlProgress(event.payload)
         if (event.payload.error) {
           setSqlErrors((prev) => [...prev, `语句 ${event.payload.current}: ${event.payload.error}`])
@@ -231,7 +239,7 @@ export default function ImportDialog({ connectionId, schema, table, columns, tab
       const { invoke } = await import('@tauri-apps/api/core')
       setSqlNeedsReview(true)
       const res = await invoke<{ executed: number; failed: number; errors: string[] }>(
-        'db_exec_sql_file', { id: connectionId, path: sqlPath, schema })
+        'db_exec_sql_file', { id: connectionId, path: sqlPath, schema, taskId })
       setSqlErrors(res.errors)
       setSqlProgress(prev => ({ current: res.executed + res.failed, total: res.executed + res.failed, sql: prev?.sql ?? '', error: null }))
       setSqlDone(true)

@@ -1,5 +1,5 @@
 ﻿// M2 — 数据字典导出：整库结构文档 Markdown/HTML
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { X, BookOpen, Download, Loader2 } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
@@ -7,14 +7,14 @@ import { toast } from '../../stores/toastStore'
 import { queueLocalTextExport } from '../../utils/exportTasks'
 
 // Tauri WebView2 不支持浏览器 blob 下载，统一走保存对话框 + 后端写文件
-async function saveTextFile(content: string, defaultName: string, label: string, ext: string) {
+async function saveTextFile(content: string, defaultName: string, label: string, ext: string, current: () => boolean) {
   try {
     const { save } = await import('@tauri-apps/plugin-dialog')
     const path = await save({ defaultPath: defaultName, filters: [{ name: label, extensions: [ext] }] })
-    if (!path) return
+    if (!path || !current()) return
     queueLocalTextExport(path, content, label)
   } catch (e) {
-    toast.error(`导出失败：${String(e)}`)
+    if (current()) toast.error(`导出失败：${String(e)}`)
   }
 }
 
@@ -62,31 +62,42 @@ export default function DataDictPanel({ connectionId, schema, tables: tableFilte
   const [error, setError] = useState('')
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [filter, setFilter] = useState('')
-  const loading = loadingList || exporting
+  const contextKey = JSON.stringify([connectionId, schema, tableFilter ?? []])
+  const contextRef = useRef(contextKey); contextRef.current = contextKey
+  const requestEpoch = useRef(0)
+  const [dataContext, setDataContext] = useState('')
+  const loading = loadingList || exporting || dataContext !== contextKey
 
   // 开面板：指定表→直接查这几张（量小）；整库→只取表名列表，秒出
   useEffect(() => {
+    const epoch = ++requestEpoch.current
+    const current = () => epoch === requestEpoch.current && contextRef.current === contextKey
+    setDict({}); setNames([]); setExpanded(new Set())
+    setLoadingTbl(new Set()); setExporting(false)
     const load = async () => {
       setLoadingList(true); setError('')
       try {
         if (scoped) {
           const result = await invoke<DictTable[]>('db_data_dictionary', { id: connectionId, schema, tables: tableFilter })
+          if (!current()) return
           const m: Record<string, DictTable> = {}; result.forEach(t => { m[t.name] = t })
           setDict(m); setNames(result.map(t => t.name))
           if (result.length <= 8) setExpanded(new Set(result.map(t => t.name)))
         } else {
           const list = await invoke<{ name: string; isView: boolean }[]>('list_tables', { id: connectionId, schema })
+          if (!current()) return
           setNames(list.filter(t => !t.isView).map(t => t.name))
         }
       } catch (e) {
-        setError(String(e))
+        if (current()) setError(String(e))
       } finally {
-        setLoadingList(false)
+        if (current()) { setLoadingList(false); setDataContext(contextKey) }
       }
     }
-    load()
+    void load()
+    return () => { ++requestEpoch.current }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, schema, scoped, (tableFilter ?? []).join(',')])
+  }, [contextKey])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
@@ -97,39 +108,49 @@ export default function DataDictPanel({ connectionId, schema, tables: tableFilte
   // 懒加载单表字典（展开时触发）
   const loadTable = async (name: string) => {
     if (dict[name] || loadingTbl.has(name)) return
+    const epoch = requestEpoch.current
+    const current = () => epoch === requestEpoch.current && contextRef.current === contextKey
     setLoadingTbl(prev => new Set(prev).add(name))
     try {
       const result = await invoke<DictTable[]>('db_data_dictionary', { id: connectionId, schema, tables: [name] })
+      if (!current()) return
       if (result[0]) setDict(prev => ({ ...prev, [name]: result[0] }))
     } catch (e) {
-      setError(String(e))
+      if (current()) setError(String(e))
     } finally {
-      setLoadingTbl(prev => { const n = new Set(prev); n.delete(name); return n })
+      if (current()) setLoadingTbl(prev => { const n = new Set(prev); n.delete(name); return n })
     }
   }
 
   // 导出前确保目标表字典已加载（缺的批量补齐一次）
-  const ensureLoaded = async (wanted: string[]): Promise<DictTable[]> => {
+  const ensureLoaded = async (wanted: string[]): Promise<DictTable[] | null> => {
+    const epoch = requestEpoch.current
+    const current = () => epoch === requestEpoch.current && contextRef.current === contextKey
     const missing = wanted.filter(n => !dict[n])
     let merged = dict
     if (missing.length) {
       const result = await invoke<DictTable[]>('db_data_dictionary', { id: connectionId, schema, tables: missing })
-      merged = { ...dict }; result.forEach(t => { merged[t.name] = t })
-      setDict(merged)
+      if (!current()) return null
+      const loaded: Record<string, DictTable> = {}; result.forEach(t => { loaded[t.name] = t })
+      merged = { ...dict, ...loaded }
+      setDict(prev => ({ ...prev, ...loaded }))
     }
-    return wanted.map(n => merged[n]).filter(Boolean)
+    return current() ? wanted.map(n => merged[n]).filter(Boolean) : null
   }
 
-  const filteredNames = names.filter(n => {
+  const filteredNames = (dataContext === contextKey ? names : []).filter(n => {
     if (!filter) return true
     const q = filter.toLowerCase()
     return n.toLowerCase().includes(q) || (dict[n]?.comment ?? '').toLowerCase().includes(q)
   })
 
   const exportMarkdown = async () => {
+    const epoch = requestEpoch.current
+    const current = () => epoch === requestEpoch.current && contextRef.current === contextKey
     setExporting(true)
     try {
     const filtered = await ensureLoaded(filteredNames)
+    if (!filtered) return
     const lines: string[] = [`# 数据字典 — ${schema}\n`]
     for (const t of filtered) {
       lines.push(`## ${t.name}${t.comment ? ` — ${t.comment}` : ''}\n`)
@@ -150,14 +171,17 @@ export default function DataDictPanel({ connectionId, schema, tables: tableFilte
     }
     const fname = tableFilter && tableFilter.length === 1
       ? `数据字典_${schema}_${tableFilter[0]}.md` : `数据字典_${schema}.md`
-    await saveTextFile(lines.join('\n'), fname, 'Markdown', 'md')
-    } catch (e) { toast.error(`导出失败：${String(e)}`) } finally { setExporting(false) }
+    await saveTextFile(lines.join('\n'), fname, 'Markdown', 'md', current)
+    } catch (e) { if (current()) toast.error(`导出失败：${String(e)}`) } finally { if (current()) setExporting(false) }
   }
 
   const exportHtml = async () => {
+    const epoch = requestEpoch.current
+    const current = () => epoch === requestEpoch.current && contextRef.current === contextKey
     setExporting(true)
     try {
     const filtered = await ensureLoaded(filteredNames)
+    if (!filtered) return
     const esc = (s: string) => (s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     const now = new Date()
     const pad = (n: number) => String(n).padStart(2, '0')
@@ -240,8 +264,8 @@ export default function DataDictPanel({ connectionId, schema, tables: tableFilte
 
     const fname = tableFilter && tableFilter.length === 1
       ? `数据字典_${schema}_${tableFilter[0]}.html` : `数据字典_${schema}.html`
-    await saveTextFile(html, fname, 'HTML', 'html')
-    } catch (e) { toast.error(`导出失败：${String(e)}`) } finally { setExporting(false) }
+    await saveTextFile(html, fname, 'HTML', 'html', current)
+    } catch (e) { if (current()) toast.error(`导出失败：${String(e)}`) } finally { if (current()) setExporting(false) }
   }
 
   return createPortal(

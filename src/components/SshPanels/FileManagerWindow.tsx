@@ -235,6 +235,12 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
   const [inputDialog, setInputDialog] = useState<InputState | null>(null)
   const [infoEntry, setInfoEntry] = useState<{ side: Side; entry: FileEntry | null } | null>(null)
   const dragRef = useRef<FileDrag | null>(null)
+  const localRequestRef = useRef(0)
+  const remoteRequestRef = useRef(0)
+  useEffect(() => () => {
+    localRequestRef.current++
+    remoteRequestRef.current++
+  }, [connId])
 
   const addTransfer = (t: Transfer) => setTransfers(prev => [...prev, { ...t, startedAt: t.startedAt ?? Date.now() }])
   const removeTransfer = (id: string) => setTransfers(prev => prev.filter(t => t.id !== id))
@@ -257,54 +263,63 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
   }, [transfers])
 
   const loadLocal = useCallback(async (p: string) => {
+    const request = ++localRequestRef.current
     setLocalLoading(true)
     setError('')
     try {
       const list = await invoke<FileEntry[]>('list_local_files', { path: p })
+      if (request !== localRequestRef.current) return
       setLocalPath(p)
       setLocalEntries(list)
       setSelectedLocal(null)
     } catch (e) {
+      if (request !== localRequestRef.current) return
       setError(String(e))
       setLocalEntries([])
     } finally {
-      setLocalLoading(false)
+      if (request === localRequestRef.current) setLocalLoading(false)
     }
   }, [])
 
   const loadRemote = useCallback(async (p: string) => {
+    const request = ++remoteRequestRef.current
     setRemoteLoading(true)
     setError('')
     try {
       const list = await invoke<FileEntry[]>('list_files', { id: connId, path: p })
+      if (request !== remoteRequestRef.current) return
       setRemotePath(p)
       setRemoteEntries(list)
       setSelectedRemote(null)
     } catch (e) {
+      if (request !== remoteRequestRef.current) return
       setError(String(e))
       setRemoteEntries([])
     } finally {
-      setRemoteLoading(false)
+      if (request === remoteRequestRef.current) setRemoteLoading(false)
     }
   }, [connId])
 
   useEffect(() => {
+    let stale = false
     invoke<string>('get_local_start_path')
-      .then(loadLocal)
-      .catch(e => setError(String(e)))
+      .then(path => { if (!stale) loadLocal(path) })
+      .catch(e => { if (!stale) setError(String(e)) })
     if (initialRemotePath) {
       setRemoteStartPath(initialRemotePath)
       loadRemote(initialRemotePath)
     } else {
       invoke<{ path: string; warning: string | null }>('get_file_start_path', { id: connId })
         .then(r => {
+          if (stale) return
           const startPath = r.path || '/'
           setRemoteStartPath(startPath)
           loadRemote(startPath)
           if (r.warning) setError(r.warning)
         })
-        .catch(() => loadRemote('/'))
+        .catch(() => { if (!stale) loadRemote('/') })
     }
+    return () => { stale = true }
   }, [connId, initialRemotePath, loadLocal, loadRemote])
 
   useEffect(() => {

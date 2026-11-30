@@ -1,0 +1,25 @@
+.table-peek-cell-overlay {
+  position: fixed; inset: 0; z-index: 1100; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.55); backdrop-filter: blur(6px);
+}
+.table-peek-cell {
+  display: flex; flex-direction: column; gap: 12px; width: min(880px, calc(100vw - 64px));
+  max-height: 84vh; padding: 20px; border: 1px solid var(--border); border-radius: 14px;
+  background: var(--surface); color: var(--text); animation: slideUp 0.18s ease;
+}
+.table-peek-cell__header { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; }
+.table-peek-cell__header > div { min-width: 0; display: flex; align-items: center; gap: 12px; }
+.table-peek-cell__header strong { flex-shrink: 0; color: var(--text-bright); }
+.table-peek-cell__field { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-family: var(--font-mono); }
+.table-peek-cell__kind { color: var(--text-muted); font-size: 12px; }
+.table-peek-cell__close { display: flex; padding: 6px; background: transparent; border: 0; border-radius: 8px; color: var(--text-muted); cursor: pointer; }
+.table-peek-cell__close:hover { background: var(--surface-hover); color: var(--text-bright); }
+.table-peek-cell__content {
+  min-height: 240px; height: min(54vh, 520px); width: 100%; box-sizing: border-box; resize: vertical;
+  padding: 12px; border: 1px solid var(--border); border-radius: 8px; outline-color: var(--accent);
+  background: var(--bg); color: var(--text); font: 12px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.table-peek-cell__footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.table-peek-cell__footer > span { font-size: 12px; color: var(--text-muted); }
+.table-peek-cell__copy { display: flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); color: var(--text); cursor: pointer; }
+.table-peek-cell__copy:hover { background: var(--surface-hover); }

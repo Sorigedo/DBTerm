@@ -7,6 +7,62 @@ import {
   selectAliasColumnsBefore,
 } from './sqlCompletion.ts'
 
+const nestedOrderSql = `select z. from (
+  select t.*, x.records, x.upflag,
+    greatest(x.video_uptime,x.video2_uptime) video_upload_time,
+    greatest(x1.video_uptime,x1.video2_uptime) video_upload_time1
+  from (
+    select b.epid, (select ep_title from xmg_epadmin xe where b.epid=xe.epid) ep_title,
+      b.deviceid, b.transaction_id from xmg_orders b where b.epid=1
+  ) t
+  left join xmg_orders_shuidi_year x on t.transaction_id=x.transaction_id
+  left join xmg_orders_shuidi x1 on t.transaction_id=x1.transaction_id
+) z`
+
+test('outer derived member completion expands nested derived t star in projection order', () => {
+  assert.deepEqual(memberColumnsForAlias(nestedOrderSql, {}, 'z', 'mysql'), [
+    'epid', 'ep_title', 'deviceid', 'transaction_id', 'records', 'upflag', 'video_upload_time', 'video_upload_time1',
+  ])
+})
+
+test('nested star expansion uses only local source aliases and metadata, with stable deduplication', () => {
+  const sql = `select z. from (select t.*, t.id, 'constant' marker, x.* from
+    (select b.*, b.id ID from orders b where exists (select 1 from secrets b)) t
+    left join extras x on t.id=x.id) z`
+  assert.deepEqual(memberColumnsForAlias(sql, {orders:['id','deviceid'],secrets:['secret'],extras:['id','records']}, 'z', 'mysql'), ['id','deviceid','marker','records'])
+})
+
+test('qualified wildcard cannot borrow a same-named alias from another nested source', () => {
+  const sql = 'select z. from (select t.*, x.records from (select b.epid from orders b) t join (select t.secret from private t) x on 1=1) z'
+  assert.deepEqual(memberColumnsForAlias(sql, {private:['secret']}, 'z', 'mysql'), ['epid','records'])
+})
+
+test('unknown wildcard source degrades to explicit outputs without inventing cached columns', () => {
+  const sql = 'select z. from (select missing.*, b.*, 1 AS known from unavailable b) z'
+  assert.deepEqual(memberColumnsForAlias(sql, {missing:['must_not_leak'],another:['irrelevant']}, 'z', 'mysql'), ['known'])
+})
+
+test('unqualified nested star follows FROM and JOIN source order and ignores function stars', () => {
+  const sql = 'select z. from (select *, count(*) total from (select id, deviceid from orders) t join (select id, records from extra) x on t.id=x.id) z'
+  assert.deepEqual(memberColumnsForAlias(sql, {}, 'z', 'mysql'), ['id','deviceid','records','total'])
+})
+
+test('quoted qualified wildcard uses current dialect inside its derived query', () => {
+  const sql = 'select z. from (select `t`.* from (select b.epid as `企业编号` from orders b) `t`) z'
+  assert.deepEqual(memberColumnsForAlias(sql, {}, 'z', 'mysql'), ['企业编号'])
+})
+
+test('nested wildcard expansion never leaks a sibling derived table alias', () => {
+  const sql = 'select z. from (select t.* from (select local_id from orders) t join (select t.* from (select secret from private) t) x on 1=1) z'
+  assert.deepEqual(memberColumnsForAlias(sql, {}, 'z', 'mysql'), ['local_id'])
+})
+
+test('star expansion stays inside its select arm and statement', () => {
+  const schema = {orders:['id'],secrets:['secret']}
+  assert.deepEqual(extractSelectOutputColumns('select * from orders union select * from secrets', 'mysql', schema), ['id'])
+  assert.deepEqual(extractSelectOutputColumns('select * from orders; select * from secrets', 'mysql', schema), ['id'])
+})
+
 const inventorySql = `
 select
   (select xe.epid from xmg_epadmin xe where xe.agent_epid=xe.epid) agent_epid,

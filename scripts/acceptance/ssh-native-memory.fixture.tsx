@@ -6,6 +6,40 @@ import { useAppStore } from '/src/stores/appStore.ts';
 import { markDetaching, clearDetaching, markAdopt } from '/src/utils/adopt.ts';
 import '/src/index.css';
 const native = window.__TAURI_INTERNALS__.invoke;
+const extendedLifecycle = new URLSearchParams(location.search).get('lifecycle') === 'long';
+const terminalReferences = [];
+const finalized = {terminal:new Set(),element:new Set(),buffer:new Set(),sentinel:new Set()};
+const finalization = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(({kind,id})=>finalized[kind].add(id)) : null;
+window.fixtureTrackTerminal = terminal => {
+  const id=terminalReferences.length;
+  const sentinel={id};
+  terminalReferences.push({id,terminal:new WeakRef(terminal),element:new WeakRef(terminal.element),buffer:new WeakRef(terminal.buffer.active),sentinel:new WeakRef(sentinel)});
+  for(const [kind,value] of [['terminal',terminal],['element',terminal.element],['buffer',terminal.buffer.active],['sentinel',sentinel]]) finalization?.register(value,{kind,id});
+};
+const activeEventListeners = new Map();
+const eventCallbackIds = new Set();
+const pendingInvokes = new Map();
+const frontendStats = (observeWeak = true) => ({
+  domNodes:document.getElementsByTagName('*').length,
+  terminalNodes:document.querySelectorAll('.xterm').length,
+  liveTerminals:observeWeak?terminalReferences.filter(ref=>ref.terminal.deref()).length:null,
+  liveElements:observeWeak?terminalReferences.filter(ref=>ref.element.deref()).length:null,
+  liveBuffers:observeWeak?terminalReferences.filter(ref=>ref.buffer.deref()).length:null,
+  liveSentinels:observeWeak?terminalReferences.filter(ref=>ref.sentinel.deref()).length:null,
+  finalized:Object.fromEntries(Object.entries(finalized).map(([kind,ids])=>[kind,ids.size])),
+  finalizedIds:Object.fromEntries(Object.entries(finalized).map(([kind,ids])=>[kind,[...ids]])),
+  finalizationSupported:Boolean(finalization),
+  createdTerminals:terminalReferences.length,
+  currentPendingBytes:window.fixtureTerminal?._core?._writeBuffer?._pendingData ?? null,
+  retainedPendingBytes:observeWeak?terminalReferences.reduce((sum,ref)=>sum+(ref.terminal.deref()?._core?._writeBuffer?._pendingData??0),0):null,
+  activeEventListeners:[...activeEventListeners.values()],
+  retainedEventCallbackIds:[...eventCallbackIds].filter(id=>window.__TAURI_INTERNALS__.callbacks?.has(id)),
+  tauriCallbackCount:window.__TAURI_INTERNALS__.callbacks?.size??null,
+  pendingInvokes:Object.fromEntries([...pendingInvokes].filter(([,count])=>count>0)),
+  weakObservation:observeWeak,
+  heap:performance.memory?{used:performance.memory.usedJSHeapSize,total:performance.memory.totalJSHeapSize}:null,
+});
 let outputTail = '', blocks = 0;
 window.fixtureReceive = bytes => {
   const text = outputTail + new TextDecoder().decode(bytes);
@@ -17,11 +51,19 @@ window.fixtureReceive = bytes => {
   }
   outputTail = text.slice(-11);
 };
-window.fixtureInvoke = (command, args = {}, options) => command === 'connect_ssh'
-  ? native('fixture_connect', { sessionId: args.sessionId, runId: args.runId })
-  : native(command, args, options);
+window.fixtureInvoke = async (command, args = {}, options) => {
+  pendingInvokes.set(command,(pendingInvokes.get(command)??0)+1);
+  try {
+    const result=await (command==='connect_ssh'
+      ? native('fixture_connect',{sessionId:args.sessionId,runId:args.runId})
+      : native(command,args,options));
+    if(command==='plugin:event|listen'){activeEventListeners.set(result,{id:result,event:args.event,handler:args.handler});eventCallbackIds.add(args.handler);}
+    if(command==='plugin:event|unlisten')activeEventListeners.delete(args.eventId);
+    return result;
+  } finally {pendingInvokes.set(command,(pendingInvokes.get(command)??1)-1);}
+};
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
-const report = async (stage, details = {}) => { await native('acceptance_progress', {message: JSON.stringify({stage, ...details, stats: await native('fixture_stats')})}); await tick(200); };
+const report = async (stage, details = {}, observeWeak = true) => { await native('acceptance_progress', {message: JSON.stringify({stage, ...details, frontend:frontendStats(observeWeak), stats: await native('fixture_stats')})}); await tick(200); };
 const fail = error => native('acceptance_result', {result: {ok: false, error: String(error)}});
 window.addEventListener('error', event => fail(event.message));
 window.addEventListener('unhandledrejection', event => fail(event.reason));
@@ -99,6 +141,25 @@ async function close() {
     await mount(cycle); await echo('reopen-' + cycle); await close();
     await report('reopened-closed', {cycle});
   }
-  await tick(15000); await report('settled');
-  await native('acceptance_result', {result: {ok: true, echoes: 312, adoptedSessions: 1, streamRounds: 3, verifiedBlocks: blocks, stats: await native('fixture_stats')}});
+  await tick(5000); await report('settling', {elapsedMs:5000});
+  await tick(10000); await report('settled', {elapsedMs:15000});
+  await tick(15000); await report('settled-30s', {elapsedMs:30000});
+  if(extendedLifecycle){
+    // Same-process repeated normal work, with no forced GC or artificial heap pressure.
+    // Batch reports intentionally do not dereference WeakRefs during quiet periods.
+    for(let batch=1;batch<=3;batch++){
+      for(let cycle=1;cycle<=8;cycle++){
+        await mount(8+8*(batch-1)+cycle);await echo('long-reopen-'+batch+'-'+cycle);await close();
+      }
+      await report('lifecycle-batch-closed',{batch,cycles:8},false);
+      await tick(15000);await report('lifecycle-batch-quiet',{batch,elapsedMs:15000},false);
+    }
+    let previous=0;
+    for(const elapsedMs of [5000,15000,30000,60000,120000]){
+      await tick(elapsedMs-previous);previous=elapsedMs;
+      await report('lifecycle-natural-settle',{elapsedMs},false);
+    }
+    await report('lifecycle-final-weak-observation',{elapsedMs:120000});
+  }
+  await native('acceptance_result', {result: {ok: true, echoes: extendedLifecycle?336:312, adoptedSessions: 1, streamRounds: 3, verifiedBlocks: blocks, lifecycleMode:extendedLifecycle?'long':'standard', stats: await native('fixture_stats')}});
 })().catch(fail);

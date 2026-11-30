@@ -147,8 +147,16 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
   const editorRef     = useRef<HTMLTextAreaElement>(null)
   const isSavingRef   = useRef(false)  // 同步守门，防止 Ctrl+S 快速双击并发保存
   const editorPathRef = useRef<string | null>(null)  // 当前打开的文件路径，用于跨异步边界的路径一致性检查
+  const editorRequestRef = useRef(0)
+  const directoryRequestRef = useRef(0)
+  useEffect(() => () => {
+    directoryRequestRef.current++
+    editorRequestRef.current++
+    editorPathRef.current = null
+  }, [sessionId])
 
   async function openEditor(filePath: string) {
+    const request = ++editorRequestRef.current
     setEditorErr('')
     setEditorDirty(false)
     isSavingRef.current = false
@@ -157,11 +165,11 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
       const { invoke } = await import('@tauri-apps/api/core')
       const content = await invoke<string>('read_remote_file', { id: sessionId, path: filePath })
       // 若用户在读取期间又打开了另一个文件，丢弃本次结果，避免老文件覆盖新文件状态
-      if (editorPathRef.current !== filePath) return
+      if (request !== editorRequestRef.current || editorPathRef.current !== filePath) return
       setEditor({ path: filePath, original: content, saving: false })
       editorOpenContent.current = content
     } catch (e) {
-      if (editorPathRef.current === filePath) setEditorErr(String(e))
+      if (request === editorRequestRef.current && editorPathRef.current === filePath) setEditorErr(String(e))
     }
   }
   const editorOpenContent = useRef<string | null>(null)
@@ -178,6 +186,7 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
     isSavingRef.current = true
     const content = editorRef.current.value
     const savedPath = editor.path  // 捕获当前路径，跨 await 边界保持一致
+    const request = editorRequestRef.current
     // 在 invoke 之前二次确认 editorPathRef 与 savedPath 一致：
     // openEditor 会在 await 期间重置 isSavingRef 并更新 editorPathRef，
     // 若此刻路径已被新文件覆盖（React commit 与 useEffect 之间的窗口期），
@@ -187,33 +196,39 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('write_remote_file', { id: sessionId, path: savedPath, content })
+      if (request !== editorRequestRef.current) return
       // 用户在保存期间切换了文件时，不覆盖新文件的 original/saving 状态
       setEditor(e => e && e.path === savedPath ? { ...e, original: content, saving: false } : e)
-      if (editorRef.current.value === content && editorPathRef.current === savedPath) {
+      if (editorRef.current?.value === content && editorPathRef.current === savedPath) {
         setEditorDirty(false)
       }
     } catch (e) {
-      setEditorErr(String(e))
-      setEditor(e => e && e.path === savedPath ? { ...e, saving: false } : e)
+      if (request === editorRequestRef.current) {
+        if (editorPathRef.current === savedPath) setEditorErr(String(e))
+        setEditor(e => e && e.path === savedPath ? { ...e, saving: false } : e)
+      }
     } finally {
-      isSavingRef.current = false
+      if (request === editorRequestRef.current) isSavingRef.current = false
     }
   }
 
   const loadDir = useCallback(async (p: string) => {
+    const request = ++directoryRequestRef.current
     setLoading(true)
     setError('')
     setSelected(null)
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const list = await invoke<FileEntry[]>('list_files', { id: sessionId, path: p })
+      if (request !== directoryRequestRef.current) return
       setEntries(list)
       setPath(p)
     } catch (e) {
+      if (request !== directoryRequestRef.current) return
       setError(String(e))
       setEntries([])
     } finally {
-      setLoading(false)
+      if (request === directoryRequestRef.current) setLoading(false)
     }
   }, [sessionId])
 
@@ -247,7 +262,7 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
           })
         })
         .catch((e) => { if (!stale) { setError(String(e)); loadDir('/') } })
-    ).catch(() => loadDir('/'))
+    ).catch(() => { if (!stale) loadDir('/') })
     return () => { stale = true }
   }, [initialPath, loadDir, sessionId])
 
@@ -618,7 +633,7 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
               data-tip="保存 (Ctrl+S)">
               {editor.saving ? <Loader2 size={13} className="spin" /> : <Save size={13} strokeWidth={2} />}
             </button>
-            <button className="ssh-panel__btn" onClick={() => { setEditor(null); setEditorErr('') }} data-tip="关闭">
+            <button className="ssh-panel__btn" onClick={() => { editorRequestRef.current++; editorPathRef.current = null; editorOpenContent.current = null; setEditor(null); setEditorErr('') }} data-tip="关闭">
               <X size={13} strokeWidth={2} />
             </button>
           </div>

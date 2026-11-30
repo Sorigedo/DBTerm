@@ -1,5 +1,39 @@
 use super::*;
 #[tokio::test]
+#[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
+async fn mysql_wide_batch_delete_reads_column_metadata_once() {
+    let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
+    let cfg: ConnConfig = serde_json::from_value(serde_json::json!({"id":"delete-perf","name":"delete-perf","type":"mysql","host":"127.0.0.1","port":port,"username":"root","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
+    let (mut c, _) = mysql_connect(&cfg, None).await.unwrap();
+    let db = format!("dbterm_delete_perf_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE `{db}`")).execute(&mut c).await.unwrap();
+    let defs = (0..24).map(|i| format!("v{i} VARCHAR(20) DEFAULT 'x'")).collect::<Vec<_>>().join(",");
+    sqlx::query(&format!("CREATE TABLE `{db}`.t(id INT PRIMARY KEY,{defs}) ENGINE=InnoDB")).execute(&mut c).await.unwrap();
+    sqlx::query(&format!("INSERT INTO `{db}`.t(id) VALUES(1),(2),(3)")).execute(&mut c).await.unwrap();
+    let baseline = DeleteBaseline {
+        columns: std::iter::once("id".into()).chain((0..24).map(|i| format!("v{i}"))).collect(),
+        rows: (1..=3).map(|id| std::iter::once(Some(id.to_string())).chain((0..24).map(|_| Some("x".into()))).collect()).collect(),
+    };
+    let values = (1..=3).map(|id| vec![Some(id.to_string())]).collect::<Vec<_>>();
+    let old_log: i64 = sqlx::query_scalar("SELECT @@GLOBAL.general_log").fetch_one(&mut c).await.unwrap();
+    let old_output: String = sqlx::query_scalar("SELECT @@GLOBAL.log_output").fetch_one(&mut c).await.unwrap();
+    sqlx::query("SET GLOBAL log_output='TABLE'").execute(&mut c).await.unwrap();
+    sqlx::query("SET GLOBAL general_log=ON").execute(&mut c).await.unwrap();
+    let started = std::time::Instant::now();
+    let result = optimistic_delete::mysql_delete_rows(&cfg, None, &db, "t", &["id".into()], &values, &baseline).await;
+    let elapsed = started.elapsed();
+    let statements: Vec<String> = sqlx::query_scalar("SELECT CAST(argument AS CHAR) FROM mysql.general_log WHERE command_type='Execute'").fetch_all(&mut c).await.unwrap();
+    sqlx::query("SET GLOBAL general_log=?").bind(old_log).execute(&mut c).await.unwrap();
+    sqlx::query("SET GLOBAL log_output=?").bind(&old_output).execute(&mut c).await.unwrap();
+    let metadata = statements.iter().filter(|sql| sql.contains("information_schema.COLUMNS") && sql.contains(&db)).count();
+    let remaining: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM `{db}`.t")).fetch_one(&mut c).await.unwrap();
+    sqlx::query(&format!("DROP DATABASE `{db}`")).execute(&mut c).await.unwrap();
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(remaining, 0);
+    println!("3 rows × 25 columns: {metadata} metadata queries, elapsed {elapsed:?}");
+    assert_eq!(metadata, 1, "metadata must be read once per delete batch");
+}
+#[tokio::test]
 async fn sqlite_delete_refuses_row_changed_after_grid_read() {
     let path =
         std::env::temp_dir().join(format!("dbterm-delete-opt-{}.sqlite", uuid::Uuid::new_v4()));

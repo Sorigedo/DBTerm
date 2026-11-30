@@ -178,6 +178,8 @@ try:
         clipboard_saved = True
         grid_server = subprocess.Popen(['node','scripts/acceptance/native-grid-server.mjs'],cwd=PROJECT,stdout=subprocess.PIPE,stderr=app_log,text=True)
         line = grid_server.stdout.readline().strip()
+        while line and not line.startswith('GRID_URL='):
+            line = grid_server.stdout.readline().strip()
         assert line.startswith('GRID_URL='), line
         asset_url = line.split('=',1)[1]
     else:

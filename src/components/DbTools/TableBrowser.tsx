@@ -263,6 +263,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
       setCellSel(null)
       setSelectedColumns([]); setActiveCell(null)
       setEditCell(null); setRowCtx(null); setDetailRow(null)
+      clearCellDetailTimer(); setCellDetail(null); setCellDetailEditing(false); setCellDetailDraft('')
     } catch (e) {
       if(mountedRef.current&&epoch===dataEpoch.current&&owner===contextRef.current)setError(String(e))
     } finally {
@@ -779,7 +780,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 
   function startEdit(ri: number, ci: number) {
     if (connType === 'duckdb') return
-    if (readOnly||draftBusy.current||committing||loading) return
+    if (readOnly||draftBusy.current||committing||loading||cellBusyRef.current||loadedOwner.current!==contextRef.current) return
     if(pasteEdits.length){toast.warning('请先保存或撤销粘贴修改');return}
     if (columns.length === 0) { toast.warning('无法读取表结构，无法行内编辑'); return }
     clearCellDetailTimer()
@@ -787,37 +788,53 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     setEditCell({ ri, ci })
     setEditVal(rows[ri][ci] ?? '')
   }
+  async function refreshSavedCell(owner: string) {
+    if (!mountedRef.current || owner !== contextRef.current) return
+    setEditCell(null)
+    setCellDetail(null)
+    setCellDetailEditing(false)
+    // 服务端可能自动更新其他列或归一化输入，必须回读完整行，不能只修改本地单格。
+    // 刷新失败时保持基线失效，防止拿旧值删除；fetchData 会独立展示读取错误。
+    loadedOwner.current = ''
+    await latestReload.current.fetchData()
+  }
+
   async function saveCell() {
     // Enter 提交后会 setEditCell(null) 卸载 input 触发 onBlur 二次进入 → ref 去重，避免双提交/双 toast
-    if (!editCell || cellBusyRef.current) return
+    if (!editCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
     const { ri, ci } = editCell
     const col = columns[ci]
     const orig = rows[ri][ci]
     const next = editVal === '' && isTemporalColumn(col) ? null : editVal
     // 值未变化直接退出
     if ((orig ?? '') === editVal) { setEditCell(null); return }
+    const owner = contextRef.current, epoch = dataEpoch.current
+    const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
     cellBusyRef.current = true
     setSavingCell(true)
     try {
       // 生产环境写操作二次确认
       const detail = `UPDATE ${q(table)} SET ${q(col)} = ${next === null ? 'NULL' : sqlLiteral(next)} WHERE ${pkCols.map(pc => `${q(pc)} = …`).join(' AND ')}`
       if (!(await requireProdConfirm(envConn, `修改 ${schema}.${table} 的单元格`, detail))) {
-        setEditCell(null); return
+        if (current()) setEditCell(null)
+        return
       }
+      if (!current()) return
       const { invoke } = await import('@tauri-apps/api/core')
+      if (!current()) return
       const pkValues = pkCols.map(pc => rows[ri][columns.indexOf(pc)])
       await invoke('update_cell', {
         id: connectionId, schema, table, ...(ssSchema ? { ssSchema } : {}), column: col,
         newValue: next, pkColumns: pkCols, pkValues, expectedValues: [orig],
       })
-      setRows(prev => prev.map((r, i) => i === ri ? r.map((v, j) => j === ci ? next : v) : r))
-      setEditCell(null)
       toast.success('已更新单元格')
-    } catch (e) { toast.error(`更新失败：${String(e)}`) }
-    finally { cellBusyRef.current = false; setSavingCell(false) }
+      await refreshSavedCell(owner)
+    } catch (e) { if (mountedRef.current && owner === contextRef.current) toast.error(`更新失败：${String(e)}`) }
+    finally { cellBusyRef.current = false; if (mountedRef.current) setSavingCell(false) }
   }
 
   function askDeleteRows(ris: number[]) {
+    if (savingCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
     if(!navigationAllowed())return
     if (readOnly) return
     if (columns.length === 0) return
@@ -893,20 +910,27 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }
   // 单元格置 NULL（按主键定位）
   async function setCellNull(ri: number, ci: number) {
-    if (readOnly) return
+    if (readOnly || savingCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
     if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
-    if (columns.length === 0) return
-    if(!(await requireProdConfirm(envConn, '将 '+schema+'.'+table+'.'+columns[ci]+' 置为 NULL')))return
+    if (columns.length === 0 || !rows[ri]) return
+    const owner = contextRef.current, epoch = dataEpoch.current
+    const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
+    cellBusyRef.current = true
+    setSavingCell(true)
     try {
+      if(!(await requireProdConfirm(envConn, '将 '+schema+'.'+table+'.'+columns[ci]+' 置为 NULL')))return
+      if (!current()) return
       const { invoke } = await import('@tauri-apps/api/core')
+      if (!current()) return
       const pkValues = pkCols.map(pc => rows[ri][columns.indexOf(pc)])
       await invoke('update_cell', {
-        id: connectionId, schema, table, column: columns[ci],
+        id: connectionId, schema, table, ...(ssSchema ? { ssSchema } : {}), column: columns[ci],
         newValue: null, pkColumns: pkCols, pkValues, expectedValues: [rows[ri][ci]],
       })
-      setRows(prev => prev.map((r, i) => i === ri ? r.map((v, j) => j === ci ? null : v) : r))
       toast.success(`已将 ${columns[ci]} 置为 NULL`)
-    } catch (e) { toast.error(`置 NULL 失败：${String(e)}`) }
+      await refreshSavedCell(owner)
+    } catch (e) { if (mountedRef.current && owner === contextRef.current) toast.error(`置 NULL 失败：${String(e)}`) }
+    finally { cellBusyRef.current = false; if (mountedRef.current) setSavingCell(false) }
   }
   function applyWhere() {
     setSelectedRows(new Set())
@@ -1149,24 +1173,28 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     }, 180)
   }
   async function saveCellDetail() {
-    if (!cellDetail || readOnly || connType === 'duckdb' || savingCell) return
+    if (!cellDetail || readOnly || connType === 'duckdb' || savingCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
     if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
     const { ri, ci } = cellDetail
     const col = columns[ci]
     const orig = rows[ri]?.[ci] ?? null
     const next = cellDetailDraft === '' && isTemporalColumn(col) ? null : cellDetailDraft
     if ((orig ?? '') === (next ?? '')) { setCellDetailEditing(false); return }
+    const owner = contextRef.current, epoch = dataEpoch.current
+    const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
+    cellBusyRef.current = true
     setSavingCell(true)
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       if (!(await requireProdConfirm(envConn, `修改 ${schema}.${table} 的单元格`))) return
+      if (!current()) return
+      const { invoke } = await import('@tauri-apps/api/core')
+      if (!current()) return
       const pkValues = pkCols.map(pc => rows[ri][columns.indexOf(pc)])
       await invoke('update_cell', { id: connectionId, schema, table, ...(ssSchema ? { ssSchema } : {}), column: col, newValue: next, pkColumns: pkCols, pkValues, expectedValues: [orig] })
-      setRows(prev => prev.map((r, i) => i === ri ? r.map((v, j) => j === ci ? next : v) : r))
-      setCellDetailEditing(false)
       toast.success('已更新单元格')
-    } catch (e) { toast.error(`更新失败：${String(e)}`) }
-    finally { setSavingCell(false) }
+      await refreshSavedCell(owner)
+    } catch (e) { if (mountedRef.current && owner === contextRef.current) toast.error(`更新失败：${String(e)}`) }
+    finally { cellBusyRef.current = false; if (mountedRef.current) setSavingCell(false) }
   }
   function openCellDetailIfTruncated(e: React.MouseEvent<HTMLTableCellElement>, ri: number, ci: number) {
     if (editCell) return

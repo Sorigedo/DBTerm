@@ -1,8 +1,10 @@
+import { sqlParenFoldRange } from './sqlParenFold'
 import { useResultState, useMutableResultState, useCurrentResultView } from './useResultState'
 import { transactionCommitFailure, transactionFinishError } from './transactionOutcome'
 import { createResultOwner } from './resultOwnership'
 import { parseEditableProjection, editableProjectionColumns } from './editProjectionSafety'
 import { getVirtualRowRange } from './virtualRows'
+import VariableMessageLog from './VariableMessageLog'
 ﻿import { lazy, Suspense, useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import type { MutableRefObject } from 'react'
 import { createPortal } from 'react-dom'
@@ -467,58 +469,6 @@ function getFoldedRanges(view: EditorView): Array<{ from: number; to: number }> 
   return ranges
 }
 
-function sqlParenFoldRange(doc: string, lineStart: number, lineEnd: number): { from: number; to: number } | null {
-  const len = doc.length
-  let quote: "'" | '"' | '`' | '[' | null = null
-  let lineComment = false
-  let blockComment = false
-  const stack: number[] = []
-  const ranges: Array<{ open: number; close: number }> = []
-
-  for (let i = 0; i < len; i++) {
-    const ch = doc[i]
-    const next = doc[i + 1]
-    if (lineComment) {
-      if (ch === '\n') lineComment = false
-      continue
-    }
-    if (blockComment) {
-      if (ch === '*' && next === '/') { blockComment = false; i++ }
-      continue
-    }
-    if (quote) {
-      if (quote === '[') {
-        if (ch === ']') quote = null
-        continue
-      }
-      if (ch === quote) {
-        if ((quote === '\'' || quote === '"') && next === quote) { i++; continue }
-        quote = null
-      }
-      continue
-    }
-    if (ch === '-' && next === '-') { lineComment = true; i++; continue }
-    if (ch === '/' && next === '*') { blockComment = true; i++; continue }
-    if (ch === '\'') { quote = '\''; continue }
-    if (ch === '"') { quote = '"'; continue }
-    if (ch === '`') { quote = '`'; continue }
-    if (ch === '[') { quote = '['; continue }
-    if (ch === '(') stack.push(i)
-    else if (ch === ')' && stack.length) ranges.push({ open: stack.pop()!, close: i })
-  }
-
-  for (const r of ranges) {
-    const openLine = doc.lastIndexOf('\n', r.open) + 1
-    const closeLine = doc.lastIndexOf('\n', r.close) + 1
-    if (openLine !== lineStart || closeLine === openLine) continue
-    const innerFrom = r.open + 1
-    const innerTo = r.close
-    if (innerTo <= innerFrom) continue
-    return { from: innerFrom, to: innerTo }
-  }
-  if (lineEnd - lineStart > 0) return null
-  return null
-}
 
 export default function SqlEditor({ tabId, connectionId, connType, onRunningChange, onResultPresenceChange }: Props) {
   // SQL 草稿按顶层 tabId 存储（已扁平化，每个查询标签即一个独立编辑器，无内层子标签）
@@ -961,7 +911,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
   const summaryPanelRef = useRef<HTMLDivElement>(null)
   const summaryTableWrapRef = useRef<HTMLDivElement>(null)
   const [summaryViewport, setSummaryViewport] = useState({ top: 0, height: 480 })
-  const [messageViewport, setMessageViewport] = useState({ top: 0, height: 480 })
   // 生产环境写操作二次确认（envLabel='prod' 时写语句执行前弹窗）
   const [prodPending, setProdPending] = useState<{ sql: string; count: number } | null>(null)
   // K5 多结果 tab
@@ -1976,7 +1925,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     },
   }), [])
   const sqlStructureFoldExt = useMemo(() => [
-    foldService.of((state, lineStart, lineEnd) => sqlParenFoldRange(state.doc.toString(), lineStart, lineEnd)),
+    foldService.of((state, lineStart, lineEnd) => sqlParenFoldRange(state.doc, lineStart, lineEnd)),
     foldGutter({
       markerDOM: (open) => {
         const span = document.createElement('span')
@@ -2377,7 +2326,10 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           // Count raw statuses without allocating an entire message object graph
           // (plus filter arrays) on each completed statement. Only visible rows
           // below become presentation objects.
-          for (const item of multiResultsRef.current) {
+          const completedMessageIndexes: number[] = []
+          for (let index = 0; index < multiResultsRef.current.length; index++) {
+            const item = multiResultsRef.current[index]
+            if (item.cancelled || (!item.skipped && (item.error || item.result))) completedMessageIndexes.push(index)
             if (item.cancelled) { cancelledCount++; doneMessageCount++ }
             else if (item.skipped) skippedCount++
             else if (item.error) { errCount++; doneMessageCount++ }
@@ -2388,20 +2340,12 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             if (error) errCount = 1
             else okCount = 1
             doneMessageCount = 1
+            completedMessageIndexes.push(0)
             totalMs = resultRef.current?.executionTimeMs ?? lastElapsedRef.current
           }
           const doneCount = okCount + errCount + cancelledCount + skippedCount
           const summaryRows = getVirtualRowRange(messageCount, summaryViewport.top, summaryViewport.height, 32)
           const visibleSummaryMsgs = Array.from({ length: summaryRows.end - summaryRows.start }, (_, i) => messageAt(summaryRows.start + i))
-          const messageRows = getVirtualRowRange(doneMessageCount, messageViewport.top, messageViewport.height, 64)
-          const visibleMessageMsgs: ResultMessage[] = []
-          let doneIndex = 0
-          for (let i = 0; i < messageCount && doneIndex < messageRows.end; i++) {
-            const item = multiResultsRef.current[i]
-            if (item && !(item.cancelled || (!item.skipped && (item.error || item.result)))) continue
-            if (doneIndex >= messageRows.start) visibleMessageMsgs.push(messageAt(i))
-            doneIndex++
-          }
           // DataGrip 风格消息日志：[起始时间] schema> SQL ；[结束时间] 结果 + 耗时(总/执行/拉取)
           const startTs = runStartRef.current || Date.now()
           const runTotal = lastElapsedRef.current || totalMs   // 整次执行墙钟耗时
@@ -2497,34 +2441,28 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                 )}
               </div>
             ) : resultTab === 'msg' ? (
-              <div
-                ref={msgPanelRef}
-                className="sql-msglog"
+              <VariableMessageLog
+                key={runStartRef.current}
+                panelRef={msgPanelRef}
+                count={doneMessageCount}
+                empty={<div className="sql-msglog__empty">{running ? '执行中…' : '暂无消息'}</div>}
                 tabIndex={0}
-                onScroll={e => setMessageViewport({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}
                 onMouseDown={() => { resultTextSelectionRef.current = null; msgPanelRef.current?.focus() }}
                 onKeyDown={handleResultTextKeyDown}
                 onCopy={event => copyAllResultText(event, false)}
-              >
-                {doneMessageCount === 0 ? <div className="sql-msglog__empty">{running ? '执行中…' : '暂无消息'}</div> : <>
-                  <div aria-hidden="true" style={{ height: messageRows.top }} />
-                  {visibleMessageMsgs.map((m, rowOffset) => {
-                    const i = messageRows.start + rowOffset
-                    return (
-                  <div key={i} className="sql-msglog__item">
+                renderMessage={index => {
+                  const m = messageAt(completedMessageIndexes[index])
+                  return <>
                     <div className="sql-msglog__line sql-msglog__sql">
                       <span className="sql-msglog__ts">[{fmtTs(startTs)}]</span>{' '}
                       {schemaPrompt && <span className="sql-msglog__prompt">{schemaPrompt}&gt; </span>}{m.sql}
                     </div>
-                    <div className={`sql-msglog__line ${m.ok ? 'sql-msglog__ok' : 'sql-msglog__err'}`}>
+                    <div className={m.ok ? 'sql-msglog__line sql-msglog__ok' : 'sql-msglog__line sql-msglog__err'}>
                       <span className="sql-msglog__ts">[{fmtTs(endTs)}]</span> {resultText(m)}
                     </div>
-                  </div>
-                    )
-                  })}
-                  <div aria-hidden="true" style={{ height: messageRows.bottom }} />
-                </>}
-              </div>
+                  </>
+                }}
+              />
             ) : resultTab === 'sum' ? (
               <div
                 ref={summaryPanelRef}

@@ -1,5 +1,6 @@
 //! Run only with a disposable fixture; no normal application startup or saved state.
 #![allow(dead_code, unused_imports)]
+static EXIT_CONFIRMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[path = "../src/commands/mod.rs"]
 mod commands;
 #[path = "../src/connection_import.rs"]

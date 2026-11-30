@@ -1,5 +1,5 @@
 // SSH Config 文件导入向导
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { FileInput, Check, X as XIcon, Download } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
@@ -23,6 +23,8 @@ export default function SshConfigImportDialog({ onClose }: Props) {
   const [loading, setLoading] = useState(true)
   const [importing, setImporting] = useState(false)
   const { saveConnection, loadConnections, connections } = useAppStore()
+  // 刷新连接列表可能失败并清空 store；保留本向导已成功保存的 endpoint，重试不重复创建。
+  const savedEndpoints = useRef(new Set<string>())
 
   useEffect(() => {
     invoke<SshConfigHost[]>('parse_ssh_config')
@@ -46,13 +48,13 @@ export default function SshConfigImportDialog({ onClose }: Props) {
     const toImport = hosts.filter(h => selected.has(h.alias))
     if (!toImport.length) { toast.error('请至少选择一条记录'); return }
     setImporting(true)
+    const failures: string[] = []
     let count = 0, skipped = 0
     // 构建去重 key 集合（含同批次内已处理的），避免 '' === undefined 误判
-    const seenKeys = new Set(connections.map(c => `${c.host}|${c.port}|${c.username ?? ''}`))
+    const seenKeys = new Set([...savedEndpoints.current, ...connections.filter(c => c.type === 'ssh').map(c => `${c.host}|${c.port}|${c.username ?? ''}`)])
     for (const h of toImport) {
       const key = `${h.hostname}|${h.port}|${h.user ?? ''}`
       if (seenKeys.has(key)) { skipped++; continue }
-      seenKeys.add(key)
       const config: ConnConfig = {
         id: `ssh-cfg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name: h.alias,
@@ -70,12 +72,15 @@ export default function SshConfigImportDialog({ onClose }: Props) {
       }
       try {
         await saveConnection(config)
+        savedEndpoints.current.add(key)
+        seenKeys.add(key)
         count++
-      } catch { skipped++ }
+      } catch (error) { failures.push(String(error)) }
     }
     await loadConnections()
-    toast.success(`已导入 ${count} 条${skipped ? `，跳过重复 ${skipped} 条` : ''}`)
     setImporting(false)
+    if (failures.length) { toast.error(`已导入 ${count} 条，${failures.length} 条保存失败，可重试：${failures[0]}`); return }
+    toast.success(`已导入 ${count} 条${skipped ? `，跳过重复 ${skipped} 条` : ''}`)
     onClose()
   }
 

@@ -9,7 +9,7 @@ import react from '@vitejs/plugin-react';
 const {chromium}=await import(process.env.DBTERM_PLAYWRIGHT_MODULE||'playwright');
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const fixture=await mkdtemp(join(tmpdir(),'dbterm-tree-target-'));
-const entry="import React from 'react';import {createRoot} from 'react-dom/client';import ImportDialog from '/src/components/DbTools/ImportDialog.tsx';import '/src/index.css';createRoot(document.getElementById('root')).render(React.createElement(ImportDialog,{connectionId:'fixture',schema:'fixture_db',table:'fixture_table',columns:['id','value'],tables:['fixture_table','second','third'],onClose:()=>{},onDone:()=>{}}));";
+const entry="import React from 'react';import {createRoot} from 'react-dom/client';import ImportDialog from '/src/components/DbTools/ImportDialog.tsx';import '/src/index.css';createRoot(document.getElementById('root')).render(React.createElement(ImportDialog,{connectionId:'fixture',schema:'fixture_db',table:'fixture_table',columns:window.emptyInitialColumns?[]:['id','value'],tables:window.emptyInitialColumns?['fixture_table']:['fixture_table','second','third'],onClose:()=>{},onDone:()=>{}}));";
 const html='<html><body><div id=root style="width:450px"></div><script type=module src=/__tree.tsx></script></body></html>';
 const server=await createServer({root,configFile:false,cacheDir:join(fixture,'cache'),plugins:[react(),{name:'isolated-tree-target',configureServer(s){s.middlewares.use(async(req,res,next)=>{if(req.url==='/__tree'){res.setHeader('Content-Type','text/html');res.end(await s.transformIndexHtml('/__tree',html));}else next();});},resolveId(id){if(id==='/__tree.tsx')return '\0isolated-tree-target.tsx';},load(id){if(id==='\0isolated-tree-target.tsx')return entry;}}],server:{host:'127.0.0.1',port:0}});
 let browser;
@@ -17,18 +17,18 @@ try {
  await server.listen();
  browser=await chromium.launch({executablePath:process.env.DBTERM_TEST_CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
  const failures=[];
- for(const scenario of ['headerless','unknown','preview-error','stale-preview','duplicate','stale-target']) {
+ for(const scenario of ['headerless','unknown','preview-error','stale-preview','duplicate','stale-target','initial-target']) {
  const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript((scenario)=>{
-  window.calls=[];
+  window.calls=[];window.emptyInitialColumns=scenario==='initial-target';
   window.__TAURI_INTERNALS__={invoke:async(command,args={})=>{
    window.calls.push({command,args});
    if(command==='plugin:dialog|open')return '/isolated/mapping.csv';
-   if(command==='table_columns')return await new Promise(resolve=>{window.targetReplies??={};window.targetReplies[args.table]=resolve;});
+   if(command==='table_columns'){if(scenario==='initial-target')return [{name:'id'},{name:'value'}];return await new Promise(resolve=>{window.targetReplies??={};window.targetReplies[args.table]=resolve;});}
    if(command==='read_delimited_file_header') {
     if(scenario==='preview-error')throw new Error('bad header');
     if(scenario==='stale-preview')return await new Promise(resolve=>{window.resolvePreview=resolve;});
-    return scenario==='headerless'?['001','some text']:scenario==='duplicate'?['id','id']:scenario==='stale-target'?['id','value']:['unmatched'];
+    return scenario==='headerless'?['001','some text']:scenario==='duplicate'?['id','id']:['stale-target','initial-target'].includes(scenario)?['id','value']:['unmatched'];
    }
    if(command==='db_import_csv')return {inserted:1,skipped:0,errors:[]};
    throw new Error('unexpected '+command);
@@ -38,7 +38,13 @@ try {
  await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/__tree');
  await page.getByRole('button',{name:'数据文件',exact:false}).click();
  await page.getByRole('button',{name:'选择 CSV 文件',exact:true}).click();
- if(scenario==='stale-target') {
+ if(scenario==='initial-target') {
+   await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='开始导入'&&!b.disabled));
+   await page.getByRole('button',{name:'开始导入',exact:true}).click();
+   await page.waitForFunction(()=>window.calls.some(c=>c.command==='db_import_csv'));
+   const args=await page.evaluate(()=>window.calls.find(c=>c.command==='db_import_csv').args);
+   assert.equal(args.table,'fixture_table');assert.deepEqual(args.columns,['id','value']);
+ }else if(scenario==='stale-target') {
    await page.waitForFunction(()=>document.querySelectorAll('.imp-map-table__src').length===2);
    await page.getByRole('button',{name:'fixture_table',exact:true}).click();
    await page.getByRole('button',{name:'second',exact:true}).click();

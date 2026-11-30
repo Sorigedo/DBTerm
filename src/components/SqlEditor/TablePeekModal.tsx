@@ -4,6 +4,7 @@ import { FileCode2, X, Copy, Loader2, TableProperties } from 'lucide-react'
 import type { ConnType } from '../../types'
 import { tableRef } from '../../utils/sqlDialect'
 import SqlCodeView from '../common/SqlCodeView'
+import './table-peek-cell.css'
 
 interface Props {
   connectionId: string
@@ -23,6 +24,39 @@ interface QueryResult {
 const RECENT_LIMIT = 50
 const DEFAULT_COL_WIDTH = 180
 type PeekActiveRegion = 'ddl' | 'data' | null
+interface PeekCell { field: string; value: string | null }
+
+function PeekCellDialog({ cell, onClose }: { cell: PeekCell; onClose: () => void }) {
+  const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState(false)
+  const content = cell.value === null ? 'NULL' : cell.value
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    inputRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault(); e.stopImmediatePropagation(); onClose()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [onClose])
+  return createPortal(
+    <div className="table-peek-cell-overlay" onMouseDown={e => { e.stopPropagation(); if (e.target === e.currentTarget) onClose() }}>
+      <div className="table-peek-cell" role="dialog" aria-modal="true" aria-label="单元格全文" onMouseDown={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+        <div className="table-peek-cell__header">
+          <div><strong>单元格全文</strong><span className="table-peek-cell__field">{cell.field}</span></div>
+          <button className="table-peek-cell__close" aria-label="关闭" onClick={onClose}><X size={16} /></button>
+        </div>
+        <div className="table-peek-cell__kind">{cell.value === null ? 'NULL 值' : cell.value === '' ? '空字符串' : '只读内容'}</div>
+        <textarea ref={inputRef} className="table-peek-cell__content" aria-label="单元格内容" readOnly value={content} spellCheck={false} />
+        <div className="table-peek-cell__footer">
+          <span role="status">{copyError ? '复制失败，请选中内容后复制' : copied ? '已复制' : ''}</span>
+          <button className="table-peek-cell__copy" onClick={() => { navigator.clipboard.writeText(content).then(() => { setCopied(true); setCopyError(false) }).catch(() => setCopyError(true)) }}><Copy size={13} />复制</button>
+        </div>
+      </div>
+    </div>, document.body
+  )
+}
 
 // 标识符引用：按方言选择引用符
 function quoteIdent(connType: ConnType, ident: string): string {
@@ -48,6 +82,8 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
   const [dragOverCol, setDragOverCol] = useState<number | null>(null)
   const [colDragPreview, setColDragPreview] = useState<{ title: string; x: number; y: number } | null>(null)
   const [activeRegion, setActiveRegion] = useState<PeekActiveRegion>(null)
+  const [viewedCell, setViewedCell] = useState<PeekCell | null>(null)
+  const closeCell = useCallback(() => setViewedCell(null), [])
   const colElemRefs = useRef<Map<number, HTMLTableColElement>>(new Map())
   const ddlWrapRef = useRef<HTMLDivElement>(null)
   const dataWrapRef = useRef<HTMLDivElement>(null)
@@ -78,6 +114,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (viewedCell) return
       if (e.defaultPrevented) return
       if (e.key === 'Escape') {
         onClose()
@@ -103,7 +140,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
       document.removeEventListener('keydown', onKey)
       document.body.classList.remove('column-dragging')
     }
-  }, [activeRegion, buildRecentDataTsv, dataResult, ddl, onClose, selectElementContents])
+  }, [activeRegion, buildRecentDataTsv, dataResult, ddl, onClose, selectElementContents, viewedCell])
 
   // 挂载即加载 DDL
   useEffect(() => {
@@ -328,7 +365,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
                           const cell = row[ci] ?? null
                           const w = colWidths.get(ci) ?? DEFAULT_COL_WIDTH
                           return (
-                          <td key={ci} title={cell ?? 'NULL'} style={{ width: w, maxWidth: w }}>
+                          <td key={ci} title={cell ?? 'NULL'} style={{ width: w, maxWidth: w, cursor: 'pointer' }} onClick={() => setViewedCell({ field: dataResult.columns[ci], value: cell })}>
                             {cell === null
                               ? <span className="table-peek__null">NULL</span>
                               : cell}
@@ -353,6 +390,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
           </div>
         )}
       </div>
+      {viewedCell && <PeekCellDialog cell={viewedCell} onClose={closeCell} />}
     </div>,
     document.body
   )

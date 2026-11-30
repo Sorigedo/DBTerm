@@ -31,6 +31,7 @@ export function highlightTextareas(hits: readonly TextareaHit[]) {
     }
     content.style.whiteSpace = element.wrap === 'off' ? 'pre' : 'pre-wrap'
     content.style.overflowWrap = element.wrap === 'off' ? 'normal' : 'break-word'
+    let positioned = false
     let paint = () => {}
     if (useRanges && registry && HighlightCtor) {
       const text = document.createTextNode(element.value + '\n')
@@ -44,6 +45,8 @@ export function highlightTextareas(hits: readonly TextareaHit[]) {
         return range
       }
       paint = () => {
+        // 首次 update 早于定位 RAF；此时镜像尚未限宽，会把整段文本当成可见区域。
+        if (!positioned) return
         const bounds = overlay.getBoundingClientRect()
         if (!bounds.height) return
         const visible: Range[] = []
@@ -96,6 +99,7 @@ export function highlightTextareas(hits: readonly TextareaHit[]) {
         overlay.style.height = element.clientHeight + 'px'
         content.style.width = element.clientWidth + 'px'
         content.style.transform = 'translate(' + -element.scrollLeft + 'px,' + -element.scrollTop + 'px)'
+        positioned = true
         paint()
       })
     }

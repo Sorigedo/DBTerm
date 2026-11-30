@@ -268,6 +268,10 @@ async fn raw_query(
     serde_json::from_str(&text).map_err(|e| format!("解析 ClickHouse 响应失败: {e}"))
 }
 
+#[cfg(test)]
+#[path = "clickhouse_isolated_service_tests.rs"]
+mod isolated_service_tests;
+
 fn cell_to_string(v: &serde_json::Value) -> Option<String> {
     if v.is_null() { return None; }
     if let Some(s) = v.as_str() { return Some(s.to_string()); }

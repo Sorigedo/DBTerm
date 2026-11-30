@@ -1,0 +1,4 @@
+/* SQL messages scroll as one list; SQL and errors use their full natural height. */
+.sql-msglog.sql-msglog--expanded { overflow-x: hidden; overflow-anchor: none; }
+.sql-msglog--expanded .sql-msglog__item { height: auto; min-height: 64px; overflow: visible; }
+.sql-msglog--expanded .sql-msglog__line { height: auto; min-height: 20px; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; }

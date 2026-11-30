@@ -1,0 +1,66 @@
+// Actual SchemaBrowser; deferred simulated IPC; no database or saved configuration.
+import assert from 'node:assert/strict';
+import {fileURLToPath} from 'node:url';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createServer} from 'vite';
+import react from '@vitejs/plugin-react';
+const {chromium}=await import(process.env.DBTERM_PLAYWRIGHT_MODULE||'playwright');
+const root=fileURLToPath(new URL('../../',import.meta.url));
+const fixture=await mkdtemp(join(tmpdir(),'dbterm-schema-detail-'));
+const entry="import React from 'react';import {createRoot} from 'react-dom/client';import Browser from '/src/components/SchemaBrowser/index.tsx';import {useAppStore} from '/src/stores/appStore.ts';import '/src/index.css';useAppStore.setState({connections:[{id:'fixture',name:'fixture',type:'mysql',createdAt:0,updatedAt:0}]});const root=createRoot(document.getElementById('root'));window.renderSchema=schema=>root.render(React.createElement(Browser,{connectionId:'fixture',connType:'mysql',schema,category:'tables'}));window.renderSchema('one');";
+const html='<html><body><div id=root style="height:850px"></div><script type=module src=/__detail.tsx></script></body></html>';
+const server=await createServer({root,configFile:false,cacheDir:join(fixture,'cache'),plugins:[react(),{name:'isolated-schema-detail',configureServer(s){s.middlewares.use(async(req,res,next)=>{if(req.url==='/__detail'){res.setHeader('Content-Type','text/html');res.end(await s.transformIndexHtml('/__detail',html));}else next();});},resolveId(id){if(id==='/__detail.tsx')return '\0schema-detail.tsx';},load(id){if(id==='\0schema-detail.tsx')return entry;}}],server:{host:'127.0.0.1',port:0}});
+let browser;
+try {
+ await server.listen();
+ browser=await chromium.launch({executablePath:process.env.DBTERM_TEST_CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
+ const page=await browser.newPage({viewport:{width:1400,height:950}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.addInitScript(()=>{
+  window.calls=[];window.unexpected=[];window.replies=[];
+  window.__TAURI_INTERNALS__={invoke:async(command,args={})=>{
+   window.calls.push({command,args});
+   if(command==='list_schemas')return ['one','two'];
+   if(command==='list_tables_meta')return ['alpha','beta'].map(name=>({name,comment:'',rowCount:0,dataLength:0,indexLength:0,tableType:'BASE TABLE'}));
+   if(command==='get_table_ddl'||command==='execute_query')return await new Promise((resolve,reject)=>window.replies.push({command,args,resolve,reject}));
+   window.unexpected.push(command);throw new Error('unexpected isolated IPC '+command);
+  }};
+ });
+ await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/__detail');
+ await page.locator('.sb-card').filter({hasText:'alpha'}).click();
+ await page.locator('[data-tip="查看 DDL"]').click();
+ await page.waitForFunction(()=>window.replies.length===1);
+ await page.locator('.sb-card').filter({hasText:'beta'}).click();
+ await page.waitForFunction(()=>window.replies.length===2);
+ await page.evaluate(()=>window.replies[1].resolve('CREATE TABLE beta (new_beta int)'));
+ await page.waitForFunction(()=>document.querySelector('.sb-detail__body')?.textContent.includes('new_beta'));
+ await page.evaluate(()=>window.replies[0].resolve('CREATE TABLE alpha (stale_alpha int)'));
+ await page.waitForTimeout(60);
+ assert.equal(await page.locator('.sb-detail__body').innerText().then(s=>s.includes('stale_alpha')),false);
+ await page.getByRole('button',{name:'属性',exact:true}).click();
+ await page.waitForFunction(()=>window.replies.length===3);
+ await page.getByRole('button',{name:'索引',exact:true}).click();
+ await page.waitForFunction(()=>window.replies.length===4);
+ await page.evaluate(()=>window.replies[3].resolve({columns:['current_index'],rows:[['beta_index']]}));
+ await page.waitForFunction(()=>document.querySelector('.sb-detail__body')?.textContent.includes('beta_index'));
+ await page.evaluate(()=>window.replies[2].reject('stale column request failed'));
+ await page.waitForTimeout(60);
+ assert.equal(await page.locator('.sb-detail__body').innerText().then(s=>s.includes('beta_index')),true);
+ assert.equal(await page.locator('.sb-detail__body').innerText().then(s=>s.includes('stale column request failed')),false);
+ await page.getByRole('button',{name:'DDL',exact:true}).click();
+ await page.waitForFunction(()=>window.replies.length===5);
+ await page.locator('.sb-detail__close').click();
+ await page.evaluate(()=>window.replies[4].resolve('CREATE TABLE closed (must_stay_closed int)'));
+ await page.waitForTimeout(60);
+ assert.equal(await page.locator('.sb-detail').count(),0);
+ await page.locator('[data-tip="查看 DDL"]').click();
+ await page.waitForFunction(()=>window.replies.length===6);
+ await page.evaluate(()=>window.renderSchema('two'));
+ await page.waitForFunction(()=>window.calls.some(c=>c.command==='list_tables_meta'&&c.args.schema==='two'));
+ await page.evaluate(()=>window.replies[5].resolve('CREATE TABLE old_schema (must_not_return int)'));
+ await page.waitForTimeout(60);
+ assert.equal(await page.locator('.sb-detail').count(),0);
+ assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.unexpected),[]);
+ console.log('PASS actual SchemaBrowser latest table/tab ownership, stale error isolation, close and schema change; simulated IPC only.');
+}finally{await browser?.close();await server.close();await rm(fixture,{recursive:true,force:true});}

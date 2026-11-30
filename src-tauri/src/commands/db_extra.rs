@@ -3348,6 +3348,7 @@ pub async fn db_import_csv(
 pub async fn db_exec_sql_file(
     id: String,
     path: String,
+    task_id: Option<String>,
     // 可选：先 USE 指定库（MySQL 系），让无库前缀的脚本落到目标库
     schema: Option<String>,
     app_handle: tauri::AppHandle,
@@ -3375,13 +3376,16 @@ pub async fn db_exec_sql_file(
     let emit_progress = |current: u64, sql: &str, error: Option<&str>| {
         if current % 100 != 0 && current != total && error.is_none() { return; }
         #[derive(serde::Serialize, Clone)]
-        struct Progress {
+        #[serde(rename_all = "camelCase")]
+        struct Progress<'a> {
+            task_id: Option<&'a str>,
             current: u64,
             total: u64,
             sql: String,
             error: Option<String>,
         }
         let payload = Progress {
+            task_id: task_id.as_deref(),
             current,
             total,
             sql: sql.chars().take(200).collect(),
@@ -9536,6 +9540,17 @@ pub async fn db_drop_user(
     Ok(())
 }
 
+// GRANT / REVOKE take effect immediately; FLUSH would add an unrelated RELOAD requirement.
+async fn mysql_apply_privilege_sql(config: &ConnConfig, password: Option<&str>, sql: &str) -> Result<(), String> {
+    let (mut conn, _tunnel) = mysql_connect(config, password).await?;
+    sqlx::query(sql).execute(&mut conn).await.map_err(|e| format!("{e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "mysql_privilege_tests.rs"]
+mod mysql_privilege_tests;
+
 #[tauri::command]
 pub async fn db_grant_privilege(
     id:           String,
@@ -9562,7 +9577,6 @@ pub async fn db_grant_privilege(
     let preview;
     match cfg.conn_type {
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
-            let (mut conn, _t) = mysql_connect(&cfg, pwd.as_deref()).await?;
             let sql = format!(
                 "GRANT {} ON {} TO '{}'@'{}'{}",
                 privilege,
@@ -9572,8 +9586,7 @@ pub async fn db_grant_privilege(
                 if with_grant { " WITH GRANT OPTION" } else { "" },
             );
             preview = sql.clone();
-            sqlx::query(&sql).execute(&mut conn).await.map_err(|e| format!("{e}"))?;
-            sqlx::query("FLUSH PRIVILEGES").execute(&mut conn).await.map_err(|e| format!("{e}"))?;
+            mysql_apply_privilege_sql(&cfg, pwd.as_deref(), &sql).await?;
         }
         ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
             let (mut conn, _t) = pg_connect(&cfg, pwd.as_deref()).await?;
@@ -9643,7 +9656,6 @@ pub async fn db_revoke_privilege(
     let preview;
     match cfg.conn_type {
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
-            let (mut conn, _t) = mysql_connect(&cfg, pwd.as_deref()).await?;
             let sql = format!(
                 "REVOKE {} ON {} FROM '{}'@'{}'",
                 privilege, target,
@@ -9651,8 +9663,7 @@ pub async fn db_revoke_privilege(
                 host.replace('\'', "\\'"),
             );
             preview = sql.clone();
-            sqlx::query(&sql).execute(&mut conn).await.map_err(|e| format!("{e}"))?;
-            sqlx::query("FLUSH PRIVILEGES").execute(&mut conn).await.map_err(|e| format!("{e}"))?;
+            mysql_apply_privilege_sql(&cfg, pwd.as_deref(), &sql).await?;
         }
         ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
             let (mut conn, _t) = pg_connect(&cfg, pwd.as_deref()).await?;

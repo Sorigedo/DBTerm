@@ -18,12 +18,12 @@ try {
  browser=await chromium.launch({executablePath:process.env.DBTERM_TEST_CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
  const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
-  window.calls=[];window.unexpected=[];window.closedCount=0;window.doneCount=0;
+  window.calls=[];window.unexpected=[];window.closedCount=0;window.doneCount=0;window.callbacks={};window.listeners={};let nextCallback=1;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
-  window.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(command,args={})=>{
+  window.__TAURI_INTERNALS__={transformCallback:callback=>{const id=nextCallback++;window.callbacks[id]=callback;return id;},invoke:async(command,args={})=>{
    window.calls.push({command,args});
    if(command==='plugin:dialog|open')return '/isolated/import.csv';
-   if(command==='plugin:event|listen')return 1;
+   if(command==='plugin:event|listen'){window.listeners[args.event]=window.callbacks[args.handler];return 1;}
    if(command==='plugin:event|unlisten')return;
    if(command==='db_exec_sql_file')return await new Promise((resolve,reject)=>{window.completeSql=resolve;window.failSql=reject;});
    if(command==='read_delimited_file_header')return ['id','value'];
@@ -59,6 +59,19 @@ try {
  await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='开始执行'&&!b.disabled));
  await page.getByRole('button',{name:'开始执行',exact:true}).evaluate(el=>{el.click();el.click();});
  await page.waitForFunction(()=>typeof window.failSql==='function',{},{timeout:5000}).catch(async e=>{console.log(JSON.stringify(await page.evaluate(()=>({calls:window.calls,error:document.querySelector('.imp-error')?.textContent}))));throw e;});
+ await page.evaluate(()=>{
+  const send=window.listeners.sql_file_progress;
+  send({payload:{taskId:'another-import',current:999,total:1000,sql:'FOREIGN_SQL',error:'FOREIGN_ERROR'}});
+  send({payload:{current:888,total:1000,sql:'LEGACY_SQL',error:'LEGACY_ERROR'}});
+ });
+ assert.equal(await page.locator('.imp-progress-info').count(),0,'unrelated and legacy progress must not update this import');
+ await page.evaluate(()=>{
+  const taskId=window.calls.find(c=>c.command==='db_exec_sql_file').args.taskId;
+  if(!taskId)throw new Error('SQL import must carry taskId');
+  window.listeners.sql_file_progress({payload:{taskId,current:100,total:200,sql:'OWN_SQL',error:null}});
+ });
+ await page.waitForFunction(()=>document.querySelector('.imp-progress-sql')?.textContent==='OWN_SQL');
+ assert.equal(await page.locator('.imp-err-list').count(),0,'foreign errors must not contaminate this import');
  assert.equal(await page.getByRole('button',{name:'数据文件',exact:false}).isDisabled(),true);
  await page.keyboard.press('Escape');
  assert.equal(await page.evaluate(()=>window.closedCount),0);

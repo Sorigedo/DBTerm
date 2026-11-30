@@ -19,7 +19,7 @@
    await tick();await tick();
    await raw('acceptance_progress',{message:'rows loaded'});const before=await values();
    await select(0,1);key('c');
-   await wait(async()=>await raw('plugin:clipboard-manager|read_text')==='alpha','native copy alpha');
+   await wait(async()=>await raw('plugin:clipboard-manager|read_text').catch(()=>null)==='alpha','native copy alpha');
    await select(1,1);key('v');await wait(()=>button('保存修改'),'single paste staged');
    if(await values()!==before)throw Error('paste wrote before explicit save');
    await save();
@@ -28,7 +28,7 @@
    document.querySelector('[aria-label="选择 a 列"]').click();await tick();
    document.querySelector('[aria-label="选择 b 列"]').dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));await tick();key('c');
    const expected='alpha\tone\nalpha\ttwo\ngamma\tthree';
-   await wait(async()=>await raw('plugin:clipboard-manager|read_text')===expected,'column copy');
+   await wait(async()=>await raw('plugin:clipboard-manager|read_text').catch(()=>null)===expected,'column copy');
    await raw('plugin:clipboard-manager|write_text',{text:'grid-fill-acceptance'});
    const unchanged=await values();key('v');await wait(()=>button('保存修改'),'columns staged');
    if(await values()!==unchanged)throw Error('column paste wrote early');await save();

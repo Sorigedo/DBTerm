@@ -25,7 +25,7 @@ try{
     throw Error(command);
   }};
  });
- await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/__today');await page.waitForFunction(()=>window.fixtureReady);await page.getByRole('button',{name:'设置',exact:true}).click();await page.getByRole('button',{name:/^关于/}).click();
+ await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/__today');await page.waitForFunction(()=>window.fixtureReady);await page.getByRole('button',{name:/^设置(?:，有新版本)?$/}).click();await page.getByRole('button',{name:/^关于/}).click();
  await page.waitForFunction(()=>document.querySelector('.about-version')?.textContent==='v0.1.27');assert.equal(await page.locator('.settings-version').innerText(),'v0.1.27');
  await page.waitForFunction(()=>window.calls.some(c=>c.command==='check_app_update'),{},{timeout:15000});await page.waitForFunction(()=>!!window.updateStore.getState().release);assert.equal(await page.locator('.toast, .toast-item, .toaster > *').count(),0,'automatic update uses badges without toast');assert.equal(await page.locator('.about-update__status').count(),0,'automatic update shows no status text');
  const gear=page.locator('.activity-bar__bottom button').last();const about=page.locator('.settings-nav-item').filter({hasText:'关于'});const release=page.locator('.about-release-button');

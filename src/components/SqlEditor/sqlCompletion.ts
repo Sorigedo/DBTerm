@@ -211,16 +211,77 @@ function unique(values: string[]): string[] {
   return out
 }
 
-export function extractSelectOutputColumns(sql: string, connType: ConnType | string): string[] {
+interface SelectSource { names: string[]; table?: string; query?: string; columns?: string[] }
+
+// Only FROM/JOIN sources belonging to this SELECT may expand its wildcard.
+// Nested aliases must not overwrite an enclosing or neighbouring query's aliases.
+function selectSources(sql: string, from: number, rules: DialectRules): SelectSource[] {
+  const sources: SelectSource[] = []
+  for (let i = from; i < sql.length; i++) {
+    const ch = sql[i], next = sql[i + 1]
+    if (ch === '-' && next === '-') { i = skipLineComment(sql, i) - 1; continue }
+    if (ch === '/' && next === '*') { i = skipBlockComment(sql, i) - 1; continue }
+    if (ch === '\'' || ch === '"' || ch === '`' || ch === '[') { i = skipQuoted(sql, i) - 1; continue }
+    if (ch === '(') {
+      const close = findMatchingParen(sql, i)
+      if (close < 0) break
+      i = close; continue
+    }
+    if (ch === ';' || ['union', 'intersect', 'except'].some(word => isKeywordAt(sql, i, word))) break
+    if (!isKeywordAt(sql, i, 'from') && !isKeywordAt(sql, i, 'join')) continue
+    const pos = skipWs(sql, i + 4)
+    let source: SelectSource, end: number
+    if (sql[pos] === '(') {
+      const close = findMatchingParen(sql, pos)
+      if (close < 0) break
+      source = { names: [], query: sql.slice(pos + 1, close) }; end = close + 1
+    } else {
+      const table = readQualifiedIdent(sql, pos, rules)
+      if (!table) continue
+      source = { names: [table.text.toLowerCase(), (table.text.split('.').pop() ?? table.text).toLowerCase()], table: table.text }
+      end = table.end
+    }
+    let aliasPos = skipWs(sql, end)
+    if (isKeywordAt(sql, aliasPos, 'as')) aliasPos = skipWs(sql, aliasPos + 2)
+    const alias = readIdent(sql, aliasPos, rules)
+    if (alias && !ALIAS_STOP_WORDS.has(alias.text.toLowerCase())) source.names.push(alias.text.toLowerCase())
+    sources.push(source); i = end - 1
+  }
+  return sources
+}
+
+export function extractSelectOutputColumns(sql: string, connType: ConnType | string, dbSchema: Record<string, string[]> = {}): string[] {
   const rules = dialectRules(connType)
   const select = findTopLevelKeyword(sql, 'select')
   if (select < 0) return []
   const from = findTopLevelKeyword(sql, 'from', select + 6)
   const selectList = sql.slice(select + 6, from < 0 ? sql.length : from)
-  return unique(splitTopLevelComma(selectList).map(expr => outputNameOf(expr, rules)).filter(Boolean) as string[])
+  const expressions = splitTopLevelComma(selectList)
+  const sources = from >= 0 && expressions.some(expr => /\*\s*$/.test(expr)) ? selectSources(sql, from, rules) : []
+  const columns = (source: SelectSource): string[] => source.columns ??= source.query !== undefined
+    ? extractSelectOutputColumns(source.query, connType, dbSchema)
+    : columnsOfTable(dbSchema, source.table ?? '')
+  const wildcard = new RegExp(`^(${quotedIdentPattern(rules)})\\s*\\.\\s*\\*$`)
+  const outputs: string[] = []
+  for (const expr of expressions) {
+    if (expr.trim() === '*') {
+      for (const source of sources) outputs.push(...columns(source))
+      continue
+    }
+    const match = wildcard.exec(expr.trim())
+    if (match) {
+      const name = stripQuoteIdent(match[1]).toLowerCase()
+      const source = sources.find(item => item.names.includes(name))
+      if (source) outputs.push(...columns(source))
+      continue
+    }
+    const name = outputNameOf(expr, rules)
+    if (name) outputs.push(name)
+  }
+  return unique(outputs)
 }
 
-export function buildSqlCompletionScope(doc: string, connType: ConnType | string): SqlCompletionScope {
+export function buildSqlCompletionScope(doc: string, connType: ConnType | string, dbSchema: Record<string, string[]> = {}): SqlCompletionScope {
   const rules = dialectRules(connType)
   const aliases: Record<string, string> = {}
   const derivedColumns: Record<string, string[]> = {}
@@ -241,7 +302,7 @@ export function buildSqlCompletionScope(doc: string, connType: ConnType | string
       if (isKeywordAt(doc, aliasPos, 'as')) aliasPos = skipWs(doc, aliasPos + 2)
       const alias = readIdent(doc, aliasPos, rules)
       if (alias && !ALIAS_STOP_WORDS.has(alias.text.toLowerCase())) {
-        const cols = extractSelectOutputColumns(doc.slice(pos + 1, close), connType)
+        const cols = extractSelectOutputColumns(doc.slice(pos + 1, close), connType, dbSchema)
         if (cols.length) derivedColumns[alias.text.toLowerCase()] = cols
       }
       continue
@@ -281,7 +342,7 @@ export function tableForAlias(doc: string, alias: string, connType: ConnType | s
 }
 
 export function memberColumnsForAlias(doc: string, dbSchema: Record<string, string[]>, alias: string, connType: ConnType | string): string[] {
-  const scope = buildSqlCompletionScope(doc, connType)
+  const scope = buildSqlCompletionScope(doc, connType, dbSchema)
   const key = alias.toLowerCase()
   if (scope.derivedColumns[key]?.length) return scope.derivedColumns[key]
   const table = scope.aliases[key]

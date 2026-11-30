@@ -243,6 +243,9 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   const [detailError, setDetailError]   = useState('')
   const [detailHeight, setDetailHeight] = useState(220)
   const detailDragRef = useRef<{ startY: number; startH: number } | null>(null)
+  const detailSeqRef = useRef(0)
+  const detailContextRef = useRef('')
+  detailContextRef.current = JSON.stringify([connectionId, connType, schema, category])
 
   const isRoutine = category === 'functions' || category === 'procedures'
   const columns   = isRoutine ? ROUTINE_COLS : TABLE_COLS
@@ -253,7 +256,11 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   const gridRef   = useRef<HTMLDivElement>(null)
   useWheelScroll(gridRef, { horizontalOnly: true }, [viewMode, loading, error])
 
-  useEffect(() => { load() }, [connectionId, schema, category])
+  useEffect(() => {
+    closeDetail()
+    load()
+    return () => { ++detailSeqRef.current }
+  }, [connectionId, schema, category])
 
   // 任意 DDL / 导入 / 粘贴 操作后主动刷新本对象列表（拿到最新库表）。
   // 用 ref 始终调用最新的 load/loadDetail，避免闭包过期导致「粘贴后预览不刷新」。
@@ -727,7 +734,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     const name = [...selected][0]
     if (!name) return
     if (detailTable === name) {
-      setDetailTable(null)
+      closeDetail()
     } else {
       loadDetail(name, 'ddl')
     }
@@ -764,8 +771,17 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     }
   }
 
-  // 底部详情面板：加载指定表/视图的数据
+  function closeDetail() {
+    ++detailSeqRef.current
+    setDetailTable(null)
+    setDetailLoading(false)
+  }
+
+  // 底部详情面板：只发布当前数据库、对象和详情页对应的最新响应。
   async function loadDetail(tableName: string, tab?: 'ddl' | 'cols' | 'idx') {
+    const seq = ++detailSeqRef.current
+    const context = detailContextRef.current
+    const current = () => seq === detailSeqRef.current && context === detailContextRef.current
     const activeTab = tab ?? detailTab
     setDetailTable(tableName)
     setDetailTab(activeTab)
@@ -777,13 +793,17 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           // 函数/存过定义统一走后端按方言分发的 get_routine_ddl（去 MySQL 门控）
           const kind = category === 'functions' ? 'function' : 'procedure'
           const raw = await invoke<string>('get_routine_ddl', { id: connectionId, schema, name: tableName, kind })
-          setDetailDdl(raw ? await prettyRoutineDdl(raw, connType) : '（无定义）')
+          const ddl = raw ? await prettyRoutineDdl(raw, connType) : '（无定义）'
+          if (!current()) return
+          setDetailDdl(ddl)
         } else {
           const ddl = await invoke<string>('get_table_ddl', { id: connectionId, schema, table: tableName })
           // 视图：清洗为 CREATE OR REPLACE VIEW ... AS + 格式化 SELECT（与编辑页一致）
-          setDetailDdl(category === 'views'
+          const displayed = category === 'views'
             ? await prettyViewDdl(ddl, connType, schema, tableName)
-            : ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType) ? normalizeMysqlDdlForDisplay(ddl) : ddl)
+            : ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType) ? normalizeMysqlDdlForDisplay(ddl) : ddl
+          if (!current()) return
+          setDetailDdl(displayed)
         }
       } else if (activeTab === 'cols') {
         if (supportsShowStatements(connType)) {
@@ -796,6 +816,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           const skipIdx = new Set(cols.map((c, i) => /privileges/i.test(c) ? i : -1).filter(i => i >= 0))
           const filteredCols = cols.filter((_, i) => !skipIdx.has(i))
           const filteredRows = rows.map(r => r.filter((_, i) => !skipIdx.has(i)))
+          if (!current()) return
           setDetailColNames(filteredCols)
           setDetailColRows(filteredRows)
         } else {
@@ -803,6 +824,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           const cols = await invoke<{ name: string; dataType: string; nullable: boolean; key: string; defaultValue: string | null }[]>(
             'table_columns', { id: connectionId, schema, table: tableName },
           )
+          if (!current()) return
           setDetailColNames(['字段', '类型', '可空', '键', '默认值'])
           setDetailColRows(cols.map(c => [c.name, c.dataType, c.nullable ? 'YES' : 'NO', c.key, c.defaultValue]))
         }
@@ -813,17 +835,19 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
             id: connectionId, sql: idxSql,
           })
+          if (!current()) return
           setDetailIdxNames(res.columns ?? [])
           setDetailIdxRows(res.rows ?? [])
         } else {
+          if (!current()) return
           setDetailIdxNames([])
           setDetailIdxRows([])
         }
       }
     } catch (e) {
-      setDetailError(String(e))
+      if (current()) setDetailError(String(e))
     } finally {
-      setDetailLoading(false)
+      if (current()) setDetailLoading(false)
     }
   }
 
@@ -1259,7 +1283,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
                 </span>
               )
             })()}
-            <button className="sb-detail__close" onClick={() => setDetailTable(null)} data-tip="关闭"><X size={12} /></button>
+            <button className="sb-detail__close" onClick={closeDetail} data-tip="关闭"><X size={12} /></button>
           </div>
           <div className="sb-detail__body">
             {detailLoading && <div className="sb-msg"><RefreshCw size={12} className="spin" />加载中…</div>}

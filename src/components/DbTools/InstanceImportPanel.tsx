@@ -12,7 +12,7 @@ interface Props {
 }
 
 interface SqlExecResult { executed: number; failed: number; errors: string[] }
-interface SqlFileProgress { current: number; total: number; sql: string; error: string | null }
+interface SqlFileProgress { taskId?: string; current: number; total: number; sql: string; error: string | null }
 
 type Step = 'select' | 'confirm' | 'executing' | 'done'
 
@@ -47,17 +47,21 @@ export default function InstanceImportPanel({ connectionId, onClose }: Props) {
 
   const doImport = async () => {
     if (!confirmed || !filePath) return
+    const taskId = crypto.randomUUID()
     setStep('executing')
     setError('')
     setProgress(null)
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const { listen } = await import('@tauri-apps/api/event')
-      const unlisten = await listen<SqlFileProgress>('sql_file_progress', ev => setProgress(ev.payload))
+      const unlisten = await listen<SqlFileProgress>('sql_file_progress', ev => {
+        if (ev.payload.taskId !== taskId) return
+        setProgress(ev.payload)
+      })
       unlistenRef.current = unlisten
 
       // 不传 schema → 实例级执行，由文件内 USE/CREATE DATABASE 决定落库
-      const res = await invoke<SqlExecResult>('db_exec_sql_file', { id: connectionId, path: filePath })
+      const res = await invoke<SqlExecResult>('db_exec_sql_file', { id: connectionId, path: filePath, taskId })
       setResult(res)
       notifySchemaChanged(connectionId)
     } catch (e) {

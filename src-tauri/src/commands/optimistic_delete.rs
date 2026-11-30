@@ -37,6 +37,22 @@ pub(super) async fn mysql_delete_rows(
         .await
         .map_err(|e| format!("开启删除事务失败: {e}"))?;
     super::super::query::mysql_require_atomic_table(&mut *tx, schema, table).await?;
+    // 整批读取一次列类型，避免按行、按列重复访问远程元数据。
+    let column_types: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    let column_types: std::collections::HashMap<_, _> = column_types.into_iter().collect();
+    for column in &baseline.columns {
+        let typ = column_types.get(column).ok_or_else(|| format!("无法读取列 {column} 的类型，删除未提交"))?;
+        if matches!(typ.as_str(), "enum" | "set") {
+            return Err("ENUM/SET 显示不能恢复准确序号基线，删除未提交".into());
+        }
+    }
     let mut total: u64 = 0;
     for (row_index, pk_values) in pk_values_list.iter().enumerate() {
         let lookup = format!(
@@ -86,20 +102,6 @@ pub(super) async fn mysql_delete_rows(
             if super::super::query::mysql_cell(&found[0], i) != *expected {
                 tx.rollback().await.map_err(|e| e.to_string())?;
                 return Err("记录已被其他会话修改，整批删除已回滚，请刷新后确认".into());
-            }
-        }
-        for column in &baseline.columns {
-            let schema_name = if schema.is_empty() {
-                sqlx::query_scalar::<_, String>("SELECT DATABASE()")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?
-            } else {
-                schema.to_string()
-            };
-            let typ:String=sqlx::query_scalar("SELECT CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?").bind(&schema_name).bind(table).bind(column).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
-            if matches!(typ.as_str(), "enum" | "set") {
-                return Err("ENUM/SET 显示不能恢复准确序号基线，删除未提交".into());
             }
         }
         let mut q = sqlx::query(&sql);

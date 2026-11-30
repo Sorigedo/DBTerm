@@ -1,23 +1,45 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Download, X } from 'lucide-react'
-import { dismissUpdatePrompt, openAppRelease, useAppUpdateStore } from '../stores/appUpdateStore'
+import { Download, X, CheckCircle2 } from 'lucide-react'
+import { dismissUpdatePrompt, downloadAppUpdate, installAppUpdate, openAppRelease, useAppUpdateStore } from '../stores/appUpdateStore'
+import { useAppStore } from '../stores/appStore'
+import { useConfirmStore } from '../stores/confirmStore'
 import './app-update-dialog.css'
 
 export default function AppUpdateDialog() {
   const open = useAppUpdateStore(s => s.promptOpen)
   const release = useAppUpdateStore(s => s.release)
+  const download = useAppUpdateStore(s => s.download)
   const panel = useRef<HTMLDivElement>(null)
   const later = useRef<HTMLButtonElement>(null)
   const titleId = useId()
   const descId = useId()
   const [opening, setOpening] = useState(false)
+  const downloading = download?.status === 'downloading'
+  const ready = download?.status === 'ready' || download?.status === 'installing'
+  const installing = download?.status === 'installing'
+  const percent = download?.total ? Math.min(100, Math.round(download.downloaded / download.total * 100)) : null
+  const formatBytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  const install = async () => {
+    if (opening || installing) return
+    setOpening(true)
+    try {
+      const unsaved = useAppStore.getState().unsavedTabs()
+      if (unsaved.length && !(await useConfirmStore.getState().ask({
+        tone: 'danger', title: '退出并安装更新',
+        message: `有 ${unsaved.length} 项未保存的内容，退出将丢失这些更改。确定退出并安装更新吗？`,
+        detail: unsaved.map(tab => `• ${tab.title}`).join('\n'), confirmText: '仍要退出并安装',
+      }))) return
+      await installAppUpdate()
+    } finally { setOpening(false) }
+  }
   useEffect(() => {
     if (!open) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     later.current?.focus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismissUpdatePrompt(); return }
+      if (useConfirmStore.getState().pending) return
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!installing) dismissUpdatePrompt(); return }
       if (event.key !== 'Tab') return
       const buttons = panel.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
       if (!buttons?.length) return
@@ -27,21 +49,31 @@ export default function AppUpdateDialog() {
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true); if (previous?.isConnected) previous.focus() }
-  }, [open])
+  }, [open, installing])
   if (!open || !release) return null
   return createPortal(
     <div className="cdlg-overlay app-update-overlay">
       <div ref={panel} className="cdlg-box app-update-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descId}>
-        <button className="app-update-dialog__close" aria-label="关闭更新提醒" onClick={() => dismissUpdatePrompt()}><X size={18} /></button>
-        <div className="app-update-dialog__icon"><Download size={24} /></div>
-        <h2 id={titleId}>发现新版本</h2>
-        <p id={descId} className="app-update-dialog__intro">DBTerm {release.latestVersion.replace(/^v/, '')} 已发布，欢迎更新体验。</p>
+        <button className="app-update-dialog__close" disabled={installing} aria-label="关闭更新提醒" onClick={() => dismissUpdatePrompt()}><X size={18} /></button>
+        <div className="app-update-dialog__icon">{ready ? <CheckCircle2 size={24} /> : <Download size={24} />}</div>
+        <h2 id={titleId}>{ready ? '更新已准备就绪' : downloading ? '正在下载更新' : '发现新版本'}</h2>
+        <p id={descId} className="app-update-dialog__intro">{ready ? '安装包已下载完成，退出当前应用后即可安装。' : `DBTerm ${release.latestVersion.replace(/^v/, '')} 已发布，欢迎更新体验。`}</p>
         <div className="app-update-dialog__versions"><span>当前版本 <b>{release.currentVersion}</b></span><span aria-hidden="true">→</span><span>最新版本 <b>{release.latestVersion.replace(/^v/, '')}</b></span></div>
-        <p className="app-update-dialog__note">前往发布页下载适合你设备的安装包。稍后提醒将在一天后再次提示，跳过则不再提示此版本。</p>
+        {downloading && <div className="app-update-dialog__download" aria-live="polite">
+          <progress aria-label="更新下载进度" max={100} value={percent ?? undefined} />
+          <div><span>{formatBytes(download.downloaded)}{download.total ? ` / ${formatBytes(download.total)}` : ''}</span><span>{percent === null ? '正在下载…' : `${percent}%`}</span></div>
+        </div>}
+        <p className="app-update-dialog__note">{downloading ? '可继续使用软件，下载完成后会提示安装。' : ready ? '安装时将关闭当前应用，请先保存正在编辑的内容。' : '稍后提醒将在下次启动时提示；跳过此版本后，下个新版本仍会提醒。'}</p>
+        {download?.error && <p className="app-update-dialog__error" role="alert">{download.error}</p>}
         <div className="cdlg-foot app-update-dialog__actions">
-          <button className="app-update-dialog__skip" onClick={() => dismissUpdatePrompt('skip')}>跳过此版本</button>
-          <button ref={later} className="cdlg-btn cdlg-btn--cancel" onClick={() => dismissUpdatePrompt()}>稍后提醒</button>
-          <button className="cdlg-btn cdlg-btn--ok" disabled={opening} onClick={async () => { setOpening(true); try { if (await openAppRelease()) dismissUpdatePrompt('opened') } finally { setOpening(false) } }}>{opening ? '正在打开…' : '前往更新'}</button>
+          {!downloading && !ready && <button className="app-update-dialog__skip" onClick={() => dismissUpdatePrompt('skip')}>跳过此版本</button>}
+          {ready && !installing && download?.error && <button className="app-update-dialog__skip" disabled={opening} onClick={() => { void downloadAppUpdate() }}>重新下载</button>}
+          <button ref={later} className="cdlg-btn cdlg-btn--cancel" disabled={installing || opening} onClick={() => dismissUpdatePrompt()}>{downloading ? '继续后台下载' : ready ? '稍后安装' : '稍后提醒'}</button>
+          {!downloading && (ready
+            ? <button className="cdlg-btn cdlg-btn--ok" disabled={opening || installing} onClick={() => { void install() }}>{installing ? '正在启动安装…' : '退出并安装'}</button>
+            : release.downloadAvailable === false
+              ? <button className="cdlg-btn cdlg-btn--ok" disabled={opening} onClick={async () => { setOpening(true); try { if (await openAppRelease()) dismissUpdatePrompt('opened') } finally { setOpening(false) } }}>{opening ? '正在打开…' : '前往发布页'}</button>
+              : <button className="cdlg-btn cdlg-btn--ok" onClick={() => { void downloadAppUpdate() }}>{download?.status === 'error' ? '重新下载' : '后台下载更新'}</button>)}
         </div>
       </div>
     </div>, document.body,

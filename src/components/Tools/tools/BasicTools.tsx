@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { COMMON_ZONES, formatZonedTime, parseTimestamp, parseZonedTime, timezoneItems, zoneOffsetLabel, type TimestampUnit, type TimePrecision } from './timezone'
 import './timestamp.css'
 import { parseColor } from './color'
+import { flattenJsonRows, type JsonTreeRow, type JsonValue } from './jsonTreeRows'
 import { toast } from '../../../stores/toastStore'
 
 function copyText(text: string) {
@@ -54,8 +55,6 @@ function ToolFooter({ value, onClear, filename, canClear = !!value }: { value: s
   )
 }
 
-type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
-
 function parseMaybeJson(input: string): JsonValue | null {
   if (!input.trim()) return null
   try { return JSON.parse(input) as JsonValue }
@@ -71,27 +70,6 @@ function jsonPrimitiveText(value: JsonValue) {
 function collectJsonBranchPaths(value: JsonValue, path = '$'): string[] {
   if (!value || typeof value !== 'object') return []
   return [path, ...Object.entries(value as Record<string, JsonValue>).flatMap(([key, child]) => collectJsonBranchPaths(child, `${path}.${key}`))]
-}
-
-type JsonTreeRow =
-  | { kind: 'branch'; key: string; path: string; name?: string; value: JsonValue; depth: number; collapsed: boolean; count: number }
-  | { kind: 'primitive'; key: string; name?: string; value: JsonValue; depth: number }
-  | { kind: 'close'; key: string; value: JsonValue; depth: number }
-
-function flattenJsonRows(value: JsonValue, collapsed: Set<string>, path = '$', depth = 0, name?: string): JsonTreeRow[] {
-  const isObject = !!value && typeof value === 'object'
-  if (!isObject) return [{ kind: 'primitive', key: path, name, value, depth }]
-
-  const children = Object.entries(value as Record<string, JsonValue>)
-  const isCollapsed = collapsed.has(path)
-  const rows: JsonTreeRow[] = [{ kind: 'branch', key: path, path, name, value, depth, collapsed: isCollapsed, count: children.length }]
-  if (!isCollapsed) {
-    for (const [key, child] of children) {
-      rows.push(...flattenJsonRows(child, collapsed, `${path}.${key}`, depth + 1, key))
-    }
-    rows.push({ kind: 'close', key: `${path}.__close`, value, depth })
-  }
-  return rows
 }
 
 function JsonTreeRowView({ row, line, onToggle }: {
