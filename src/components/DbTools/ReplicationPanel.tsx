@@ -102,18 +102,28 @@ export default function ReplicationPanel({ connectionId, connType, onClose, embe
     } catch { /* 单源复制或非复制节点，忽略 */ }
   }
 
+  const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
   const load = async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const s = await invoke<ReplicationStatus>('db_replication_status', { id: connectionId })
-      setStatus(s)
-      await Promise.all([loadMariaGtid(), loadMariaChannels()])
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setLoading(false)
-    }
+    const key = connectionId
+    if (pendingRead.current?.key === key) return pendingRead.current.promise
+    const request = (async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const s = await invoke<ReplicationStatus>('db_replication_status', { id: connectionId })
+        setStatus(s)
+        await Promise.all([loadMariaGtid(), loadMariaChannels()])
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        setLoading(false)
+      }
+    })()
+    pendingRead.current = { key, promise: request }
+    const release = () => { if (pendingRead.current?.promise === request) pendingRead.current = null }
+    void request.then(release, release)
+    return request
   }
 
   useEffect(() => { load() }, [connectionId])

@@ -13,7 +13,8 @@ interface Props {
 }
 
 export default function SshSidePanel({ sessionId, initialPath, panelWidth, onRunCommand }: Props) {
-  const { activeSshPanel, closeSshPanel } = useAppStore()
+  const activeSshPanel = useAppStore(s => s.activeSshPanel)
+  const closeSshPanel = useAppStore(s => s.closeSshPanel)
 
   if (!activeSshPanel) return null
 

@@ -4270,3 +4270,7 @@ async fn sqlite_ddl(url: &str, table: &str) -> Result<String, String> {
         .ok_or_else(|| format!("表 {table} 不存在"))?;
     row.try_get::<String, _>(0).map_err(|e| format!("解析 DDL 失败: {e}"))
 }
+
+#[cfg(test)]
+#[path = "sqlite_query_performance_tests.rs"]
+mod sqlite_query_performance_tests;

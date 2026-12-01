@@ -19,6 +19,8 @@ use crate::{models::ConnType, storage::StorageState};
 use crate::commands::sqlserver::SsPool;
 use crate::commands::duckdb::DuckPool;
 use crate::commands::driver::DriverRegistry;
+mod line_buffer;
+use line_buffer::ExportLineBuffer;
 
 pub type ExportCancelMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
@@ -1923,17 +1925,16 @@ async fn export_clickhouse_http_rows(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut pending = Vec::<u8>::new();
+    let mut pending = ExportLineBuffer::default();
     let mut line_no = 0u64;
     let mut rows = 0u64;
     let mut cols: Vec<String> = Vec::new();
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("ClickHouse 读取响应失败: {e}"))?;
-        pending.extend_from_slice(&chunk);
-        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-            let line = pending.drain(..=pos).collect::<Vec<_>>();
-            let line = String::from_utf8_lossy(&line).trim().to_string();
+        pending.push(&chunk);
+        while let Some(line) = pending.next_line() {
+            let line = String::from_utf8_lossy(line).trim().to_string();
             if line.is_empty() { continue; }
             line_no += 1;
             let arr: Vec<serde_json::Value> = serde_json::from_str(&line)
@@ -1961,8 +1962,8 @@ async fn export_clickhouse_http_rows(
             }
         }
     }
-    if !pending.is_empty() {
-        let line = String::from_utf8_lossy(&pending).trim().to_string();
+    if !pending.remainder().is_empty() {
+        let line = String::from_utf8_lossy(pending.remainder()).trim().to_string();
         if !line.is_empty() {
             line_no += 1;
             let arr: Vec<serde_json::Value> = serde_json::from_str(&line)

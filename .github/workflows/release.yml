@@ -10,7 +10,7 @@ on:
         description: '本次发布说明，会追加到 Release 正文顶部'
         required: false
         default: |
-          ## DBTerm v0.2.3
+          ## DBTerm v0.2.4
 
           - 优化资源管理与运行性能，提升使用流畅度。
           - 完善数据库与终端的操作体验。

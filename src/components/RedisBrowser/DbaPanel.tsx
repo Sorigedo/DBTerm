@@ -152,27 +152,38 @@ export default function DbaPanel({ connectionId, db, caps }: Props) {
     setAlertCfg(cfg)
   }
 
-  const checkAlerts = useCallback(async (cfg: AlertConfig) => {
-    if (!cfg.enabled) { setActiveAlerts([]); return }
-    try {
-      const stats = await invoke<{
-        usedMemoryBytes: number; maxMemoryBytes: number
-        keyspaceHits: number; keyspaceMisses: number
-        masterReplOffset: number
-      }>('redis_info_stats', { id: connectionId, db })
+  const pendingAlerts = useRef<{ key: string; promise: Promise<void> } | null>(null)
 
-      const triggered: string[] = []
-      if (stats.maxMemoryBytes > 0) {
-        const pct = stats.usedMemoryBytes / stats.maxMemoryBytes * 100
-        if (pct >= cfg.memPct) triggered.push(`内存使用率 ${pct.toFixed(1)}% ≥ 阈值 ${cfg.memPct}%`)
-      }
-      const total = stats.keyspaceHits + stats.keyspaceMisses
-      if (total > 0) {
-        const hr = stats.keyspaceHits / total * 100
-        if (hr < cfg.hitRate) triggered.push(`命中率 ${hr.toFixed(1)}% < 阈值 ${cfg.hitRate}%`)
-      }
-      setActiveAlerts(triggered)
-    } catch (_) {}
+  const checkAlerts = useCallback(async (cfg: AlertConfig) => {
+    const key = JSON.stringify([connectionId, db, cfg])
+    if (pendingAlerts.current?.key === key) return pendingAlerts.current.promise
+    const request = (async () => {
+      if (!cfg.enabled) { setActiveAlerts([]); return }
+      try {
+        const stats = await invoke<{
+          usedMemoryBytes: number; maxMemoryBytes: number
+          keyspaceHits: number; keyspaceMisses: number
+          masterReplOffset: number
+        }>('redis_info_stats', { id: connectionId, db })
+
+        const triggered: string[] = []
+        if (stats.maxMemoryBytes > 0) {
+          const pct = stats.usedMemoryBytes / stats.maxMemoryBytes * 100
+          if (pct >= cfg.memPct) triggered.push(`内存使用率 ${pct.toFixed(1)}% ≥ 阈值 ${cfg.memPct}%`)
+        }
+        const total = stats.keyspaceHits + stats.keyspaceMisses
+        if (total > 0) {
+          const hr = stats.keyspaceHits / total * 100
+          if (hr < cfg.hitRate) triggered.push(`命中率 ${hr.toFixed(1)}% < 阈值 ${cfg.hitRate}%`)
+        }
+        setActiveAlerts(triggered)
+      } catch (_) {}
+
+    })()
+    pendingAlerts.current = { key, promise: request }
+    const release = () => { if (pendingAlerts.current?.promise === request) pendingAlerts.current = null }
+    void request.then(release, release)
+    return request
   }, [connectionId, db])
 
   useEffect(() => {
