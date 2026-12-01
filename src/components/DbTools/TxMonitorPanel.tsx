@@ -35,10 +35,20 @@ export default function TxMonitorPanel({ connectionId, connType, onClose, embedd
   const isPg = ['postgres', 'kingBase', 'openGauss'].includes(connType)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  const load = async () => {
-    setLoading(true)
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
+  const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
+  const load = async (afterPending: unknown = false): Promise<void> => {
+    const key = connectionId
+    if (pendingRead.current?.key === key) {
+      const pending = pendingRead.current.promise
+      if (afterPending !== true) return pending
+      await pending
+      return load(true)
+    }
+    const request = (async () => {
+      setLoading(true)
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
       const sql = isPg
         ? `SELECT \
              pid::text, usename, datname, \
@@ -60,26 +70,31 @@ export default function TxMonitorPanel({ connectionId, connType, onClose, embedd
              trx_wait_started IS NOT NULL AS lock_wait \
            FROM information_schema.INNODB_TRX \
            ORDER BY elapsed DESC LIMIT 50`
-      const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
-        id: connectionId, sql,
-      })
-      const list: TxEntry[] = res.rows.map(r => ({
-        pid:       String(r[0] ?? ''),
-        user:      String(r[1] ?? ''),
-        db:        String(r[2] ?? ''),
-        startTime: String(r[3] ?? ''),
-        elapsed:   Number(r[4]) || 0,
-        state:     String(r[5] ?? ''),
-        info:      String(r[6] ?? ''),
-        lockWait:  r[7] === 'true' || r[7] === '1',
-      }))
-      setTxs(list)
-      setError('')
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setLoading(false)
-    }
+        const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
+          id: connectionId, sql,
+        })
+        const list: TxEntry[] = res.rows.map(r => ({
+          pid:       String(r[0] ?? ''),
+          user:      String(r[1] ?? ''),
+          db:        String(r[2] ?? ''),
+          startTime: String(r[3] ?? ''),
+          elapsed:   Number(r[4]) || 0,
+          state:     String(r[5] ?? ''),
+          info:      String(r[6] ?? ''),
+          lockWait:  r[7] === 'true' || r[7] === '1',
+        }))
+        setTxs(list)
+        setError('')
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        setLoading(false)
+      }
+    })()
+    pendingRead.current = { key, promise: request }
+    const release = () => { if (pendingRead.current?.promise === request) pendingRead.current = null }
+    void request.then(release, release)
+    return request
   }
 
   useEffect(() => { load() }, [])
@@ -104,7 +119,7 @@ export default function TxMonitorPanel({ connectionId, connType, onClose, embedd
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_kill_process', { id: connectionId, processId: Number(pid) })
-      await load()
+      await load(true)
     } catch (e) {
       setError(String(e))
     } finally {

@@ -85,49 +85,59 @@ export default function DashboardPanel({ connId, connName, connType, onClose, em
   const prevQueries     = useRef<number | null>(null)
   const [, setTick] = useState(0)
 
+  const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
   const sample = useCallback(async () => {
-    try {
-      const m = await invoke<InstanceMetrics>('db_instance_metrics', { id: connId })
-      setMetrics(m)
-      setError('')
+    const key = connId
+    if (pendingRead.current?.key === key) return pendingRead.current.promise
+    const request = (async () => {
+      try {
+        const m = await invoke<InstanceMetrics>('db_instance_metrics', { id: connId })
+        setMetrics(m)
+        setError('')
 
-      // queries delta (QPS proxy)
-      const qDelta = prevQueries.current !== null ? Math.max(0, m.queries - prevQueries.current) : 0
-      prevQueries.current = m.queries
-      const push = (arr: React.MutableRefObject<number[]>, v: number) => {
-        arr.current = [...arr.current.slice(-(MAX_POINTS - 1)), v]
-      }
-      push(queriesSeries, qDelta)
-      push(connSeries,    m.connections)
-      push(activeSeries,  m.threadsRunning)
-      push(bufHitSeries,  m.bufPoolHit >= 0 ? m.bufPoolHit * 100 : 0)
-      setTick(t => t + 1)
+        // queries delta (QPS proxy)
+        const qDelta = prevQueries.current !== null ? Math.max(0, m.queries - prevQueries.current) : 0
+        prevQueries.current = m.queries
+        const push = (arr: React.MutableRefObject<number[]>, v: number) => {
+          arr.current = [...arr.current.slice(-(MAX_POINTS - 1)), v]
+        }
+        push(queriesSeries, qDelta)
+        push(connSeries,    m.connections)
+        push(activeSeries,  m.threadsRunning)
+        push(bufHitSeries,  m.bufPoolHit >= 0 ? m.bufPoolHit * 100 : 0)
+        setTick(t => t + 1)
 
-      // MariaDB 线程池监控（SHOW STATUS LIKE 'Threadpool%'）
-      if (isMaria) {
-        try {
-          type R = { columns: string[]; rows: (string | null)[][] }
-          const tpRes = await invoke<R>('execute_query', {
-            id: connId, sql: "SHOW GLOBAL STATUS LIKE 'Threadpool%'",
-          })
-          const stats: Record<string, number> = {}
-          for (const row of tpRes.rows) {
-            const key = String(row[0] ?? '').toLowerCase().replace(/ /g, '_')
-            stats[key] = Number(row[1] ?? 0)
-          }
-          if (Object.keys(stats).length > 0) {
-            setThreadPool({
-              threadPoolSize:  stats['threadpool_threads']      ?? 0,
-              threadsActive:   stats['threadpool_active_threads'] ?? stats['threadpool_threads_running'] ?? 0,
-              threadsIdle:     stats['threadpool_idle_threads']   ?? 0,
-              queued:          stats['threadpool_queued']         ?? 0,
+        // MariaDB 线程池监控（SHOW STATUS LIKE 'Threadpool%'）
+        if (isMaria) {
+          try {
+            type R = { columns: string[]; rows: (string | null)[][] }
+            const tpRes = await invoke<R>('execute_query', {
+              id: connId, sql: "SHOW GLOBAL STATUS LIKE 'Threadpool%'",
             })
-          }
-        } catch { /* 没有线程池插件则忽略 */ }
+            const stats: Record<string, number> = {}
+            for (const row of tpRes.rows) {
+              const key = String(row[0] ?? '').toLowerCase().replace(/ /g, '_')
+              stats[key] = Number(row[1] ?? 0)
+            }
+            if (Object.keys(stats).length > 0) {
+              setThreadPool({
+                threadPoolSize:  stats['threadpool_threads']      ?? 0,
+                threadsActive:   stats['threadpool_active_threads'] ?? stats['threadpool_threads_running'] ?? 0,
+                threadsIdle:     stats['threadpool_idle_threads']   ?? 0,
+                queued:          stats['threadpool_queued']         ?? 0,
+              })
+            }
+          } catch { /* 没有线程池插件则忽略 */ }
+        }
+      } catch (e) {
+        setError(String(e))
       }
-    } catch (e) {
-      setError(String(e))
-    }
+    })()
+    pendingRead.current = { key, promise: request }
+    const release = () => { if (pendingRead.current?.promise === request) pendingRead.current = null }
+    void request.then(release, release)
+    return request
   }, [connId, isMaria])
 
   // 初次挂载立即采样一次

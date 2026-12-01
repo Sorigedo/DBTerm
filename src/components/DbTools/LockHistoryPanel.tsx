@@ -121,25 +121,35 @@ export default function LockHistoryPanel({ connectionId, connType, onClose, embe
     }
   }
 
+  const pendingSample = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
   const sampleDeadlock = async () => {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      type R = { columns: string[]; rows: (string | null)[][] }
-      const res = await invoke<R>('execute_query', {
-        id: connectionId,
-        sql: 'SHOW ENGINE INNODB STATUS',
-      })
-      const text = String(res.rows[0]?.[2] ?? res.rows[0]?.[1] ?? '')
-      const section = extractDeadlockSection(text)
-      if (!section) return
-      setDeadlocks(prev => {
-        // 去重：若快照文本与最近一条相同则不保存
-        if (prev.length > 0 && prev[0].text === section) return prev
-        const updated = [{ ts: Date.now(), text: section }, ...prev].slice(0, 20)
-        try { localStorage.setItem(storageKey, JSON.stringify(updated)) } catch { /* ignore */ }
-        return updated
-      })
-    } catch { /* 非 InnoDB 或权限不足，静默忽略 */ }
+    const key = connectionId
+    if (pendingSample.current?.key === key) return pendingSample.current.promise
+    const request = (async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        type R = { columns: string[]; rows: (string | null)[][] }
+        const res = await invoke<R>('execute_query', {
+          id: connectionId,
+          sql: 'SHOW ENGINE INNODB STATUS',
+        })
+        const text = String(res.rows[0]?.[2] ?? res.rows[0]?.[1] ?? '')
+        const section = extractDeadlockSection(text)
+        if (!section) return
+        setDeadlocks(prev => {
+          // 去重：若快照文本与最近一条相同则不保存
+          if (prev.length > 0 && prev[0].text === section) return prev
+          const updated = [{ ts: Date.now(), text: section }, ...prev].slice(0, 20)
+          try { localStorage.setItem(storageKey, JSON.stringify(updated)) } catch { /* ignore */ }
+          return updated
+        })
+      } catch { /* 非 InnoDB 或权限不足，静默忽略 */ }
+    })()
+    pendingSample.current = { key, promise: request }
+    const release = () => { if (pendingSample.current?.promise === request) pendingSample.current = null }
+    void request.then(release, release)
+    return request
   }
 
   const toggleSampling = () => {

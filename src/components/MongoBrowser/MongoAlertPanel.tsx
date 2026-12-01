@@ -116,94 +116,111 @@ export function useMongoAlerts(
 ) {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const firedRef = useRef<Set<string>>(new Set());
+  const requestRef = useRef<{ disposed: boolean; busy: boolean } | null>(null);
   // BUG-4 fix: 用 ref 存 callback，避免 onAlertState 引用变化导致 effect 不断重置定时器
   const onAlertStateRef = useRef(onAlertState);
   useEffect(() => { onAlertStateRef.current = onAlertState; });
 
   const check = useCallback(async () => {
-    if (!thresholds.enabled) return;
-    const alerts: string[] = [];
-
-    // 1. serverStatus
+    const request = requestRef.current;
+    if (!thresholds.enabled || !request || request.disposed || request.busy) return;
+    request.busy = true;
     try {
-      const json = await invoke<string>('mongo_server_status', { id: connId });
-      const { connections, cacheHitPct } = parseServerStatus(json);
+      const alerts: string[] = [];
 
-      // 连接数
-      if (connections >= thresholds.connectionsError) {
-        alerts.push(`连接数严重：${connections} 超过阈值 ${thresholds.connectionsError}`);
-        if (!firedRef.current.has('conn_err')) {
-          toast.error(`MongoDB [${connId}] 连接数 ${connections} 超过危险阈值`);
-          firedRef.current.add('conn_err');
-        }
-        firedRef.current.delete('conn_warn');
-      } else if (connections >= thresholds.connectionsWarn) {
-        alerts.push(`连接数警告：${connections} 超过阈值 ${thresholds.connectionsWarn}`);
-        if (!firedRef.current.has('conn_warn')) {
-          toast.warning(`MongoDB [${connId}] 连接数 ${connections} 超过警告阈值`);
-          firedRef.current.add('conn_warn');
-        }
-        firedRef.current.delete('conn_err');
-      } else {
-        firedRef.current.delete('conn_warn');
-        firedRef.current.delete('conn_err');
-      }
+      // 1. serverStatus
+      try {
+        const json = await invoke<string>('mongo_server_status', { id: connId });
+        if (request.disposed) return;
+        const { connections, cacheHitPct } = parseServerStatus(json);
 
-      // 缓存命中率
-      if (cacheHitPct >= 0 && cacheHitPct < thresholds.cacheHitWarn) {
-        alerts.push(`缓存命中率偏低：${cacheHitPct.toFixed(1)}%（阈值 ${thresholds.cacheHitWarn}%）`);
-        if (!firedRef.current.has('cache')) {
-          toast.warning(`MongoDB [${connId}] WiredTiger 缓存命中率 ${cacheHitPct.toFixed(1)}% 偏低`);
-          firedRef.current.add('cache');
-        }
-      } else {
-        firedRef.current.delete('cache');
-      }
-    } catch { /* 连接断开时静默 */ }
-
-    // 2. replSetGetStatus（忽略不是副本集的错误）
-    try {
-      const rjson = await invoke<string>('mongo_repl_set_status', { id: connId });
-      const lagSec = parseReplLag(rjson);
-
-      if (lagSec >= 0) {
-        if (lagSec >= thresholds.replLagError) {
-          alerts.push(`复制延迟严重：${lagSec.toFixed(0)}s 超过阈值 ${thresholds.replLagError}s`);
-          if (!firedRef.current.has('repl_err')) {
-            toast.error(`MongoDB [${connId}] 复制延迟 ${lagSec.toFixed(0)}s 超过危险阈值`);
-            firedRef.current.add('repl_err');
+        // 连接数
+        if (connections >= thresholds.connectionsError) {
+          alerts.push(`连接数严重：${connections} 超过阈值 ${thresholds.connectionsError}`);
+          if (!firedRef.current.has('conn_err')) {
+            toast.error(`MongoDB [${connId}] 连接数 ${connections} 超过危险阈值`);
+            firedRef.current.add('conn_err');
           }
-          firedRef.current.delete('repl_warn');
-        } else if (lagSec >= thresholds.replLagWarn) {
-          alerts.push(`复制延迟警告：${lagSec.toFixed(0)}s 超过阈值 ${thresholds.replLagWarn}s`);
-          if (!firedRef.current.has('repl_warn')) {
-            toast.warning(`MongoDB [${connId}] 复制延迟 ${lagSec.toFixed(0)}s 超过警告阈值`);
-            firedRef.current.add('repl_warn');
+          firedRef.current.delete('conn_warn');
+        } else if (connections >= thresholds.connectionsWarn) {
+          alerts.push(`连接数警告：${connections} 超过阈值 ${thresholds.connectionsWarn}`);
+          if (!firedRef.current.has('conn_warn')) {
+            toast.warning(`MongoDB [${connId}] 连接数 ${connections} 超过警告阈值`);
+            firedRef.current.add('conn_warn');
           }
-          firedRef.current.delete('repl_err');
+          firedRef.current.delete('conn_err');
         } else {
-          firedRef.current.delete('repl_warn');
-          firedRef.current.delete('repl_err');
+          firedRef.current.delete('conn_warn');
+          firedRef.current.delete('conn_err');
         }
-      }
-    } catch { /* 非副本集 */ }
 
-    // 3. oplog 窗口
-    try {
-      const olog = await invoke<{ windowHours: number } | null>('mongo_oplog_info', { id: connId });
-      if (olog && olog.windowHours < thresholds.oplogWindowWarn) {
-        alerts.push(`Oplog 窗口偏短：${olog.windowHours.toFixed(1)}h（阈值 ${thresholds.oplogWindowWarn}h）`);
-        if (!firedRef.current.has('oplog')) {
-          toast.warning(`MongoDB [${connId}] Oplog 窗口仅 ${olog.windowHours.toFixed(1)}h，可能影响恢复`);
-          firedRef.current.add('oplog');
+        // 缓存命中率
+        if (cacheHitPct >= 0 && cacheHitPct < thresholds.cacheHitWarn) {
+          alerts.push(`缓存命中率偏低：${cacheHitPct.toFixed(1)}%（阈值 ${thresholds.cacheHitWarn}%）`);
+          if (!firedRef.current.has('cache')) {
+            toast.warning(`MongoDB [${connId}] WiredTiger 缓存命中率 ${cacheHitPct.toFixed(1)}% 偏低`);
+            firedRef.current.add('cache');
+          }
+        } else {
+          firedRef.current.delete('cache');
         }
-      } else {
-        firedRef.current.delete('oplog');
-      }
-    } catch { /* 无 oplog */ }
+      } catch { /* 连接断开时静默 */ }
 
-    onAlertStateRef.current({ hasAlert: alerts.length > 0, lastCheck: Date.now(), alerts });
-  }, [connId, thresholds]);
+      if (request.disposed) return;
+
+      // 2. replSetGetStatus（忽略不是副本集的错误）
+      try {
+        const rjson = await invoke<string>('mongo_repl_set_status', { id: connId });
+        if (request.disposed) return;
+        const lagSec = parseReplLag(rjson);
+
+        if (lagSec >= 0) {
+          if (lagSec >= thresholds.replLagError) {
+            alerts.push(`复制延迟严重：${lagSec.toFixed(0)}s 超过阈值 ${thresholds.replLagError}s`);
+            if (!firedRef.current.has('repl_err')) {
+              toast.error(`MongoDB [${connId}] 复制延迟 ${lagSec.toFixed(0)}s 超过危险阈值`);
+              firedRef.current.add('repl_err');
+            }
+            firedRef.current.delete('repl_warn');
+          } else if (lagSec >= thresholds.replLagWarn) {
+            alerts.push(`复制延迟警告：${lagSec.toFixed(0)}s 超过阈值 ${thresholds.replLagWarn}s`);
+            if (!firedRef.current.has('repl_warn')) {
+              toast.warning(`MongoDB [${connId}] 复制延迟 ${lagSec.toFixed(0)}s 超过警告阈值`);
+              firedRef.current.add('repl_warn');
+            }
+            firedRef.current.delete('repl_err');
+          } else {
+            firedRef.current.delete('repl_warn');
+            firedRef.current.delete('repl_err');
+          }
+        }
+      } catch { /* 非副本集 */ }
+
+      if (request.disposed) return;
+
+      // 3. oplog 窗口
+      try {
+        const olog = await invoke<{ windowHours: number } | null>('mongo_oplog_info', { id: connId });
+        if (request.disposed) return;
+        if (olog && olog.windowHours < thresholds.oplogWindowWarn) {
+          alerts.push(`Oplog 窗口偏短：${olog.windowHours.toFixed(1)}h（阈值 ${thresholds.oplogWindowWarn}h）`);
+          if (!firedRef.current.has('oplog')) {
+            toast.warning(`MongoDB [${connId}] Oplog 窗口仅 ${olog.windowHours.toFixed(1)}h，可能影响恢复`);
+            firedRef.current.add('oplog');
+          }
+        } else {
+          firedRef.current.delete('oplog');
+        }
+      } catch { /* 无 oplog */ }
+
+      if (request.disposed) return;
+      onAlertStateRef.current({ hasAlert: alerts.length > 0, lastCheck: Date.now(), alerts });
+    } finally {
+      request.busy = false;
+    }
+  }, [connId, thresholds.enabled, thresholds.intervalSec, thresholds.connectionsWarn,
+    thresholds.connectionsError, thresholds.cacheHitWarn, thresholds.replLagWarn,
+    thresholds.replLagError, thresholds.oplogWindowWarn]);
 
   useEffect(() => {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -211,9 +228,13 @@ export function useMongoAlerts(
       onAlertStateRef.current({ hasAlert: false, lastCheck: 0, alerts: [] });
       return;
     }
+    const request = { disposed: false, busy: false };
+    requestRef.current = request;
     check(); // 立即检查一次
     timerRef.current = setInterval(check, thresholds.intervalSec * 1000);
     return () => {
+      request.disposed = true;
+      if (requestRef.current === request) requestRef.current = null;
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [thresholds.enabled, thresholds.intervalSec, check]);

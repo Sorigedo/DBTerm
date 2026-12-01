@@ -51,14 +51,12 @@ jobs:
         run: |
           $output = & cargo test --locked --manifest-path src-tauri/Cargo.toml -- --skip ssh::exec_integration_tests::loopback_upload_real_staging_preserves_target_on_changed_source 2>&1
           $testExit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Output "$_" }
           if ($testExit -ne 0) {
             $lines = @($output | ForEach-Object { "$_" })
             $summary = $lines | Select-Object -Last 80
             Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Rust test failure details`n````text`n$($summary -join "`n")`n````"
-            foreach ($line in $summary) {
-              $escaped = $line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-              Write-Output "::error::$escaped"
-            }
+            Write-Output "::error::Windows Rust 测试失败，退出码 $testExit；完整错误见本步骤日志与 Job Summary。"
           }
           exit $testExit
 

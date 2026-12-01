@@ -57,7 +57,7 @@ def main():
     pg_stopped = True
     result = {"fixture": str(fixture), "mysql_port": mysql_port, "postgres_port": pg_port,
               "scope": "new temporary data directories; loopback only; no desktop app",
-              "excluded": ["DuckDB native library (6)"],
+              "excluded": ["DuckDB native library", "Redis service", "MongoDB service", "ClickHouse service"],
               "exit_code": None, "stopped": False}
     print(json.dumps(result), flush=True)
     with (fixture / "services.log").open("w") as services:
@@ -112,7 +112,10 @@ subjectAltName=IP:127.0.0.1,DNS:localhost
             command = ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--offline", "--lib", "--",
                 "--ignored", "--test-threads=1", "--nocapture",
                 "--skip", "commands::duckdb::",
-                "--skip", "commands::db_extra::duck_import_native_tests::"]
+                "--skip", "commands::db_extra::duck_import_native_tests::",
+                "--skip", "commands::redis::transfer::isolated_service_tests::",
+                "--skip", "commands::mongo::isolated_service_tests::",
+                "--skip", "commands::clickhouse::isolated_service_tests::"]
             with (fixture / "tests.log").open("w") as output:
                 run = subprocess.run(command, cwd=repository, env=environment,
                     stdout=output, stderr=subprocess.STDOUT, timeout=300)

@@ -190,6 +190,7 @@ export default function ToolSearch({ rootRef, toolId }: { rootRef: RefObject<HTM
     return () => { cancelAnimationFrame(frame); observer.disconnect(); root.removeEventListener('input', edited); clearHighlight() }
   }, [open, query, rootRef, mark, clearHighlight])
   useEffect(() => {
+    if (!open) return
     let frame = 0
     const unsubscribe = useAppStore.subscribe(() => {
       cancelAnimationFrame(frame)

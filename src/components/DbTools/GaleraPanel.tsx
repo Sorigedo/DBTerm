@@ -41,17 +41,27 @@ export default function GaleraPanel({ connectionId, onClose, embedded }: Props) 
   const [autoRefresh, setAutoRefresh] = useState(true)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
+  const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
   const load = async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const s = await invoke<GaleraStatus>('mariadb_galera_status', { id: connectionId })
-      setStatus(s)
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setLoading(false)
-    }
+    const key = connectionId
+    if (pendingRead.current?.key === key) return pendingRead.current.promise
+    const request = (async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const s = await invoke<GaleraStatus>('mariadb_galera_status', { id: connectionId })
+        setStatus(s)
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        setLoading(false)
+      }
+    })()
+    pendingRead.current = { key, promise: request }
+    const release = () => { if (pendingRead.current?.promise === request) pendingRead.current = null }
+    void request.then(release, release)
+    return request
   }
 
   useEffect(() => { load() }, [connectionId])

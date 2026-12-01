@@ -23,7 +23,10 @@ function fmtTime(ts: number): string {
 
 export default function CommandHistoryPanel({ sessionId, onClose, onRunCommand }: Props) {
   const allCommands = useCommandHistoryStore((s) => s.commands)
-  const { removeCommand, clearConn, addCommand, togglePin } = useCommandHistoryStore()
+  const removeCommand = useCommandHistoryStore(s => s.removeCommand)
+  const clearConn = useCommandHistoryStore(s => s.clearConn)
+  const addCommand = useCommandHistoryStore(s => s.addCommand)
+  const togglePin = useCommandHistoryStore(s => s.togglePin)
   const connections = useAppStore((s) => s.connections)
   const [search, setSearch] = useState('')
   const [newCmd, setNewCmd] = useState('')

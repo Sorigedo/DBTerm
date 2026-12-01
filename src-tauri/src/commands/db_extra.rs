@@ -2807,8 +2807,43 @@ async fn sqlite_import_rows(
 
 
 #[cfg(test)]
+async fn remove_sqlite_test_file(path: &std::path::Path) {
+    // SQLx drops its SQLite worker asynchronously. Windows retains the file
+    // handle until that worker exits, even after another fixture pool closes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(error) if cfg!(windows)
+                && matches!(error.raw_os_error(), Some(32 | 33))
+                && std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            Err(error) => panic!("删除 SQLite 测试文件 {} 失败: {error}", path.display()),
+        }
+    }
+}
+
+#[cfg(test)]
 mod import_transaction_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sqlite_test_cleanup_waits_for_windows_file_handle_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("dbterm-cleanup-{}.sqlite", uuid::Uuid::new_v4()));
+        let held = std::fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(std::fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        let release = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        remove_sqlite_test_file(&path).await;
+        release.await.unwrap();
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn stop_import_commits_exact_null_empty_and_multiline_values() {
         let (config,pool,path)=super::batch_insert_atomicity_tests::sqlite_fixture().await;
@@ -2836,7 +2871,7 @@ mod import_transaction_tests {
         let rows=vec![vec![Some("new".into()),None],vec![Some("abort".into()),None],vec![Some("last".into()),None]];
         let result=sqlite_import_rows(&config,"main","batch_rows",&["id".into(),"value".into()],&rows,true,"skip").await;
         let actual:Vec<(String,String)>=sqlx::query_as("SELECT id,value FROM batch_rows ORDER BY id").fetch_all(&pool).await.unwrap();
-        pool.close().await;std::fs::remove_file(path).unwrap();
+        pool.close().await;remove_sqlite_test_file(&path).await;
         assert_eq!(actual,vec![("existing".into(),"keep".into())],"fatal import failure must not retain earlier or later imported rows");
         assert!(result.is_err(),"transaction abort cannot be skipped as a bad row");
     }
@@ -3684,11 +3719,15 @@ pub async fn db_diff_database_definition(
 mod schema_compare_snapshot;
 #[tauri::command]
 pub async fn db_diff_schema_snapshot(
- src_id:String,src_schema:String,dst_id:String,dst_schema:String,storage:State<'_,StorageState>,
+ src_id:String,src_schema:String,dst_id:String,dst_schema:String,task_id:Option<String>,app:tauri::AppHandle,storage:State<'_,StorageState>,
 )->Result<schema_compare_snapshot::SchemaSnapshotDiff,String>{
  validate_ident(&src_schema)?;validate_ident(&dst_schema)?;
  let (source,sp)=load_conn(&src_id,&storage).await?;let (target,dp)=load_conn(&dst_id,&storage).await?;
- schema_compare_snapshot::compare_configs(&source,sp.as_deref(),&src_schema,&target,dp.as_deref(),&dst_schema).await
+ schema_compare_snapshot::compare_configs_progress(&source,sp.as_deref(),&src_schema,&target,dp.as_deref(),&dst_schema, |progress| {
+     if let Some(ref task_id) = task_id {
+         let _ = app.emit(&format!("schema_compare_progress_{task_id}"), progress);
+     }
+ }).await
 }
 
 fn validate_mysql_definition_columns(raw: &str, names: &[String]) -> Result<(), String> {
@@ -10835,3 +10874,7 @@ mod connection_policy_audit_tests {
         for raw in ["","  ","{}"]{assert!(DbConnCfg::from_config(&fixture(raw)).is_ok());}
     }
 }
+
+#[cfg(test)]
+#[path = "sqlite_extra_performance_tests.rs"]
+mod sqlite_extra_performance_tests;

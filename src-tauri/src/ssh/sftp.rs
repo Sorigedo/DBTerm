@@ -1331,6 +1331,59 @@ mod tests {
     }
 
     struct FailingReader { sent: bool }
+
+    // Exercise the production streaming copy against disk without allocating a file-sized source.
+    struct SizedReader { remaining: u64, max_request: usize }
+    impl AsyncRead for SizedReader {
+        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+            self.max_request = self.max_request.max(buf.remaining());
+            let n = (self.remaining.min(buf.remaining() as u64)) as usize;
+            buf.initialize_unfilled_to(n).fill(0x5a);
+            buf.advance(n);
+            self.remaining -= n as u64;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn download_stream_performance_and_repeated_cancel_cleanup() {
+        use tokio::io::AsyncReadExt;
+        let root = std::env::temp_dir().join(format!("dbterm-stream-perf-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await.unwrap();
+        let target = root.join("download.bin");
+        let total = 128 * 1024 * 1024u64;
+        let (stage, mut file) = LocalDownloadStage::file(&target).await.unwrap();
+        let mut source = SizedReader { remaining: total, max_request: 0 };
+        let mut transferred = 0;
+        let mut ticks = 0;
+        let started = std::time::Instant::now();
+        copy_download_stream(&mut source, &mut file, &AtomicBool::new(false), &mut transferred, |_| ticks += 1).await.unwrap();
+        drop(file);
+        stage.commit(&target).await.unwrap();
+        assert_eq!(transferred, total);
+        assert_eq!(source.max_request, super::CHUNK);
+        assert_eq!(ticks, total / super::CHUNK as u64);
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), total);
+        let mut check = tokio::fs::File::open(&target).await.unwrap();
+        let mut buf = vec![0u8; super::CHUNK];
+        while check.read(&mut buf).await.unwrap() != 0 { assert!(buf.iter().all(|b| *b == 0x5a)); }
+        drop(check);
+        eprintln!("DOWNLOAD_STREAM_PERF bytes={total} elapsed_ms={} read_buffer_max={} callbacks={ticks}", started.elapsed().as_millis(), source.max_request);
+        for _ in 0..20 {
+            let (stage, mut file) = LocalDownloadStage::file(&target).await.unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut transferred = 0;
+            let result = copy_download_stream(&mut tokio::io::repeat(1), &mut file, &cancel, &mut transferred,
+                |n| { if n >= 1024 * 1024 { cancel.store(true, Ordering::Relaxed); } }).await;
+            assert_eq!(result.unwrap_err(), "传输已取消");
+            assert_eq!(transferred, 1024 * 1024);
+            drop(file);
+            drop(stage);
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            assert_eq!(tokio::fs::metadata(&target).await.unwrap().len(), total);
+        }
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
     impl AsyncRead for FailingReader {
         fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
             if self.sent { return Poll::Ready(Err(io::Error::other("injected read failure"))); }

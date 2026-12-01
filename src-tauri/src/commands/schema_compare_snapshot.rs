@@ -1,5 +1,16 @@
 use super::*;
 use sqlx::Row;
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CompareProgress {
+    stage: &'static str,
+    completed: usize,
+    total: usize,
+    table: String,
+}
+fn progress(report: &impl Fn(CompareProgress), stage: &'static str, completed: usize, total: usize, table: &str) {
+    report(CompareProgress { stage, completed, total, table: table.into() });
+}
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaTableDiff {
@@ -72,7 +83,12 @@ async fn recheck(x: &mut Snapshot, s: &str) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
 async fn capture(cfg: &ConnConfig, pwd: Option<&str>, s: &str) -> Result<Snapshot, String> {
+    capture_progress(cfg, pwd, s, "source", &|_| {}).await
+}
+async fn capture_progress(cfg: &ConnConfig, pwd: Option<&str>, s: &str, stage: &'static str, report: &impl Fn(CompareProgress)) -> Result<Snapshot, String> {
+    progress(report, stage, 0, 0, "");
     let (mut conn, tunnel) = mysql_connect(cfg, pwd).await?;
     sqlx::query("SET SESSION lock_wait_timeout=5")
         .execute(&mut conn)
@@ -95,16 +111,22 @@ async fn capture(cfg: &ConnConfig, pwd: Option<&str>, s: &str) -> Result<Snapsho
     }
     let mut tables = std::collections::BTreeMap::new();
     let mut bytes = 0usize;
+    let total = before.iter().filter(|(_, kind)| kind == "BASE TABLE").count();
+    let mut completed = 0;
+    progress(report, stage, 0, total, "");
     for (name, kind) in &before {
         if kind != "BASE TABLE" {
             continue;
         }
+        progress(report, stage, completed, total, name);
         let value = mysql_schema_compare_read(&mut conn, s, name).await?;
         bytes = bytes.saturating_add(value.1.len());
         if bytes > 64 * 1024 * 1024 {
             return Err("结构定义超过 64 MiB 安全预算，请分批按表比对".into());
         }
         tables.insert(name.clone(), value);
+        completed += 1;
+        progress(report, stage, completed, total, name);
     }
     let mode = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
         .fetch_one(&mut conn)
@@ -126,6 +148,7 @@ fn compare(
     ss: &str,
     dst: &Snapshot,
     ds: &str,
+    report: &impl Fn(CompareProgress),
 ) -> Result<SchemaSnapshotDiff, String> {
     validate_schema_sql_modes(&src.mode, &dst.mode)?;
     let database_definition = DatabaseDefinitionDiff {
@@ -149,6 +172,8 @@ fn compare(
     let mut changed_tables = Vec::new();
     let mut uncomparable_tables = Vec::new();
     let mut compared_tables = 0;
+    let total = src.tables.keys().filter(|n| dst.tables.contains_key(*n)).count();
+    progress(report, "compare", 0, total, "");
     for (n, (sc, sd)) in &src.tables {
         if let Some((dc, dd)) = dst.tables.get(n) {
             compared_tables += 1;
@@ -163,6 +188,7 @@ fn compare(
                 &dst.mode,
             );
             collect_table_result(n, diff, &mut changed_tables, &mut uncomparable_tables);
+            progress(report, "compare", compared_tables, total, n);
         }
     }
     let alter_sql = changed_tables
@@ -192,6 +218,7 @@ fn compare(
         comparison_scope: "当前账号可见的普通表对象".to_string(),
     })
 }
+#[cfg(test)]
 pub(super) async fn compare_configs(
     src: &ConnConfig,
     sp: Option<&str>,
@@ -200,19 +227,66 @@ pub(super) async fn compare_configs(
     dp: Option<&str>,
     ds: &str,
 ) -> Result<SchemaSnapshotDiff, String> {
+    compare_configs_progress(src, sp, ss, dst, dp, ds, |_| {}).await
+}
+pub(super) async fn compare_configs_progress(
+    src: &ConnConfig, sp: Option<&str>, ss: &str,
+    dst: &ConnConfig, dp: Option<&str>, ds: &str,
+    report: impl Fn(CompareProgress),
+) -> Result<SchemaSnapshotDiff, String> {
     require_complete_schema_compare(struct_family(&src.conn_type))?;
     require_complete_schema_compare(struct_family(&dst.conn_type))?;
-    let mut source = capture(src, sp, ss).await?;
-    let mut target = capture(dst, dp, ds).await?;
-    let result = compare(&source, ss, &target, ds)?;
+    let mut source = capture_progress(src, sp, ss, "source", &report).await?;
+    let mut target = capture_progress(dst, dp, ds, "target", &report).await?;
+    let result = compare(&source, ss, &target, ds, &report)?;
+    progress(&report, "verify", result.compared_tables, result.compared_tables, "");
     recheck(&mut source, ss).await?;
     recheck(&mut target, ds).await?;
+    progress(&report, "done", result.compared_tables, result.compared_tables, "");
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
+    async fn schema_progress_reports_113_tables_and_all_phases() {
+        let cfg = config(std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap());
+        let (mut admin, _) = mysql_connect(&cfg, None).await.unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let source = format!("dbterm_progress_src_{suffix}");
+        let target = format!("dbterm_progress_dst_{suffix}");
+        for schema in [&source, &target] {
+            sqlx::query(&format!("CREATE DATABASE {}", q_mysql(schema))).execute(&mut admin).await.unwrap();
+            for i in 0..113 {
+                sqlx::query(&format!("CREATE TABLE {} (id INT PRIMARY KEY)", mysql_qualified(schema, &format!("table_{i:03}")))).execute(&mut admin).await.unwrap();
+            }
+        }
+        let events = std::sync::Mutex::new(Vec::new());
+        let result = compare_configs_progress(&cfg, None, &source, &cfg, None, &target, |p| events.lock().unwrap().push(p)).await;
+        // Drop both snapshots and remove fixtures before assertions.
+        for schema in [&source, &target] {
+            sqlx::query(&format!("DROP DATABASE {}", q_mysql(schema))).execute(&mut admin).await.unwrap();
+        }
+        let result = result.unwrap();
+        assert_eq!(result.compared_tables, 113);
+        assert!(result.changed_tables.is_empty());
+        let events = events.into_inner().unwrap();
+        for stage in ["source", "target", "compare"] {
+            let phase: Vec<_> = events.iter().filter(|e| e.stage == stage && e.total == 113).collect();
+            assert_eq!(phase.first().unwrap().completed, 0);
+            assert_eq!(phase.last().unwrap().completed, 113);
+            assert!(phase.windows(2).all(|p| p[0].completed <= p[1].completed));
+            assert!(phase.iter().any(|e| e.completed == 5 && !e.table.is_empty()));
+            assert_eq!(phase.last().unwrap().table, "table_112");
+        }
+        assert_eq!(events[events.len() - 2].stage, "verify");
+        assert_eq!(events.last().unwrap().stage, "done");
+        let payload = serde_json::to_value(events.last().unwrap()).unwrap();
+        assert_eq!(payload["completed"], 113);
+        assert_eq!(payload["total"], 113);
+    }
     #[test]
     fn schema_compare_keeps_processing_after_uncomparable_table() {
         let mut changed = Vec::new();

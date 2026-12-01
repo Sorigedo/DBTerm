@@ -36,3 +36,6 @@ pub(crate) mod import_records;
 pub(crate) mod import_json;
 pub(crate) mod import_xml;
 pub(crate) mod import_excel;
+
+#[cfg(test)]
+pub(crate) mod sqlite_performance_support;

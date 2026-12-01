@@ -41,17 +41,32 @@ export default function ProcessListPanel({ connectionId, connType, onClose }: Pr
   const [showExplain, setShowExplain] = useState<{ pid: number; text: string } | null>(null)
   const [explainLoading, setExplainLoading] = useState<number | null>(null)
 
-  const load = async () => {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const list = await invoke<ProcessEntry[]>('db_process_list', { id: connectionId })
-      setProcesses(list)
-      setError('')
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setLoading(false)
+  const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
+
+  const load = async (afterPending: unknown = false): Promise<void> => {
+    const key = connectionId
+    if (pendingRead.current?.key === key) {
+      const pending = pendingRead.current.promise
+      if (afterPending !== true) return pending
+      await pending
+      return load(true)
     }
+    const request = (async () => {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        const list = await invoke<ProcessEntry[]>('db_process_list', { id: connectionId })
+        setProcesses(list)
+        setError('')
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        setLoading(false)
+      }
+    })()
+    pendingRead.current = { key, promise: request }
+    const release = () => { if (pendingRead.current?.promise === request) pendingRead.current = null }
+    void request.then(release, release)
+    return request
   }
 
   useEffect(() => { load() }, [])
@@ -75,7 +90,7 @@ export default function ProcessListPanel({ connectionId, connType, onClose }: Pr
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_kill_process', { id: connectionId, processId: pid })
       setKillResult({ id: pid, ok: true, msg: `已取消进程 ${pid} 的查询（pg_cancel_backend）` })
-      setTimeout(load, 500)
+      setTimeout(() => { void load(true) }, 500)
     } catch (e) {
       setKillResult({ id: pid, ok: false, msg: String(e) })
     } finally {
@@ -95,7 +110,7 @@ export default function ProcessListPanel({ connectionId, connType, onClose }: Pr
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_terminate_process', { id: connectionId, processId: pid })
       setKillResult({ id: pid, ok: true, msg: `进程 ${pid} 已强制终止（pg_terminate_backend）` })
-      setTimeout(load, 500)
+      setTimeout(() => { void load(true) }, 500)
     } catch (e) {
       setKillResult({ id: pid, ok: false, msg: String(e) })
     } finally {

@@ -1270,6 +1270,35 @@ export default function ResultTable({
     setCtxMenu(null)
   }, [ctxMenu, editCtx, getPkValues, saveLifecycle, saveNeedsRefresh])
 
+  const { jsonText, textView, previewTruncated } = useMemo(() => {
+    if (running || error || !result || (viewMode !== 'json' && viewMode !== 'text')) return { jsonText: '', textView: '', previewTruncated: false }
+    const previewRows = viewMode === 'json' || viewMode === 'text'
+      ? pageRows.slice(0, TEXT_PREVIEW_ROW_LIMIT)
+      : []
+    const previewTruncated = (viewMode === 'json' || viewMode === 'text') && pageRows.length > previewRows.length
+    // JSON / 文本视图只在激活时生成预览，避免表格模式下为大结果集构造巨型字符串。
+    const jsonText = viewMode === 'json'
+      ? JSON.stringify(
+          previewRows.map(r => Object.fromEntries(result.columns.map((c, i) => [c, r[i]]))),
+          null,
+          2,
+        )
+      : ''
+    const textView = viewMode === 'text' ? (() => {
+      const cols = result.columns
+      const cell = (v: string | null) => (v === null ? 'NULL' : v)
+      const widths = cols.map((c, ci) =>
+        Math.max(c.length, 3, ...previewRows.map(r => cell(r[ci]).length)))
+      const pad = (s: string, w: number) => s + ' '.repeat(Math.max(0, w - s.length))
+      const head = cols.map((c, ci) => pad(c, widths[ci])).join('  ')
+      const sep = widths.map(w => '-'.repeat(w)).join('  ')
+      const body = previewRows.map(r => cols.map((_, ci) => pad(cell(r[ci]), widths[ci])).join('  ')).join('\n')
+      return `${head}\n${sep}\n${body}`
+    })() : ''
+
+    return { jsonText, textView, previewTruncated }
+  }, [running, error, result, viewMode, pageRows])
+
   // ──────────────────────────────────────────────
   // Early returns
   // ──────────────────────────────────────────────
@@ -1311,29 +1340,6 @@ export default function ResultTable({
   const hasEditable = !!editCtx
   const selectedCount = selectedRows.size
 
-  const previewRows = viewMode === 'json' || viewMode === 'text'
-    ? pageRows.slice(0, TEXT_PREVIEW_ROW_LIMIT)
-    : []
-  const previewTruncated = (viewMode === 'json' || viewMode === 'text') && pageRows.length > previewRows.length
-  // JSON / 文本视图只在激活时生成预览，避免表格模式下为大结果集构造巨型字符串。
-  const jsonText = viewMode === 'json'
-    ? JSON.stringify(
-        previewRows.map(r => Object.fromEntries(result.columns.map((c, i) => [c, r[i]]))),
-        null,
-        2,
-      )
-    : ''
-  const textView = viewMode === 'text' ? (() => {
-    const cols = result.columns
-    const cell = (v: string | null) => (v === null ? 'NULL' : v)
-    const widths = cols.map((c, ci) =>
-      Math.max(c.length, 3, ...previewRows.map(r => cell(r[ci]).length)))
-    const pad = (s: string, w: number) => s + ' '.repeat(Math.max(0, w - s.length))
-    const head = cols.map((c, ci) => pad(c, widths[ci])).join('  ')
-    const sep = widths.map(w => '-'.repeat(w)).join('  ')
-    const body = previewRows.map(r => cols.map((_, ci) => pad(cell(r[ci]), widths[ci])).join('  ')).join('\n')
-    return `${head}\n${sep}\n${body}`
-  })() : ''
 
   // 行内详情目标行：优先聚焦单元格所在行，否则首个选中行
   const detailSourceRow = focusedCell?.absRow ?? (() => {

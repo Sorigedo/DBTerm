@@ -94,7 +94,7 @@ async fn legacy_pk_only_delete_demonstrates_newer_row_would_be_lost() {
         "historical unsafe helper deletes newer row using only stale PK"
     );
     pool.close().await;
-    std::fs::remove_file(path).unwrap();
+    remove_sqlite_test_file(&path).await;
 }
 #[tokio::test]
 #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]

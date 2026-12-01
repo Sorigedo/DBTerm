@@ -140,14 +140,23 @@ export default function InfoDashboard({ connectionId, db }: Props) {
     finally { setCfgBusy(false) }
   }
 
+  const pendingStats = useRef<{ key: string; promise: Promise<void> } | null>(null)
   const loadStats = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const s = await invoke<RedisInfoStats>('redis_info_stats', { id: connectionId, db })
-      setStats(s)
-    } catch (e) { setError(String(e)) }
-    finally { setLoading(false) }
+    const key = JSON.stringify([connectionId, db])
+    if (pendingStats.current?.key === key) return pendingStats.current.promise
+    const request = (async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const s = await invoke<RedisInfoStats>('redis_info_stats', { id: connectionId, db })
+        setStats(s)
+      } catch (e) { setError(String(e)) }
+      finally { setLoading(false) }
+    })()
+    pendingStats.current = { key, promise: request }
+    const release = () => { if (pendingStats.current?.promise === request) pendingStats.current = null }
+    void request.then(release, release)
+    return request
   }, [connectionId, db])
 
   const loadClients = useCallback(async () => {

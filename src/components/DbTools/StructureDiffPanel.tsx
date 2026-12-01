@@ -74,6 +74,12 @@ interface SchemaDiff {
   alterSql: string
   dangerDrops: string[]
 }
+interface CompareProgress {
+  stage: 'source' | 'target' | 'compare' | 'verify' | 'done'
+  completed: number
+  total: number
+  table: string
+}
 
 function ColBadge({ col }: { col: ColumnInfo }) {
   return (
@@ -122,6 +128,21 @@ export default function StructureDiffPanel({ connectionId, schema, table, onClos
   const [dstLoadingTables, setDstLoadingTables] = useState(false)
 
   const [running, setRunning] = useState(false)
+  const [progress, setProgress] = useState<CompareProgress | null>(null)
+  const [elapsed, setElapsed] = useState(0)
+  const progressUnlisten = useRef<(() => void) | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false; progressUnlisten.current?.(); progressUnlisten.current = null }
+  }, [])
+  useEffect(() => {
+    if (!running) return
+    const start = Date.now()
+    setElapsed(0)
+    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - start) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [running])
   const [error, setError] = useState('')
   const [diff, setDiff] = useState<StructureDiff | null>(null)
   const [schemaDiff, setSchemaDiff] = useState<SchemaDiff | null>(null)
@@ -137,7 +158,8 @@ export default function StructureDiffPanel({ connectionId, schema, table, onClos
   selectionRef.current = selectionKey
   const [resultKey, setResultKey] = useState<string | null>(null)
   useEffect(() => {
-    setDiff(null); setSchemaDiff(null); setResultKey(null); setError(''); setExecResult('')
+    setDiff(null); setSchemaDiff(null); setResultKey(null); setError(''); setExecResult(''); setProgress(null)
+    progressUnlisten.current?.(); progressUnlisten.current = null
   }, [selectionKey])
 
   useEffect(() => {
@@ -217,31 +239,44 @@ export default function StructureDiffPanel({ connectionId, schema, table, onClos
     if (!srcSchema || !dstSchema) { setError('请选择源 Schema 和目标 Schema'); return }
     if (mode === 'table' && (!srcTable || !dstTable)) { setError('请选择源表和目标表'); return }
     setRunning(true)
+    setProgress(null)
     setError('')
     setDiff(null)
     setSchemaDiff(null)
     setExpandedTables(new Set())
     setExecResult('')
+    let unlisten: (() => void) | undefined
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       if (mode === 'table') {
         const result = await invoke<StructureDiff>('db_diff_structure', {
           srcId: srcConnId, srcSchema, srcTable, dstId: dstConnId, dstSchema, dstTable,
         })
-        if (selectionRef.current !== requestedKey || requestRef.current !== requestId) return
+        if (!mountedRef.current || selectionRef.current !== requestedKey || requestRef.current !== requestId) return
         setDiff(result); setResultKey(requestedKey)
       } else {
-        const result = await invoke<SchemaDiff>('db_diff_schema_snapshot', {
-          srcId: srcConnId, srcSchema, dstId: dstConnId, dstSchema,
+        const taskId = crypto.randomUUID()
+        const { listen } = await import('@tauri-apps/api/event')
+        const stopListening = await listen<CompareProgress>(`schema_compare_progress_${taskId}`, event => {
+          if (mountedRef.current && selectionRef.current === requestedKey && requestRef.current === requestId) setProgress(event.payload)
         })
-        if (selectionRef.current !== requestedKey || requestRef.current !== requestId) return
+        let listening = true
+        unlisten = () => { if (listening) { listening = false; stopListening() } }
+        if (!mountedRef.current || selectionRef.current !== requestedKey || requestRef.current !== requestId) { unlisten(); return }
+        progressUnlisten.current = unlisten
+        const result = await invoke<SchemaDiff>('db_diff_schema_snapshot', {
+          srcId: srcConnId, srcSchema, dstId: dstConnId, dstSchema, taskId,
+        })
+        if (!mountedRef.current || selectionRef.current !== requestedKey || requestRef.current !== requestId) return
         setResultKey(requestedKey)
         setSchemaDiff(result)
       }
     } catch (e) {
-      if (selectionRef.current === requestedKey && requestRef.current === requestId) setError(String(e))
+      if (mountedRef.current && selectionRef.current === requestedKey && requestRef.current === requestId) setError(String(e))
     } finally {
-      if (requestRef.current === requestId) setRunning(false)
+      unlisten?.()
+      if (progressUnlisten.current === unlisten) progressUnlisten.current = null
+      if (mountedRef.current && requestRef.current === requestId) setRunning(false)
     }
   }, [mode, srcConnId, srcSchema, srcTable, srcTables, dstConnId, dstSchema, dstTable, dstTables, selectionKey])
 
@@ -418,6 +453,8 @@ export default function StructureDiffPanel({ connectionId, schema, table, onClos
                   : '比较 MySQL 库默认选项和普通表完整定义；视图、存储程序和权限不在范围内'}
               </span>
             </div>
+
+
 
             {error && (
               <div style={{ fontSize: 12, color: 'var(--error)', background: 'var(--error-bg)', borderRadius: 6, padding: '6px 10px' }}>
@@ -670,6 +707,14 @@ export default function StructureDiffPanel({ connectionId, schema, table, onClos
               )}
             </div>
           )}
+          {mode === 'schema' && running && <div role="status" aria-live="polite" style={{ display: 'flex', flexDirection: 'column', gap: 7, padding: '10px 16px', background: 'var(--surface-2)', borderTop: '1px solid var(--border)', flexShrink: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 12, color: 'var(--text)' }}>
+                <span>{!progress ? '正在连接并读取表清单…' : progress.stage === 'source' ? '读取源库结构' : progress.stage === 'target' ? '读取目标库结构' : progress.stage === 'compare' ? '正在比较结构差异' : progress.stage === 'verify' ? '正在复核结构一致性' : '对比完成'}{progress && progress.total > 0 ? ` · 已完成 ${progress.completed}/${progress.total} 张表` : ''}</span>
+                <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>已用时 {elapsed} 秒</span>
+              </div>
+              {progress && progress.total > 0 && <progress aria-label="当前阶段表处理进度" value={progress.completed} max={progress.total} style={{ width: '100%', height: 5, accentColor: 'var(--accent)' }} />}
+              {progress?.table && <div title={progress.table} style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>当前表：{progress.table}</div>}
+            </div>}
         </div>
       </div>}
 

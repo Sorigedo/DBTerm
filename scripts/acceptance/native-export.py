@@ -13,6 +13,8 @@ import tempfile
 import time
 
 PROJECT = pathlib.Path(__file__).resolve().parents[2]
+ACCEPTANCE_BINARY = pathlib.Path(os.environ.get('DBTERM_EXPORT_ACCEPTANCE_BINARY',
+    str(PROJECT / 'src-tauri/target/debug/examples/export_acceptance')))
 MYSQL = pathlib.Path(os.environ.get('DBTERM_MYSQL_BIN', '/opt/homebrew/opt/mysql@8.4/bin'))
 ROOT = pathlib.Path(tempfile.mkdtemp(prefix='dbterm-native-export-'))
 DATA = ROOT / 'data'
@@ -190,7 +192,7 @@ try:
     (ROOT / 'probe.js').write_text(script)
     env = os.environ.copy(); env['DBTERM_ACCEPTANCE_ROOT'] = str(ROOT)
     env['DBTERM_ACCEPTANCE_URL'] = asset_url
-    app = subprocess.Popen([str(PROJECT / 'src-tauri/target/debug/examples/export_acceptance')],
+    app = subprocess.Popen([str(ACCEPTANCE_BINARY)],
         cwd=PROJECT, env=env, stdout=app_log, stderr=subprocess.STDOUT)
     app.wait(timeout=45)
     receipt = json.loads((ROOT / 'receipt.json').read_text())
