@@ -10,6 +10,7 @@ use tauri::State;
 use crate::models::{ColumnInfo, ConnConfig, ConnType, QueryResult, TableInfo};
 use crate::storage::StorageState;
 
+#[allow(dead_code)]
 pub(crate) fn base_url(config: &ConnConfig) -> String {
     let host = config.host.as_deref().unwrap_or("127.0.0.1");
     let port = config.port.unwrap_or(8123);
@@ -94,6 +95,7 @@ pub(crate) fn client() -> Result<reqwest::Client, String> {
     }).clone())
 }
 
+#[allow(dead_code)]
 pub(crate) fn client_for(config: &ConnConfig) -> Result<reqwest::Client, String> {
     client_for_tunnel(config, None)
 }

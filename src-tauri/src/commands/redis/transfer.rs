@@ -14,6 +14,7 @@ mod isolated_service_tests;
 
 // ── R6.1 按 pattern 导出 key 为 JSON ─────────────────────────────────────────
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportedKey {

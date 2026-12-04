@@ -1375,8 +1375,9 @@ pub fn export_connections_encrypted(
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = [0u8; 32];
     argon.hash_password_into(password.as_bytes(), &salt, &mut key).map_err(|e| e.to_string())?;
+    let nonce_ref = Nonce::try_from(nonce.as_slice()).map_err(|_| "加密随机数长度错误".to_string())?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?
-        .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
+        .encrypt(&nonce_ref, plain.as_ref())
         .map_err(|_| "加密连接备份失败".to_string())?;
     // 版本化格式：魔数(4) + salt(16) + nonce(12) + AES-GCM ciphertext/tag
     let mut out = b"DBT2".to_vec();
@@ -1406,8 +1407,9 @@ pub fn import_connections_encrypted(
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut key = [0u8; 32];
         argon.hash_password_into(password.as_bytes(), salt, &mut key).map_err(|e| e.to_string())?;
+        let nonce_ref = Nonce::try_from(nonce).map_err(|_| "数据格式错误".to_string())?;
         Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?
-            .decrypt(Nonce::from_slice(nonce), &raw[32..])
+            .decrypt(&nonce_ref, &raw[32..])
             .map_err(|_| "口令错误或数据已损坏".to_string())?
     } else {
         // 兼容旧版无认证 XOR 备份，仅用于迁移；新导出永不再生成该格式。

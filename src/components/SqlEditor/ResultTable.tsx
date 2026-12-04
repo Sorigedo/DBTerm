@@ -78,7 +78,7 @@ function RowLimitSelector({ limit, onChange }: { limit: number | null; onChange:
       <button
         className="row-limit-btn"
         onClick={() => setOpen(v => !v)}
-        title="修改查询行数上限（下次执行生效）"
+        title="切换查询行数上限（立即重新执行）"
       >
         {current.label}
         <svg width="10" height="10" viewBox="0 0 10 10" style={{ marginLeft: 3 }}>
@@ -551,7 +551,13 @@ export default function ResultTable({
     if (e.button !== 0) return
     const t = e.target as HTMLElement
     if (t.closest('input, textarea, button')) return
-    if (e.shiftKey && cellSel) { setCellSel({ a: cellSel.a, f: { r, v } }); return }
+    e.preventDefault() // Shift 扩选也必须阻止浏览器原生文字选区
+    if (e.shiftKey && cellSel) {
+      setCellSel({ a: cellSel.a, f: { r, v } })
+      setFocusedCell({ absRow: sourceIndexAt(resultView, r), col: colOrderRef.current[v] ?? v })
+      if (selectedRows.size) setSelectedRows(new Set())
+      return
+    }
     // SQL 编辑器保留焦点时会导致 Mod+C 被输入框保护逻辑跳过。
     blurEditorOrInput()
     cellDragRef.current = true
@@ -1467,7 +1473,8 @@ export default function ResultTable({
         </div>
       </div>
       ) : (
-      <div className="result-table-scroll" ref={tableScrollRef} onScroll={onGridScroll}>
+    <div className="result-table-scroll" ref={tableScrollRef} onScroll={onGridScroll}
+      onMouseDown={e => { if (e.target === e.currentTarget) { setCellSel(null); setFocusedCell(null); setSelectedRows(new Set()) } }}>
 	        <table className="result-table" style={{ width: gridTableWidth, minWidth: gridTableWidth }}>
           <colgroup>
             <col style={{ width: 6, minWidth: 6 }} />
@@ -1733,6 +1740,8 @@ export default function ResultTable({
               ? `第 ${parseInt([...selectedRows][0], 10) + 1} 行 共 ${result.rows.length} 行`
               : selectedCount > 1
               ? `选中 ${selectedCount} 行 共 ${result.rows.length} 行`
+              : focusedCell
+              ? `第 ${focusedCell.absRow + 1} 行 共 ${result.rows.length} 行`
               : `共 ${result.rows.length} 行`}
             {' · '}查询时间: {formatDuration(result.executionTimeMs)}
           </span>

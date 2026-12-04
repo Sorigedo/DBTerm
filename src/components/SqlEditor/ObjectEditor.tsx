@@ -1,4 +1,4 @@
-import { objectSaveSql } from '../../utils/objectDdlSafety'
+import { objectEditSql, objectSaveSql } from '../../utils/objectDdlSafety'
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { sql, schemaCompletionSource, StandardSQL, MySQL, MariaSQL, PostgreSQL, SQLite, MSSQL } from '@codemirror/lang-sql'
@@ -364,19 +364,37 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
     if (!ddl.trim() || saving) return false
     setSaving(true); setRunError('')
     // Execute only the edited text. An invalid replacement must never delete the original first.
-    const execSql = objectSaveSql(ddl)
+    const isEdit = draft?.mode === 'edit'
+    const editSql = isEdit && draft ? objectEditSql(ddl, connType, draft.objType) : ddl
+    const execSql = objectSaveSql(editSql)
+    const mysqlRoutineReplace = isEdit && draft && ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType)
+      && (draft.objType === 'function' || draft.objType === 'procedure')
+    const sqliteViewReplace = isEdit && draft && connType === 'sqlite' && draft.objType === 'view'
     // 生产环境写操作二次确认
-    if (!(await requireProdConfirm(envConn, `保存${draft ? OBJ_LABEL[draft.objType] : '对象'} ${draft?.name ?? ''}`, execSql))) {
+    if (!(await requireProdConfirm(envConn, `保存${draft ? OBJ_LABEL[draft.objType] : '对象'} ${draft?.name ?? ''}`, mysqlRoutineReplace ? '删除并重建，若创建失败原对象无法恢复' : execSql))) {
       setSaving(false); return false
     }
     const t0 = performance.now()
+    let replacedExisting = false
+    let targetSchema = isEdit && draft ? draft.schema : currentSchema
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('execute_query', {
-        id: connectionId,
-        sql: execSql,
-        database: currentSchema || undefined,
-      })
+      // MySQL 系没有 CREATE OR REPLACE FUNCTION/PROCEDURE；编辑已有例程时
+      // 内部先删除同名对象，再执行 SHOW CREATE 编辑后的定义；用户只需点一次保存。
+      if (mysqlRoutineReplace && draft) {
+        await invoke('db_drop_routine', {
+          id: connectionId,
+          schema: targetSchema,
+          name: draft.name,
+          routineType: draft.objType === 'function' ? 'FUNCTION' : 'PROCEDURE',
+        })
+        replacedExisting = true
+      }
+      if (sqliteViewReplace && draft) {
+        await invoke('execute_query', { id: connectionId, sql: `DROP VIEW IF EXISTS ${qid(connType, draft.name)}` })
+        replacedExisting = true
+      }
+      await invoke('execute_query', { id: connectionId, sql: execSql, database: targetSchema || undefined })
       savedDdlRef.current = ddl       // 更新基线 → 清除未保存标志
       everSavedRef.current = true
       setTabDirty(tabId, false)
@@ -386,8 +404,18 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
       return true
     } catch (e) {
       // 失败 → 不弹 toast，统一显示在底部「消息」区（与查询页同款日志格式）
+      let message = friendlyDbError(String(e))
+      if (replacedExisting && isEdit && savedDdlRef.current.trim()) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core')
+          await invoke('execute_query', { id: connectionId, sql: savedDdlRef.current, database: targetSchema || undefined })
+          message += '\n已自动恢复编辑前的定义。'
+        } catch (restoreError) {
+          message += `\n自动恢复旧定义失败：${String(restoreError)}`
+        }
+      }
       setRunResult(null); setLastSql(execSql); setRunMs(Math.round(performance.now() - t0))
-      setRunError(friendlyDbError(String(e)))
+      setRunError(message)
       setResultOpen(true); setResultCollapsed(false); setResultTab('msg')
       return false
     } finally {
@@ -634,7 +662,7 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
 
       {draft.mode === 'edit' && (
         <div style={{ padding: '6px 12px', fontSize: 12, color: 'var(--text-muted)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>
-          保存仅执行编辑框内的 SQL。原始 CREATE 定义用于核对；修改已有对象请显式使用本引擎支持的 ALTER 或 CREATE OR REPLACE。软件不会自动删除原对象，也不会改写 DEFINER 等权限子句。
+          保存会按当前数据库的语法修改已有对象，并保留定义中的 DEFINER 等权限子句；若引擎需要重建且新定义失败，软件会尝试恢复编辑前的定义。
         </div>
       )}
       <div className="object-editor__cm" ref={cmWrapRef}>

@@ -27,6 +27,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    // Mermaid/ELK/Cytoscape 等可视化库本身体积较大，保持独立分包并提高提示阈值。
+    chunkSizeWarningLimit: 2000,
     rollupOptions: {
       output: {
         // Tauri API 同时被静态和动态引用；统一为公共包，避免落入业务包后重复分包警告。

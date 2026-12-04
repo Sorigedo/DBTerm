@@ -8705,7 +8705,8 @@ pub async fn db_drop_routine(
             let qualified = if schema.is_empty() { q_mysql(&name) }
                             else { format!("{}.{}", q_mysql(&schema), q_mysql(&name)) };
             let sql = tag_sql(&format!("DROP {kind} IF EXISTS {qualified}"));
-            sqlx::query(&sql).execute(&mut conn).await
+            use sqlx::Executor;
+            (&mut conn).execute(sqlx::raw_sql(&sql)).await
                 .map_err(|e| format!("删除 {kind} 失败: {e}"))?;
             Ok(())
         }

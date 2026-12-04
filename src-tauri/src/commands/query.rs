@@ -3008,6 +3008,8 @@ mod tests {
         assert!(needs_text_protocol("DROP PREPARE stmt"));
         assert!(needs_text_protocol("/* app comment */ PREPARE stmt FROM 'SELECT 1'"));
         assert!(needs_text_protocol("SET @sql = 'SELECT 1'; PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt"));
+        assert!(needs_text_protocol("DROP PROCEDURE IF EXISTS `db`.`p`"));
+        assert!(needs_text_protocol("DROP FUNCTION IF EXISTS `db`.`f`"));
     }
 
     #[test]

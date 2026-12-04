@@ -7805,11 +7805,16 @@ body.column-dragging .result-th:hover { background: var(--surface); }
 
 /* 行号栏：不显示序号，只留窄间隔（Navicat 风格） */
 .result-th--rownum, .result-td--rownum {
+  position: sticky;
+  left: 0;
   min-width: 6px; width: 6px; max-width: 6px;
   padding-left: 0; padding-right: 0;
   text-align: center;
   overflow: hidden;
+  background: var(--surface-2);
 }
+.result-th--rownum { z-index: 7; }
+.result-td--rownum { z-index: 2; }
 .result-tr:nth-child(even) { background: transparent; }
 .result-tr:hover { background: var(--surface-hover); }
 .result-virtual-spacer td {
@@ -10675,6 +10680,7 @@ body.resizing {
   transition: width 0.15s;
 }
 .sb-filter__input:focus { border-color: var(--accent); }
+.sb-filter .sb-toolbar__btn { flex-shrink: 0; }
 
 /* 状态消息 */
 .sb-msg {
@@ -10742,6 +10748,7 @@ body.resizing {
   padding: 6px;
   overflow-x: auto; overflow-y: hidden;
 }
+.sb-grid--sparse { grid-auto-columns: max-content; }
 .sb-card {
   display: flex; align-items: center; gap: 6px;
   padding: 3px 8px; height: 26px;
@@ -10764,6 +10771,7 @@ body.resizing {
   font-size: 12.5px; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.sb-grid--sparse .sb-card__name { overflow: visible; text-overflow: clip; }
 .sb-card__size {
   margin-left: auto; flex-shrink: 0;
   font-size: 11px; color: var(--text-muted);

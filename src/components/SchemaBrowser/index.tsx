@@ -254,7 +254,21 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   const filterRef = useRef<HTMLInputElement>(null)
   // 网格视图为列优先布局（纯横向滚动）：滚轮驱动横向滚动条，统一规则（见 utils/wheelScroll）
   const gridRef   = useRef<HTMLDivElement>(null)
+  const [gridVisibleCapacity, setGridVisibleCapacity] = useState(0)
   useWheelScroll(gridRef, { horizontalOnly: true }, [viewMode, loading, error])
+  useEffect(() => {
+    if (viewMode !== 'grid' || !gridRef.current) return
+    const grid = gridRef.current
+    const updateCapacity = () => {
+      const rows = Math.max(1, Math.floor((grid.clientHeight - 12 + 2) / 28))
+      const cols = Math.max(1, Math.floor((grid.clientWidth - 12 + 6) / 226))
+      setGridVisibleCapacity(rows * cols)
+    }
+    updateCapacity()
+    const observer = new ResizeObserver(updateCapacity)
+    observer.observe(grid)
+    return () => observer.disconnect()
+  }, [viewMode, loading, error])
 
   useEffect(() => {
     closeDetail()
@@ -1169,6 +1183,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
               />
               <button className="sb-toolbar__btn sb-toolbar__btn--icon" aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!filter || !sorted.length} onMouseDown={e => e.preventDefault()} onClick={() => moveSearchMatch(-1)}><ChevronUp size={13} /></button>
               <button className="sb-toolbar__btn sb-toolbar__btn--icon" aria-label="下一个匹配" title="下一个（Enter）" disabled={!filter || !sorted.length} onMouseDown={e => e.preventDefault()} onClick={() => moveSearchMatch(1)}><ChevronDown size={13} /></button>
+              <button className="sb-toolbar__btn sb-toolbar__btn--icon" aria-label="关闭搜索并清除筛选" title="关闭搜索" onMouseDown={e => e.preventDefault()} onClick={() => { setFilter(''); setSearchOpen(false) }}><X size={13} /></button>
             </div>
           ) : (
             <button className="sb-toolbar__btn sb-toolbar__btn--icon" data-tip="搜索" data-shortcut={sc('dbTreeSearch')}
@@ -1233,7 +1248,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
 
       {/* 网格视图（Navicat 风格缩略图） */}
       {!loading && !error && viewMode === 'grid' && (
-        <div className="sb-grid" ref={gridRef} tabIndex={0} onKeyDown={moveFocus}>
+        <div className={`sb-grid${sorted.length <= gridVisibleCapacity ? ' sb-grid--sparse' : ''}`} ref={gridRef} tabIndex={0} onKeyDown={moveFocus}>
           {sorted.map(t => (
             <button key={t.name}
               className={`sb-card${selected.has(t.name) ? ' sel' : ''}`}

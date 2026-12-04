@@ -840,6 +840,7 @@ impl OracleTxPool {
         Self(std::sync::Mutex::new(std::collections::HashMap::new()))
     }
 
+    #[allow(dead_code)]
     pub fn remove(&self, conn_id: &str) {
         if let Ok(mut guard) = self.0.lock() { guard.remove(conn_id); }
     }

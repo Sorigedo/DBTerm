@@ -1143,8 +1143,8 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     const t = e.target as HTMLElement
     if (t.closest('input, button')) return        // 编辑中/按钮不拦
     tableWrapRef.current?.focus();setSelectedColumns([])
+    e.preventDefault()                              // 包括 Shift 扩选，避免浏览器原生文字范围残留
     if (e.shiftKey && cellSel) { setCellSel({ a: cellSel.a, f: { ri, ci } }); setActiveCell({ ri, ci }); return }
-    e.preventDefault()                              // 阻止浏览器原生文字选区
     cellDragRef.current = true
     setCellSel({ a: { ri, ci }, f: { ri, ci } })
     setActiveCell({ ri, ci })
@@ -1552,6 +1552,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 
         {/* Table area */}
         <div className="tb-table-wrap" ref={tableWrapRef} tabIndex={0}
+          onMouseDown={e => { if (e.target === e.currentTarget) { setCellSel(null); setActiveCell(null); setSelectedColumns([]) } }}
           aria-label="数据网格：点击选格，Shift 点击扩选，粘贴后保存修改"
           onCopy={e=>{
             if(!active||(e.target as HTMLElement).closest('input,textarea,[contenteditable]'))return
@@ -2246,7 +2247,12 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
         }
         .tb-th-resizer:hover { background: var(--accent); opacity: 0.5; }
         /* 行首窄边：用于整行选择（点击/拖拽），不显示行号 */
-        .tb-th--rownum, .tb-td--rownum { width: 12px; min-width: 12px; max-width: 12px; padding: 0; }
+        .tb-th--rownum, .tb-td--rownum {
+          position: sticky; left: 0; width: 12px; min-width: 12px; max-width: 12px; padding: 0;
+          background: var(--surface-2);
+        }
+        .tb-th--rownum { z-index: 7; }
+        .tb-td--rownum { z-index: 2; }
         .tb-td--gutter { cursor: pointer; background: var(--surface-2); }
         .tb-td--gutter:hover { background: var(--surface-hover); }
         .tb-tr--selected .tb-td--gutter { background: var(--accent); }

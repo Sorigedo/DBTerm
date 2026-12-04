@@ -146,5 +146,5 @@ export async function openEditObject(p: {
   }
   const tabId = wid(`${connectionId}-objedit-edit-${objType}-${schema}-${name}`)
   useObjectDraftStore.getState().setDraft(tabId, { schema, objType, name, ddl, mode: 'edit' })
-  useAppStore.getState().openTab({ id: tabId, connectionId, title: `编辑${OBJ_LABEL[objType]} - ${name}`, type: 'object-editor' })
+  useAppStore.getState().openTab({ id: tabId, connectionId, title: `${name} - 编辑${OBJ_LABEL[objType]}`, type: 'object-editor' })
 }

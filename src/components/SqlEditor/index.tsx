@@ -1528,7 +1528,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       runTokenRef.current = null
       setRunToken(null)
       cancelRequestedRef.current = false
-      setQueryLimit(dbQueryLimit)
       if (hasScriptTxControl && !txMode) setTxMode(executeInTx)
       return
       } finally {
@@ -1624,7 +1623,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       runTokenRef.current = null
       setRunToken(null)
       cancelRequestedRef.current = false
-      setQueryLimit(dbQueryLimit)
     }
     } finally { executionBusyRef.current = false }
   // eslint-disable-next-line react-hooks/exhaustive-deps
