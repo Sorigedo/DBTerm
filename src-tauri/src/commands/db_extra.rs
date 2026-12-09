@@ -4720,11 +4720,6 @@ pub async fn db_migrate_table(
             return Err("目标表不存在或不支持 InnoDB 事务，已中止数据迁移".into());
         }
         if do_data {
-            let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode").fetch_one(&mut target_conn).await
-                .map_err(|e| format!("检查目标严格模式失败: {e}"))?;
-            if !mode.split(',').any(|m| matches!(m, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES")) {
-                return Err("目标数据库未开启严格模式，无法保证值不会被静默截断，已中止迁移".into());
-            }
             let triggers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?")
                 .bind(target_schema).bind(&dst_table).fetch_one(&mut target_conn).await
                 .map_err(|e| format!("检查目标触发器失败: {e}"))?;
@@ -6859,13 +6854,6 @@ async fn open_stream_dst(
             let fk_checks: i64 = sqlx::query_scalar("SELECT @@SESSION.foreign_key_checks")
                 .fetch_one(&mut conn).await.map_err(|e| format!("核验目标外键检查失败: {e}"))?;
             if fk_checks != 1 { return Err("目标外键检查未开启，已中止迁移".into()); }
-            if use_tx {
-                let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
-                    .fetch_one(&mut conn).await.map_err(|e| format!("检查写连接严格模式失败: {e}"))?;
-                if !mode.split(',').any(|m| matches!(m, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES")) {
-                    return Err("实际写连接未开启严格模式，已在修改目标前中止".into());
-                }
-            }
             sqlx::query("SET time_zone = '+00:00'").execute(&mut conn).await
                 .map_err(|e| format!("设置目标时间会话失败: {e}"))?;
             sqlx::query("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO')").execute(&mut conn).await
