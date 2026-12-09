@@ -36,112 +36,130 @@ pub(super) async fn mysql_delete_rows(
         .begin()
         .await
         .map_err(|e| format!("开启删除事务失败: {e}"))?;
-    super::super::query::mysql_require_atomic_table(&mut *tx, schema, table).await?;
-    // 整批读取一次列类型，避免按行、按列重复访问远程元数据。
-    let column_types: Vec<(String, String)> = sqlx::query_as(
-        "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
-    )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    let column_types: std::collections::HashMap<_, _> = column_types.into_iter().collect();
-    for column in &baseline.columns {
-        let typ = column_types.get(column).ok_or_else(|| format!("无法读取列 {column} 的类型，删除未提交"))?;
-        if matches!(typ.as_str(), "enum" | "set") {
-            return Err("ENUM/SET 显示不能恢复准确序号基线，删除未提交".into());
-        }
+    // 非事务表也允许删除；引擎信息只用于准确描述失败后的结果。
+    sqlx::query(&format!("SELECT * FROM {target} LIMIT 0"))
+        .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+    let engine: Option<String> = sqlx::query_scalar(
+        "SELECT CAST(ENGINE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
+    ).bind(schema).bind(table).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+    let transactional = engine.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"));
+    if transactional {
+        super::super::query::mysql_require_atomic_table(&mut *tx, schema, table).await?;
     }
-    let mut total: u64 = 0;
-    for (row_index, pk_values) in pk_values_list.iter().enumerate() {
-        let lookup = format!(
-            "SELECT {} FROM {target} WHERE {where_clause} LIMIT 2 FOR UPDATE",
-            baseline
-                .columns
-                .iter()
-                .map(|n| q_mysql(n))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let mut query = sqlx::query(&lookup);
-        for value in pk_values {
-            query = query.bind(value.as_deref());
-        }
-        let found = query
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| format!("删除并发校验失败，未提交: {e}"))?;
-        if found.len() != 1 {
-            tx.rollback().await.map_err(|e| e.to_string())?;
-            return Err("目标行已消失或定位不唯一，整批删除已回滚".into());
-        }
-        for (i, expected) in baseline.rows[row_index].iter().enumerate() {
-            use sqlx::{Column, Row, TypeInfo};
-            let raw = found[0].try_get_raw(i).map_err(|e| e.to_string())?;
-            let typ = found[0].columns()[i]
-                .type_info()
-                .name()
-                .to_ascii_uppercase();
-            if typ.contains("BLOB")
-                || typ.contains("BINARY")
-                || typ == "BIT"
-                || typ.contains("FLOAT")
-                || typ.contains("DOUBLE")
-                || typ == "NUMERIC"
-            {
-                return Err("该类型无法精确恢复删除基线，事务未提交；请使用显式 SQL".into());
+    let rollback_status = if transactional { "整批已回滚" } else { "删除已停止" };
+    let result: Result<u64, String> = async {
+        // 整批读取一次列类型，避免按行、按列重复访问远程元数据。
+        let column_types: Vec<(String, String)> = sqlx::query_as(
+            "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let column_types: std::collections::HashMap<_, _> = column_types.into_iter().collect();
+        for column in &baseline.columns {
+            let typ = column_types.get(column).ok_or_else(|| format!("无法读取列 {column} 的类型，删除已停止"))?;
+            if matches!(typ.as_str(), "enum" | "set") {
+                return Err("ENUM/SET 显示不能恢复准确序号基线，删除已停止".into());
             }
-            if expected.is_none() {
-                use sqlx::Decode;
-                if !matches!(<&[u8] as Decode<sqlx::MySql>>::decode(raw),Err(e) if e.is::<sqlx::error::UnexpectedNullError>())
+        }
+        let mut total: u64 = 0;
+        for (row_index, pk_values) in pk_values_list.iter().enumerate() {
+            let lookup = format!(
+                "SELECT {} FROM {target} WHERE {where_clause} LIMIT 2 FOR UPDATE",
+                baseline
+                    .columns
+                    .iter()
+                    .map(|n| q_mysql(n))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let mut query = sqlx::query(&lookup);
+            for value in pk_values {
+                query = query.bind(value.as_deref());
+            }
+            let found = query
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| format!("删除并发校验失败，删除已停止: {e}"))?;
+            if found.len() != 1 {
+                tx.rollback().await.map_err(|e| e.to_string())?;
+                return Err(format!("目标行已消失或定位不唯一，{rollback_status}"));
+            }
+            for (i, expected) in baseline.rows[row_index].iter().enumerate() {
+                use sqlx::{Column, Row, TypeInfo};
+                let raw = found[0].try_get_raw(i).map_err(|e| e.to_string())?;
+                let typ = found[0].columns()[i]
+                    .type_info()
+                    .name()
+                    .to_ascii_uppercase();
+                if typ.contains("BLOB")
+                    || typ.contains("BINARY")
+                    || typ == "BIT"
+                    || typ.contains("FLOAT")
+                    || typ.contains("DOUBLE")
+                    || typ == "NUMERIC"
                 {
-                    return Err("原值NULL与实际值不符，删除未提交".into());
+                    return Err("该类型无法精确恢复删除基线，删除已停止；请使用显式 SQL".into());
+                }
+                if expected.is_none() {
+                    use sqlx::Decode;
+                    if !matches!(<&[u8] as Decode<sqlx::MySql>>::decode(raw),Err(e) if e.is::<sqlx::error::UnexpectedNullError>())
+                    {
+                        return Err("原值NULL与实际值不符，删除已停止".into());
+                    }
+                }
+                if super::super::query::mysql_cell(&found[0], i) != *expected {
+                    tx.rollback().await.map_err(|e| e.to_string())?;
+                    return Err(format!("记录已被其他会话修改，{rollback_status}，请刷新后确认"));
                 }
             }
-            if super::super::query::mysql_cell(&found[0], i) != *expected {
-                tx.rollback().await.map_err(|e| e.to_string())?;
-                return Err("记录已被其他会话修改，整批删除已回滚，请刷新后确认".into());
+            let mut q = sqlx::query(&sql);
+            for val in pk_values {
+                q = q.bind(val.as_deref());
             }
-        }
-        let mut q = sqlx::query(&sql);
-        for val in pk_values {
-            q = q.bind(val.as_deref());
-        }
-        match q.execute(&mut *tx).await {
-            Ok(res) => {
-                if res.rows_affected() != 1 {
+            match q.execute(&mut *tx).await {
+                Ok(res) => {
+                    if res.rows_affected() != 1 {
+                        tx.rollback()
+                            .await
+                            .map_err(|e| format!("删除定位匹配多行，回滚未确认: {e}"))?;
+                        return Err(format!("删除定位匹配多行，{rollback_status}，请使用唯一键定位"));
+                    }
+                    total += res.rows_affected();
+                }
+                Err(e) => {
                     tx.rollback()
                         .await
-                        .map_err(|e| format!("删除定位匹配多行，回滚未确认: {e}"))?;
-                    return Err("删除定位匹配多行，整批已回滚，请使用唯一键定位".into());
+                        .map_err(|r| format!("删除失败: {e}；回滚未确认: {r}"))?;
+                    return Err(format!("删除失败，{rollback_status}: {e}"));
                 }
-                total += res.rows_affected();
             }
-            Err(e) => {
+            let warning_row = sqlx::Executor::fetch_one(&mut *tx, "SHOW COUNT(*) WARNINGS")
+                .await
+                .map_err(|e| format!("核验删除警告失败，删除已停止: {e}"))?;
+            let warnings: u64 = warning_row
+                .try_get(0)
+                .map_err(|e| format!("解析删除警告失败，删除已停止: {e}"))?;
+            if warnings > 0 {
                 tx.rollback()
                     .await
-                    .map_err(|r| format!("删除失败: {e}；回滚未确认: {r}"))?;
-                return Err(format!("删除失败，整批已回滚: {e}"));
+                    .map_err(|e| format!("删除条件出现转换警告，回滚未确认: {e}"))?;
+                return Err(format!("删除条件出现数据库警告，{rollback_status}，请核对删除条件"));
             }
         }
-        let warning_row = sqlx::Executor::fetch_one(&mut *tx, "SHOW COUNT(*) WARNINGS")
+        tx.commit()
             .await
-            .map_err(|e| format!("核验删除警告失败，事务未提交: {e}"))?;
-        let warnings: u64 = warning_row
-            .try_get(0)
-            .map_err(|e| format!("解析删除警告失败，事务未提交: {e}"))?;
-        if warnings > 0 {
-            tx.rollback()
-                .await
-                .map_err(|e| format!("删除条件出现转换警告，回滚未确认: {e}"))?;
-            return Err("删除条件出现数据库警告，整批已回滚以防隐式转换误删".into());
+            .map_err(|e| format!("删除提交未获确认，结果未知，请核对目标，禁止自动重试: {e}"))?;
+        Ok(total)
+    }.await;
+    result.map_err(|error| {
+        if transactional { error } else {
+            format!("{}；当前表不支持事务回滚，可能已有部分数据被删除，请刷新核对，勿直接重试",
+                error)
         }
-    }
-    tx.commit()
-        .await
-        .map_err(|e| format!("删除提交未获确认，结果未知，请核对目标，禁止自动重试: {e}"))?;
-    Ok(total)
+    })
 }
 pub(super) async fn pg_delete_rows(
     config: &ConnConfig,

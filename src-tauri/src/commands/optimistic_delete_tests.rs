@@ -1,6 +1,36 @@
 use super::*;
 #[tokio::test]
 #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
+async fn mysql_myisam_delete_succeeds_and_failure_does_not_claim_rollback() {
+    let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
+    let cfg: ConnConfig = serde_json::from_value(serde_json::json!({"id":"myisam-delete","name":"delete","type":"mysql","host":"127.0.0.1","port":port,"username":"root","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
+    let (mut conn, _) = mysql_connect(&cfg, None).await.unwrap();
+    let db = format!("dbterm_myisam_delete_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!("CREATE DATABASE `{db}`; CREATE TABLE `{db}`.t(id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=MyISAM; INSERT INTO `{db}`.t VALUES(1,'a'),(2,'b'),(3,'new')"))
+        .execute(&mut conn).await.unwrap();
+    let keys = vec!["id".into()];
+    let success = optimistic_delete::mysql_delete_rows(&cfg, None, &db, "t", &keys,
+        &[vec![Some("1".into())]], &DeleteBaseline {
+            columns: vec!["id".into(), "v".into()],
+            rows: vec![vec![Some("1".into()), Some("a".into())]],
+        }).await;
+    let failure = optimistic_delete::mysql_delete_rows(&cfg, None, &db, "t", &keys,
+        &[vec![Some("2".into())], vec![Some("3".into())]], &DeleteBaseline {
+            columns: vec!["id".into(), "v".into()],
+            rows: vec![vec![Some("2".into()), Some("b".into())], vec![Some("3".into()), Some("old".into())]],
+        }).await;
+    let remaining: Vec<i32> = sqlx::query_scalar(&format!("SELECT id FROM `{db}`.t ORDER BY id"))
+        .fetch_all(&mut conn).await.unwrap();
+    sqlx::query(&format!("DROP DATABASE `{db}`")).execute(&mut conn).await.unwrap();
+    assert_eq!(success.unwrap(), 1);
+    let message = failure.unwrap_err();
+    assert!(!message.contains("已回滚"), "{message}");
+    assert!(message.contains("不支持事务回滚"), "{message}");
+    assert_eq!(remaining, vec![3]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
 async fn mysql_wide_batch_delete_reads_column_metadata_once() {
     let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
     let cfg: ConnConfig = serde_json::from_value(serde_json::json!({"id":"delete-perf","name":"delete-perf","type":"mysql","host":"127.0.0.1","port":port,"username":"root","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
