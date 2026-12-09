@@ -10,12 +10,11 @@ on:
         description: '本次发布说明，会追加到 Release 正文顶部'
         required: false
         default: |
-          ## DBTerm v0.2.4
+          ## DBTerm v0.2.6
 
-          - 优化资源管理与运行性能，提升使用流畅度。
-          - 完善数据库与终端的操作体验。
-          - 改进版本更新与数据导入导出体验。
-          - 调整部分界面细节，修复已知问题。
+          - 修复表结构编辑中索引、外键、触发器和字段属性无法正确保存的问题。
+          - 完善 SQL Server、PostgreSQL 及兼容数据库的字段与主键修改。
+          - 改进索引定义保留、触发器字符集校验和编辑失败恢复。
 
 permissions:
   contents: write
@@ -99,7 +98,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Test
-        run: npm test -- --runInBand
+        run: npm test
 
       - name: Rust test suite
         if: matrix.label == 'macOS Apple Silicon'
@@ -244,10 +243,9 @@ jobs:
             cat > release-notes.md <<'NOTES'
           ## DBTerm v${{ steps.app-version.outputs.version }}
 
-          - 优化资源管理与运行性能，提升使用流畅度。
-          - 完善数据库与终端的操作体验。
-          - 改进版本更新与数据导入导出体验。
-          - 调整部分界面细节，修复已知问题。
+          - 修复表结构编辑中索引、外键、触发器和字段属性无法正确保存的问题。
+          - 完善 SQL Server、PostgreSQL 及兼容数据库的字段与主键修改。
+          - 改进索引定义保留、触发器字符集校验和编辑失败恢复。
           NOTES
           fi
 

@@ -29,3 +29,11 @@ test('does not treat key-like text, commas, or nested expressions as separate DD
 )`
   assert.deepEqual(mysqlDdlIndexOrder(ddl), ['real'])
 })
+
+test('reads prefix key parts and quoted index options from compact DDL', async () => {
+  const { mysqlDdlIndexDefinition } = await import('./mysqlDdlIndexOrder.ts')
+  assert.deepEqual(mysqlDdlIndexDefinition("CREATE TABLE `t` (`a` varchar(255), KEY `idx``a` (`a`(20) DESC) USING BTREE COMMENT 'x,y USING HASH')", 'idx`a'), {
+    parts: [{ sql: '`a`(20) DESC', column: 'a' }], suffix: "COMMENT 'x,y USING HASH'",
+  })
+  assert.equal(mysqlDdlIndexDefinition('CREATE TABLE t (a int)', 'absent'), null)
+})

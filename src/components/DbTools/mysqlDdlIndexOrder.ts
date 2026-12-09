@@ -1,4 +1,4 @@
-function tableDefinitionClauses(ddl: string): string[] {
+export function tableDefinitionClauses(ddl: string): string[] {
   const open = ddl.indexOf('(')
   if (open < 0) return []
 
@@ -49,4 +49,36 @@ export function mysqlDdlIndexOrder(ddl: string): string[] {
     if (match) order.push(unquoteIdentifier(match[1]))
   }
   return order
+}
+
+/** Read key parts from the original DDL, preserving prefixes, expressions and order. */
+export function mysqlDdlIndexDefinition(ddl: string, name: string): { parts: { sql: string; column: string | null }[]; suffix: string } | null {
+  for (const clause of tableDefinitionClauses(ddl)) {
+    const match = clause.match(/^(?:(?:UNIQUE|FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\s+(`(?:``|[^`])+`|[^\s(]+)\s*/i)
+    if (!match || unquoteIdentifier(match[1]).toLowerCase() !== name.toLowerCase()) continue
+    const start = match[0].length
+    if (clause[start] !== '(') return null
+    let depth = 0, quote = ''
+    for (let i = start; i < clause.length; i++) {
+      const ch = clause[i]
+      if (quote) {
+        if (ch === '\\' && quote !== '`') i++
+        else if (ch === quote) {
+          if (clause[i + 1] === quote) i++
+          else quote = ''
+        }
+      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch
+      else if (ch === '(') depth++
+      else if (ch === ')' && --depth === 0) {
+        const raw = clause.slice(start + 1, i)
+        const parts = tableDefinitionClauses(`CREATE TABLE t (${raw})`).map(sql => {
+          const field = sql.match(/^(`(?:``|[^`])+`|[\w$]+)(?:\s*\(\d+\))?(?:\s+(?:ASC|DESC))?$/i)
+          return { sql, column: field ? unquoteIdentifier(field[1]) : null }
+        })
+        return { parts, suffix: clause.slice(i + 1).trim().replace(/^USING\s+(?:BTREE|HASH)\b\s*/i, '') }
+      }
+    }
+    return null
+  }
+  return null
 }

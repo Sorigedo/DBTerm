@@ -751,6 +751,146 @@ fn selected_pg_search_path(config: &ConnConfig) -> Result<Option<String>, String
     Ok(Some(q_dq(schema)))
 }
 
+/// SHOW CREATE TRIGGER records these values as part of the trigger definition.
+/// Apply them only to a detached creation session so pooled queries stay intact.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MysqlStatementContext {
+    sql_mode: String,
+    character_set_client: String,
+    collation_connection: String,
+}
+
+fn mysql_context_settings(context: &MysqlStatementContext) -> [(&'static str, &str); 3] {
+    [
+        ("SET SESSION sql_mode = ?", &context.sql_mode),
+        ("SET SESSION character_set_client = ?", &context.character_set_client),
+        ("SET SESSION collation_connection = ?", &context.collation_connection),
+    ]
+}
+
+/// Read just the CREATE header; the body may use mode-specific string syntax.
+/// Keep quoted account names opaque and never rebuild the original SQL.
+fn mysql_header_token<'a>(sql: &mut &'a str, no_backslash_escapes: bool) -> Option<&'a str> {
+    loop {
+        *sql = sql.trim_start();
+        if sql.starts_with("/*!") || sql.starts_with("/*M!") { return None; }
+        if sql.starts_with("/*") {
+            *sql = &sql[sql.find("*/")? + 2..];
+        } else if sql.starts_with("--") || sql.starts_with('#') {
+            *sql = &sql[sql.find('\n')? + 1..];
+        } else { break; }
+    }
+    let bytes = sql.as_bytes();
+    let first = *bytes.first()?;
+    let mut end = 1;
+    if matches!(first, b'\'' | b'"' | b'`') {
+        loop {
+            let current = *bytes.get(end)?;
+            end += 1;
+            if current == b'\\' && first != b'`' && !no_backslash_escapes {
+                end += 1;
+            } else if current == first {
+                if bytes.get(end) == Some(&first) { end += 1; } else { break; }
+            }
+        }
+    } else {
+        while bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+            && (first.is_ascii_alphanumeric() || matches!(first, b'_' | b'$')) { end += 1; }
+    }
+    let token = sql.get(..end)?;
+    *sql = &sql[end..];
+    Some(token)
+}
+
+fn encode_mysql_statement(sql: &str, context: &MysqlStatementContext) -> Result<Vec<u8>, String> {
+    let charset = context.character_set_client.to_ascii_lowercase();
+    let cannot_encode = || format!("触发器 SQL 含原客户端字符集 {} 无法无损表示的字符；尚未执行，请调整文字或在 SQL 编辑器中明确转换字符集", context.character_set_client);
+    match charset.as_str() {
+        "utf8mb4" | "binary" => return Ok(sql.as_bytes().to_vec()),
+        "utf8" | "utf8mb3" => {
+            if sql.chars().any(|ch| ch as u32 > 0xffff) {
+                return Err("触发器 SQL 包含当前字符集无法表示的字符，需要 utf8mb4；尚未执行".into());
+            }
+            return Ok(sql.as_bytes().to_vec());
+        }
+        "ascii" => return if sql.is_ascii() { Ok(sql.as_bytes().to_vec()) } else { Err(cannot_encode()) },
+        // ISO-8859-9 differs from the WHATWG "latin5" alias (Windows-1254)
+        // in the C1 range, so preserve its exact MySQL single-byte mapping.
+        "latin5" => return sql.chars().map(|ch| match ch {
+            'Ğ' => Ok(0xd0), 'İ' => Ok(0xdd), 'Ş' => Ok(0xde),
+            'ğ' => Ok(0xf0), 'ı' => Ok(0xfd), 'ş' => Ok(0xfe),
+            'Ð' | 'Ý' | 'Þ' | 'ð' | 'ý' | 'þ' => Err(cannot_encode()),
+            ch if ch as u32 <= 0xff => Ok(ch as u8),
+            _ => Err(cannot_encode()),
+        }).collect(),
+        _ => {}
+    }
+    // MySQL latin1 uses Windows-1252, not ISO-8859-1. Explicit mappings avoid
+    // WHATWG aliases silently selecting an incompatible MySQL character set.
+    let encoding = match charset.as_str() {
+        "latin1" => Some(encoding_rs::WINDOWS_1252),
+        "gbk" => Some(encoding_rs::GBK),
+        "gb18030" => Some(encoding_rs::GB18030),
+        "big5" => Some(encoding_rs::BIG5),
+        "sjis" | "cp932" => Some(encoding_rs::SHIFT_JIS),
+        "ujis" => Some(encoding_rs::EUC_JP),
+        "euckr" => Some(encoding_rs::EUC_KR),
+        "cp1250" => Some(encoding_rs::WINDOWS_1250),
+        "cp1251" => Some(encoding_rs::WINDOWS_1251),
+        "cp1256" => Some(encoding_rs::WINDOWS_1256),
+        "cp1257" => Some(encoding_rs::WINDOWS_1257),
+        "latin2" => Some(encoding_rs::ISO_8859_2),
+        "latin7" => Some(encoding_rs::ISO_8859_13),
+        "koi8r" => Some(encoding_rs::KOI8_R),
+        "koi8u" => Some(encoding_rs::KOI8_U),
+        "ucs2" | "utf16" | "utf16le" | "utf32" => return Err(format!("字符集 {} 不能用作 MySQL 客户端字符集；尚未执行", context.character_set_client)),
+        _ => None,
+    };
+    let Some(encoding) = encoding else {
+        return if sql.is_ascii() { Ok(sql.as_bytes().to_vec()) }
+            else { Err(format!("暂不支持原客户端字符集 {} 的非 ASCII 编码；尚未执行", context.character_set_client)) };
+    };
+    let (encoded, _, errors) = encoding.encode(sql);
+    let (decoded, decode_errors) = encoding.decode_without_bom_handling(&encoded);
+    if errors || decode_errors || decoded != sql { return Err(cannot_encode()); }
+    Ok(encoded.into_owned())
+}
+
+fn validate_mysql_statement_context(kind: &ConnType, sql: &str, context: &MysqlStatementContext) -> Result<(), String> {
+    if !matches!(kind, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase) {
+        return Err("触发器会话上下文仅支持 MySQL 兼容数据库".into());
+    }
+    for name in [&context.character_set_client, &context.collation_connection] {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err("触发器字符集或排序规则名称无效".into());
+        }
+    }
+    encode_mysql_statement(sql, context)?;
+    let no_backslash = context.sql_mode.split(',').any(|mode| mode.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"));
+    let mut remaining = sql;
+    let mut next = || mysql_header_token(&mut remaining, no_backslash);
+    let valid = (|| {
+        if !next()?.eq_ignore_ascii_case("CREATE") { return None; }
+        let mut token = next()?;
+        if token.eq_ignore_ascii_case("DEFINER") {
+            if next()? != "=" { return None; }
+            let account = next()?;
+            token = next()?;
+            if account.eq_ignore_ascii_case("CURRENT_USER") && token == "(" {
+                if next()? != ")" { return None; }
+                token = next()?;
+            } else if token == "@" {
+                let _host = next()?;
+                token = next()?;
+            }
+        }
+        token.eq_ignore_ascii_case("TRIGGER").then_some(())
+    })().is_some();
+    if !valid { return Err("会话上下文仅可用于 CREATE TRIGGER 语句".into()); }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn execute_query(
     id: String,
@@ -758,6 +898,8 @@ pub async fn execute_query(
     database: Option<String>,   // 查询页选中的 schema/库：按引擎应用，保留 PG/Oracle 物理服务
     row_limit: Option<u64>,     // 前端行数上限（None = 全量，Some(n) = 追加 LIMIT n）
     cancel_token: Option<String>, // 查询取消令牌：独立 IPC 参数，不写入 SQL 文本
+    mysql_context: Option<MysqlStatementContext>,
+    mysql_context_validate_only: Option<bool>,
     storage: State<'_, StorageState>,
     duck_pool: State<'_, DuckPool>,
     registry: State<'_, DriverRegistry>,
@@ -771,7 +913,24 @@ pub async fn execute_query(
     if config.read_only == Some(true) && !is_read_only_safe_stmt(&sql, &config.conn_type) {
         return Err("该连接为只读模式，已拒绝写操作".to_string());
     }
+    if let Some(context) = mysql_context.as_ref() {
+        validate_mysql_statement_context(&config.conn_type, &sql, context)?;
+    }
     let selected_schema = apply_selected_query_target(&mut config, database.as_deref())?;
+
+    if mysql_context_validate_only == Some(true) {
+        if mysql_context.is_none() { return Err("触发器编码预检必须提供完整会话上下文".into()); }
+        return Ok(QueryResult { columns: vec![], rows: vec![], rows_affected: 0,
+            execution_time_ms: 0, truncated: false, is_select: false });
+    }
+
+    if let Some(context) = mysql_context {
+        drop(storage);
+        let pool = mysql_pool(&config, password.as_deref()).await?;
+        let conn = pool.acquire().await.map_err(|e| format!("获取连接失败: {e}"))?.detach();
+        return mysql_admin_query(conn, None, tag_sql(&sql), config.database.clone(), cancel_token,
+            config.id.clone(), Instant::now(), Some(context)).await;
+    }
 
     let (effective_sql, limit_applied) = apply_query_row_limit(&sql, row_limit, &config.conn_type);
     if config.conn_type == ConnType::SqlServer {
@@ -2321,6 +2480,173 @@ fn has_mysql_user_variable(sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn trigger_context() -> super::MysqlStatementContext {
+        serde_json::from_value(serde_json::json!({
+            "sqlMode": "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
+            "characterSetClient": "utf8mb4",
+            "collationConnection": "utf8mb4_unicode_ci"
+        })).unwrap()
+    }
+
+    #[test]
+    fn mysql_trigger_context_rejects_other_engines_and_non_trigger_statements() {
+        use crate::models::ConnType;
+        let context = trigger_context();
+        let trigger = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @seen = 1";
+        for kind in [ConnType::Mysql, ConnType::Mariadb, ConnType::Tidb, ConnType::OceanBase] {
+            assert!(super::validate_mysql_statement_context(&kind, trigger, &context).is_ok());
+        }
+        assert!(super::validate_mysql_statement_context(&ConnType::Postgres, trigger, &context).is_err());
+        for sql in ["SELECT 'CREATE TRIGGER'", "CREATE TABLE trigger_data(id int)", "DROP TRIGGER audit", "CREATE DEFINER = 'TRIGGER'@'localhost' VIEW v AS SELECT 1", "SET @x = 1; CREATE TRIGGER audit"] {
+            assert!(super::validate_mysql_statement_context(&ConnType::Mysql, sql, &context).is_err(), "accepted {sql}");
+        }
+        assert!(!super::is_read_only_safe_stmt(trigger, &ConnType::Mysql));
+    }
+
+    #[test]
+    fn mysql_trigger_context_preserves_definer_body_and_user_variables() {
+        let context = trigger_context();
+        let sql = "/* 原定义 */ CREATE\nDEFINER = `operator`@`localhost`\nTRIGGER `audit` BEFORE INSERT ON `items` FOR EACH ROW BEGIN SET @seen = CONCAT('a;b', NEW.id); SET NEW.value = @seen; END";
+        assert!(super::validate_mysql_statement_context(&crate::models::ConnType::Mysql, sql, &context).is_ok());
+        assert_eq!(super::mysql_admin_statements(sql, true), vec![sql.to_string()]);
+        for definer in ["CURRENT_USER", "CURRENT_USER()", "'user'@'host'", "user@localhost"] {
+            let sql = format!("CREATE DEFINER={definer} TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @x=1");
+            assert!(super::validate_mysql_statement_context(&crate::models::ConnType::Mysql, &sql, &context).is_ok(), "rejected {definer}");
+        }
+    }
+
+    #[test]
+    fn mysql_trigger_context_encodes_original_charset_without_replacement() {
+        use crate::models::ConnType;
+        let mut context = trigger_context();
+        let ascii = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @seen='ASCII'";
+        let bmp = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @seen='中文é'";
+        let supplementary = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @seen='😀'";
+        for charset in ["ascii", "unsupported_charset"] {
+            context.character_set_client = charset.into();
+            assert!(super::validate_mysql_statement_context(&ConnType::Mysql, ascii, &context).is_ok(), "ASCII rejected for {charset}");
+            let error = super::validate_mysql_statement_context(&ConnType::Mysql, bmp, &context).unwrap_err();
+            assert!(error.contains("字符集"), "{error}");
+        }
+        for (charset, text, expected) in [("latin1", "é", vec![0xe9]), ("gbk", "中文", vec![0xd6,0xd0,0xce,0xc4])] {
+            context.character_set_client = charset.into();
+            let sql = format!("CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW BEGIN SET @seen='{text}'; SET @second=1; END;");
+            assert!(super::validate_mysql_statement_context(&ConnType::Mysql, &sql, &context).is_ok());
+            let encoded = super::encode_mysql_statement(&sql, &context).unwrap();
+            assert!(encoded.windows(expected.len()).any(|part| part == expected));
+            assert_eq!(encoded.iter().filter(|&&byte| byte == b';').count(), 3);
+            let encoding = if charset == "latin1" { encoding_rs::WINDOWS_1252 } else { encoding_rs::GBK };
+            let (decoded, errors) = encoding.decode_without_bom_handling(&encoded);
+            assert!(!errors); assert_eq!(decoded, sql);
+            assert!(super::encode_mysql_statement(supplementary, &context).is_err());
+        }
+        for charset in ["utf8", "utf8mb3", "UTF8"] {
+            context.character_set_client = charset.into();
+            assert!(super::validate_mysql_statement_context(&ConnType::Mysql, bmp, &context).is_ok(), "BMP rejected for {charset}");
+            let error = super::validate_mysql_statement_context(&ConnType::Mysql, supplementary, &context).unwrap_err();
+            assert!(error.contains("utf8mb4"), "{error}");
+        }
+        context.character_set_client = "UTF8MB4".into();
+        assert!(super::validate_mysql_statement_context(&ConnType::Mysql, supplementary, &context).is_ok());
+    }
+
+    #[test]
+    fn mysql_trigger_context_common_charset_aliases_are_explicit_and_lossless() {
+        let mut context = trigger_context();
+        for (charset, text) in [
+            ("big5","中文"), ("sjis","日本語"), ("cp932","日本語"), ("ujis","日本語"),
+            ("euckr","한국어"), ("cp1250","český"), ("cp1251","русский"),
+            ("cp1256","عربي"), ("cp1257","ąčę"), ("latin2","český"),
+            ("latin7","ąčę"), ("koi8r","русский"), ("koi8u","українська"),
+        ] {
+            context.character_set_client = charset.into();
+            assert!(super::encode_mysql_statement(text, &context).is_ok(), "{charset}");
+            assert!(super::encode_mysql_statement("😀", &context).is_err(), "{charset}");
+        }
+        context.character_set_client = "latin5".into();
+        assert_eq!(super::encode_mysql_statement("ĞİŞğış\u{0080}", &context).unwrap(), vec![0xd0,0xdd,0xde,0xf0,0xfd,0xfe,0x80]);
+        assert!(super::encode_mysql_statement("Ð", &context).is_err());
+        // EUC-JP-MS has MySQL-specific extensions; do not substitute standard EUC-JP.
+        context.character_set_client = "eucjpms".into();
+        assert_eq!(super::encode_mysql_statement("ASCII", &context).unwrap(), b"ASCII");
+        assert!(super::encode_mysql_statement("日本語", &context).is_err());
+    }
+
+    #[test]
+    fn mysql_trigger_context_binds_sql_mode_and_validates_charset_names() {
+        let mut context = trigger_context();
+        context.sql_mode = "ANSI_QUOTES,'quoted'\\mode".into();
+        let settings = super::mysql_context_settings(&context);
+        assert_eq!(settings[0], ("SET SESSION sql_mode = ?", "ANSI_QUOTES,'quoted'\\mode"));
+        assert_eq!(settings[1], ("SET SESSION character_set_client = ?", "utf8mb4"));
+        assert_eq!(settings[2], ("SET SESSION collation_connection = ?", "utf8mb4_unicode_ci"));
+        let trigger = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW SET @seen=1";
+        assert!(super::validate_mysql_statement_context(&crate::models::ConnType::Mysql, trigger, &context).is_ok());
+        for invalid in ["", "utf8mb4'; DROP TABLE t; --", "utf8 mb4", "utf8mb4\n", "字符集"] {
+            context.character_set_client = invalid.into();
+            assert!(super::validate_mysql_statement_context(&crate::models::ConnType::Mysql, trigger, &context).is_err());
+        }
+        context.character_set_client = "utf8mb4".into();
+        context.collation_connection = "utf8mb4_unicode_ci; SET @x=1".into();
+        assert!(super::validate_mysql_statement_context(&crate::models::ConnType::Mysql, trigger, &context).is_err());
+    }
+
+    #[tokio::test]
+    async fn mysql_trigger_context_encoded_wire_preserves_bytes_and_reads_all_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use sqlx::Connection;
+        async fn write_packet(socket: &mut tokio::net::TcpStream, sequence: u8, payload: &[u8]) {
+            let length = payload.len() as u32;
+            socket.write_all(&[length as u8, (length >> 8) as u8, (length >> 16) as u8, sequence]).await.unwrap();
+            socket.write_all(payload).await.unwrap();
+        }
+        async fn read_packet(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut header = [0;4]; socket.read_exact(&mut header).await.unwrap();
+            let length = header[0] as usize | (header[1] as usize) << 8 | (header[2] as usize) << 16;
+            let mut payload = vec![0;length]; socket.read_exact(&mut payload).await.unwrap(); payload
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut context = trigger_context(); context.character_set_client = "gbk".into();
+        let sql = "CREATE TRIGGER audit BEFORE INSERT ON items FOR EACH ROW BEGIN SET @seen='中文'; SET @value='a;b'; END;";
+        let encoded = super::encode_mysql_statement(sql, &context).unwrap();
+        let expected = encoded.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Disposable protocol peer: no saved database, credentials, or service.
+            let caps: u32 = 1 | 512 | 8192 | 32768 | 65536 | 131072;
+            let mut handshake = b"\x0a8.0.36\x00\x01\x00\x00\x00abcdefgh\x00".to_vec();
+            handshake.extend_from_slice(&(caps as u16).to_le_bytes());
+            handshake.push(45); handshake.extend_from_slice(&2u16.to_le_bytes());
+            handshake.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+            handshake.push(0); handshake.extend_from_slice(&[0;10]);
+            handshake.extend_from_slice(b"ijklmnopqrst\x00");
+            write_packet(&mut socket, 0, &handshake).await;
+            read_packet(&mut socket).await;
+            write_packet(&mut socket, 2, &[0,0,0,2,0,0,0]).await;
+            // SQLx's existing initialization still uses ordinary COM_QUERY.
+            let initialization = read_packet(&mut socket).await;
+            assert_eq!(initialization[0],3); assert!(initialization[1..].starts_with(b"SET "));
+            write_packet(&mut socket, 1, &[0,0,0,2,0,0,0]).await;
+            let received = read_packet(&mut socket).await;
+            assert_eq!(received[0],3); assert_eq!(&received[1..], expected);
+            // MORE_RESULTS forces the driver to consume a second OK before returning.
+            write_packet(&mut socket, 1, &[0,1,0,10,0,0,0]).await;
+            write_packet(&mut socket, 2, &[0,2,0,2,0,0,0]).await;
+            let second = read_packet(&mut socket).await;
+            assert_eq!(&second[1..], b"invalid trigger");
+            write_packet(&mut socket, 1, b"\xff\x28\x04#42000trigger definition rejected").await;
+        });
+        let options = sqlx::mysql::MySqlConnectOptions::new().host("127.0.0.1").port(port)
+            .username("disposable").ssl_mode(sqlx::mysql::MySqlSslMode::Disabled);
+        let mut conn = sqlx::mysql::MySqlConnection::connect_with(&options).await.unwrap();
+        let result = conn.execute_raw_encoded(&encoded).await.unwrap();
+        assert_eq!(result.rows_affected(),3);
+        let error = conn.execute_raw_encoded(b"invalid trigger").await.unwrap_err();
+        assert!(error.to_string().contains("trigger definition rejected"));
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires explicitly disposable DBTERM_TEST_PG_PORT and DBTERM_TEST_PG_DATA_DIR"]
     async fn postgres_ddl_batch_executes_and_rolls_back_as_one_request() {
@@ -3213,6 +3539,23 @@ mod tests {
     }
 }
 
+fn mysql_admin_statements(sql: &str, trigger_context: bool) -> Vec<String> {
+    if trigger_context { return vec![sql.to_string()]; }
+    let script_head = strip_leading_comments(sql).trim_start().to_uppercase();
+    let routine_statement = (script_head.starts_with("CREATE ")
+        || script_head.starts_with("DROP ")
+        || script_head.starts_with("ALTER "))
+        && (script_head.contains(" FUNCTION")
+            || script_head.contains(" PROCEDURE")
+            || script_head.contains(" TRIGGER")
+            || script_head.contains(" EVENT"));
+    if !routine_statement && (has_mysql_user_variable(sql) || has_mysql_user_prepared_stmt_command(sql)) {
+        split_mysql_session_script(sql)
+    } else {
+        vec![sql.to_string()]
+    }
+}
+
 /// Admin commands like CHECK/ANALYZE/OPTIMIZE TABLE require text protocol.
 /// Returns BoxFuture<'static, ...> so its Send-ness is trivially known to the
 /// compiler without HRTB analysis — preventing HRTB errors in callers.
@@ -3224,6 +3567,7 @@ fn mysql_admin_query(
     cancel_token: Option<String>,
     owner_id: String,
     start: Instant,
+    context: Option<MysqlStatementContext>,
 ) -> futures::future::BoxFuture<'static, Result<QueryResult, String>> {
     Box::pin(async move {
         use sqlx::{Column, Executor, Row};
@@ -3236,25 +3580,16 @@ fn mysql_admin_query(
         let registration = cancel_token.as_ref().map(|t| abort_register_for(t, &owner_id)).transpose()?;
         let (_abort_guard, abort_rx) = registration.map_or((None, None), |(guard, rx)| (Some(guard), Some(rx)));
         let run = async {
+            if let Some(context) = context.as_ref() {
+                for (setting, value) in mysql_context_settings(context) {
+                    sqlx::query(setting).bind(value).execute(&mut conn).await
+                        .map_err(|e| format!("设置触发器会话上下文失败: {e}"))?;
+                }
+            }
             // User variables and server-side prepared statements are connection
             // scoped. Execute each statement sequentially on this detached
             // connection so a pool checkout can never lose the session state.
-            let script_head = strip_leading_comments(&tagged_sql).trim_start().to_uppercase();
-            let routine_statement = (script_head.starts_with("CREATE ")
-                || script_head.starts_with("DROP ")
-                || script_head.starts_with("ALTER "))
-                && (script_head.contains(" FUNCTION")
-                    || script_head.contains(" PROCEDURE")
-                    || script_head.contains(" TRIGGER")
-                    || script_head.contains(" EVENT"));
-            let session_script = !routine_statement
-                && (has_mysql_user_variable(&tagged_sql)
-                    || has_mysql_user_prepared_stmt_command(&tagged_sql));
-            let statements = if session_script {
-                split_mysql_session_script(&tagged_sql)
-            } else {
-                vec![tagged_sql.clone()]
-            };
+            let statements = mysql_admin_statements(&tagged_sql, context.is_some());
             let mut columns = Vec::new();
             let mut data = Vec::new();
             let mut affected = 0u64;
@@ -3288,10 +3623,12 @@ fn mysql_admin_query(
                     }
                     saw_result |= !columns.is_empty();
                 } else {
-                    let result = (&mut conn)
-                        .execute(sqlx::raw_sql(&statement))
-                        .await
-                        .map_err(|e| format!("执行失败: {e}"))?;
+                    let result = if let Some(context) = context.as_ref() {
+                        let encoded = encode_mysql_statement(&statement, context)?;
+                        conn.execute_raw_encoded(&encoded).await
+                    } else {
+                        (&mut conn).execute(sqlx::raw_sql(&statement)).await
+                    }.map_err(|e| format!("执行失败: {e}"))?;
                     affected = affected.saturating_add(result.rows_affected());
                 }
             }
@@ -3327,7 +3664,7 @@ async fn mysql_query(config: &ConnConfig, password: Option<&str>, sql: &str, can
     if needs_text_protocol(sql) {
         let conn = pool.acquire().await.map_err(|e| format!("获取连接失败: {e}"))?.detach();
         let start = Instant::now();
-        return mysql_admin_query(conn, None, tagged, config.database.clone(), cancel_token.map(str::to_string), config.id.clone(), start).await;
+        return mysql_admin_query(conn, None, tagged, config.database.clone(), cancel_token.map(str::to_string), config.id.clone(), start, None).await;
     }
 
     let mut conn = QueryLease::new(pool.acquire().await.map_err(|e| format!("获取连接失败: {e}"))?);
