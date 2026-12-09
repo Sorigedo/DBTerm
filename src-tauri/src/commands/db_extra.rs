@@ -567,6 +567,19 @@ fn sql_escape_value_std(v: &Option<String>) -> String {
     }
 }
 
+fn clickhouse_string_literal(value: &str) -> String {
+    format!(
+        "'{}'",
+        value
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t")
+            .replace('\0', "\\0")
+    )
+}
+
 // ── 结果结构体 ────────────────────────────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1847,9 +1860,6 @@ pub async fn db_copy_table(
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
             mysql_copy_table_atomic(&config, password.as_deref(), &schema, &src_table, &dst_table, copy_data, &|_| {}).await
         }
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
-            Err("此引擎的完整表定义复制尚未实现，已拒绝执行，避免 CREATE TABLE AS 丢失索引、约束和默认值；请使用原生备份恢复工具".into())
-        }
         _ => Err("此连接类型不支持复制表操作".into()),
     }
 }
@@ -2070,6 +2080,19 @@ pub async fn db_export_table(
         _ => format!("SELECT * FROM {where_prefix}"),
     };
     let tagged_sql = tag_sql(&select_sql);
+
+    // XLSX has a dedicated streaming writer with native-type serializers.
+    // Keep large exports out of this command's legacy Vec-backed path.
+    if format == "xlsx" {
+        cleanup.completed = true;
+        drop(cleanup);
+        return super::db_export::db_stream_export(
+            id, select_sql, path, format, "utf8".into(), table,
+            task_id.unwrap_or_else(|| format!("table-export-{}", uuid::Uuid::new_v4())), None,
+            storage, ss_pool, duck_pool, registry, cancel_map, app_handle,
+        ).await;
+    }
+
     // SQL rows must retain native types. The stream exporter owns the strict
     // serializers; display-only CSV/JSON conversions remain below.
     if format == "sql" && !matches!(config.conn_type, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase) {
@@ -3971,6 +3994,20 @@ async fn mig_table_exists(
     Ok(!mig_run(config, password, id, &sql, ss_pool, registry).await?.rows.is_empty())
 }
 
+async fn clickhouse_cleanup_migration_target(
+    config: &ConnConfig,
+    password: Option<&str>,
+    id: &str,
+    target_ref: &str,
+    ss_pool: &SsPool,
+    registry: &DriverRegistry,
+) -> Result<(), String> {
+    mig_run(config, password, id, &format!("DROP TABLE IF EXISTS {target_ref}"), ss_pool, registry)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("ClickHouse 清理迁移目标 {target_ref} 失败，目标状态未确认，请手工核对，禁止盲目重试: {e}"))
+}
+
 fn mig_is_numeric(t: &str) -> bool {
     let u = t.to_uppercase();
     ["INT", "NUMBER", "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "BIGINT", "SMALLINT", "TINYINT", "MONEY", "BIT", "UINT"]
@@ -3987,9 +4024,186 @@ fn same_engine_migration_is_single_atomic_statement(
     same_conn && strategy == "append" && !do_structure && do_data && !clear_before
 }
 
+fn same_engine_structure_copy_allowed(same_conn: bool, do_structure: bool) -> bool {
+    !same_conn || !do_structure
+}
+
+fn same_engine_cross_connection_supported(source: &ConnType, target: &ConnType) -> bool {
+    matches!(
+        (source, target),
+        (ConnType::Oracle, ConnType::Oracle)
+            | (ConnType::SqlServer, ConnType::SqlServer)
+            | (ConnType::ClickHouse, ConnType::ClickHouse)
+    )
+}
+
+fn mig_select_parts(ct: &ConnType, row_limit: u64) -> (String, String) {
+    if row_limit == 0 { return (String::new(), String::new()); }
+    match ct {
+        ConnType::SqlServer => (format!("TOP {row_limit} "), String::new()),
+        ConnType::Oracle => (String::new(), format!(" FETCH FIRST {row_limit} ROWS ONLY")),
+        _ => (String::new(), format!(" LIMIT {row_limit}")),
+    }
+}
+
+fn clickhouse_rewrite_table_ddl(
+    raw: &str,
+    src_schema: &str,
+    src_table: &str,
+    dst_schema: &str,
+    dst_table: &str,
+) -> Result<String, String> {
+    let src_ref = mig_table_ref(&ConnType::ClickHouse, src_schema, src_table);
+    let dst_ref = mig_table_ref(&ConnType::ClickHouse, dst_schema, dst_table);
+    let leading = raw.len() - raw.trim_start().len();
+    let lower = raw.to_ascii_lowercase();
+    let keyword = "create table";
+    if !lower[leading..].starts_with(keyword) {
+        return Err("ClickHouse 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+    }
+    let mut start = leading + keyword.len();
+    while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+    if lower[start..].starts_with("if") {
+        let after_if = start + 2;
+        if !raw[after_if..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            return Err("ClickHouse 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+        }
+        start = after_if;
+        while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+        for token in ["not", "exists"] {
+            if !lower[start..].starts_with(token) {
+                return Err("ClickHouse 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+            }
+            start += token.len();
+            if token != "exists" {
+                while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+            }
+        }
+        while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+    }
+    if !raw[start..].starts_with(&src_ref) {
+        return Err("ClickHouse 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+    }
+    let mut out = raw.to_string();
+    out.replace_range(start..start + src_ref.len(), &dst_ref);
+    Ok(out)
+}
+
+fn duckdb_rewrite_table_ddl(
+    raw: &str,
+    src_schema: &str,
+    src_table: &str,
+    dst_schema: &str,
+    dst_table: &str,
+) -> Result<String, String> {
+    let source_candidates = if src_schema.is_empty() {
+        vec![q_dq(src_table)]
+    } else {
+        vec![format!("{}.{}", q_dq(src_schema), q_dq(src_table)), q_dq(src_table)]
+    };
+    let target = if dst_schema.is_empty() { q_dq(dst_table) } else { format!("{}.{}", q_dq(dst_schema), q_dq(dst_table)) };
+    let leading = raw.len() - raw.trim_start().len();
+    let lower = raw.to_ascii_lowercase();
+    let keyword = "create table";
+    if !lower[leading..].starts_with(keyword) {
+        return Err("DuckDB 源表 DDL 缺少 CREATE TABLE，已拒绝改写".into());
+    }
+    let mut start = leading + keyword.len();
+    while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+    if lower[start..].starts_with("if") {
+        let after_if = start + 2;
+        if !raw[after_if..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+            return Err("DuckDB 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+        }
+        start = after_if;
+        while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+        for token in ["not", "exists"] {
+            if !lower[start..].starts_with(token) {
+                return Err("DuckDB 源表 DDL 格式或表名与元数据不一致，已拒绝改写".into());
+            }
+            start += token.len();
+            while raw[start..].chars().next().is_some_and(|c| c.is_ascii_whitespace()) { start += 1; }
+        }
+    }
+    let source = source_candidates.iter().find(|candidate| raw[start..].starts_with(candidate.as_str()))
+        .ok_or("DuckDB 源表 DDL 中的表名与所选表不一致，已拒绝改写")?;
+    let mut out = raw.to_string();
+    out.replace_range(start..start + source.len(), &target);
+    Ok(out)
+}
+
+fn oracle_rewrite_table_ddl(
+    raw: &str,
+    src_schema: &str,
+    src_table: &str,
+    dst_schema: &str,
+    dst_table: &str,
+) -> Result<String, String> {
+    let src_schema = src_schema.to_uppercase();
+    let src_table = src_table.to_uppercase();
+    let dst_schema = dst_schema.to_uppercase();
+    let dst_table = dst_table.to_uppercase();
+    let source_refs = [
+        format!("\"{}\".\"{}\"", src_schema.replace('"', "\"\""), src_table.replace('"', "\"\"")),
+        format!("\"{}\"", src_table.replace('"', "\"\"")),
+    ];
+    let target_ref = if dst_schema.is_empty() {
+        format!("\"{}\"", dst_table.replace('"', "\"\""))
+    } else {
+        format!("\"{}\".\"{}\"", dst_schema.replace('"', "\"\""), dst_table.replace('"', "\"\""))
+    };
+    let marker = "CREATE TABLE";
+    let start = raw.find(marker).ok_or("Oracle 源表 DDL 缺少 CREATE TABLE，已拒绝改写")? + marker.len();
+    let rest = &raw[start..];
+    let leading = rest.len() - rest.trim_start().len();
+    let name_start = start + leading;
+    for source_ref in source_refs {
+        if raw[name_start..].starts_with(&source_ref) {
+            let mut out = raw.to_string();
+            out.replace_range(name_start..name_start + source_ref.len(), &target_ref);
+            return Ok(out);
+        }
+    }
+    Err("Oracle 源表 DDL 中的表名与所选表不一致，已拒绝改写".into())
+}
+
+fn sqlserver_rewrite_table_ddl(
+    raw: &str,
+    src_schema: &str,
+    src_table: &str,
+    dst_schema: &str,
+    dst_table: &str,
+) -> Result<String, String> {
+    let q = |value: &str| format!("[{}]", value.replace(']', "]]"));
+    let source_candidates = [
+        format!("{}.{}.{}", q(src_schema), q("dbo"), q(src_table)),
+        format!("{}.{}", q("dbo"), q(src_table)),
+        q(src_table),
+    ];
+    let target = format!("{}.{}.{}", q(dst_schema), q("dbo"), q(dst_table));
+    let create_pos = raw.to_ascii_uppercase().find("CREATE TABLE")
+        .ok_or("SQL Server 源表 DDL 缺少 CREATE TABLE，已拒绝改写")?;
+    let name_start = create_pos + "CREATE TABLE".len();
+    let tail = &raw[name_start..];
+    let leading = tail.len() - tail.trim_start().len();
+    let name_start = name_start + leading;
+    let source = source_candidates.iter().find(|candidate| raw[name_start..].starts_with(candidate.as_str()))
+        .ok_or("SQL Server 源表 DDL 中的表名与所选表不一致，已拒绝改写")?;
+    let mut out = raw.to_string();
+    out.replace_range(name_start..name_start + source.len(), &target);
+    // Post-data indexes and constraints refer to the source object. Replace
+    // only exact identifier chains, never bare words inside expressions.
+    out = out.replace(source, &target);
+    for candidate in source_candidates.iter().filter(|candidate| candidate.as_str() != source.as_str()) {
+        out = out.replace(candidate, &target);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod same_engine_atomicity_tests {
-    use super::same_engine_migration_is_single_atomic_statement;
+    use super::{clickhouse_rewrite_table_ddl, clickhouse_string_literal, duckdb_rewrite_table_ddl, oracle_rewrite_table_ddl, same_engine_cross_connection_supported, same_engine_migration_is_single_atomic_statement, same_engine_structure_copy_allowed, sqlserver_rewrite_table_ddl};
+    use crate::models::ConnType;
 
     #[test]
     fn only_same_connection_append_data_is_allowed_without_transaction_wrapper() {
@@ -4003,6 +4217,74 @@ mod same_engine_atomicity_tests {
         ] {
             assert!(!same_engine_migration_is_single_atomic_statement(case.0, case.1, case.2, case.3, case.4));
         }
+    }
+
+    #[test]
+    fn same_connection_structure_copy_is_never_allowed() {
+        assert!(!same_engine_structure_copy_allowed(true, true));
+        assert!(same_engine_structure_copy_allowed(true, false));
+        assert!(same_engine_structure_copy_allowed(false, true));
+    }
+
+    #[test]
+    fn cross_connection_copy_is_limited_to_the_same_engine() {
+        assert!(same_engine_cross_connection_supported(&ConnType::Oracle, &ConnType::Oracle));
+        assert!(same_engine_cross_connection_supported(&ConnType::SqlServer, &ConnType::SqlServer));
+        assert!(same_engine_cross_connection_supported(&ConnType::ClickHouse, &ConnType::ClickHouse));
+        assert!(!same_engine_cross_connection_supported(&ConnType::Oracle, &ConnType::SqlServer));
+        assert!(!same_engine_cross_connection_supported(&ConnType::Postgres, &ConnType::Postgres));
+    }
+
+    #[test]
+    fn clickhouse_cross_database_ddl_only_rewrites_the_table_reference() {
+        let raw = "CREATE TABLE `source_db`.`orders` (\n `id` UInt64\n) ENGINE = MergeTree ORDER BY id";
+        let rewritten = clickhouse_rewrite_table_ddl(raw, "source_db", "orders", "target_db", "orders_copy").unwrap();
+        assert_eq!(rewritten, "CREATE TABLE `target_db`.`orders_copy` (\n `id` UInt64\n) ENGINE = MergeTree ORDER BY id");
+        assert!(clickhouse_rewrite_table_ddl(raw, "source_db", "other", "target_db", "orders_copy").is_err());
+    }
+
+    #[test]
+    fn clickhouse_ddl_rewrite_handles_optional_clause_and_preserves_engine_literals() {
+        let raw = "CREATE TABLE IF NOT EXISTS `source_db`.`orders` (id UInt64) ENGINE = MergeTree ORDER BY tuple() COMMENT 'source_db.orders'";
+        let rewritten = clickhouse_rewrite_table_ddl(raw, "source_db", "orders", "target_db", "orders_copy").unwrap();
+        assert_eq!(rewritten, "CREATE TABLE IF NOT EXISTS `target_db`.`orders_copy` (id UInt64) ENGINE = MergeTree ORDER BY tuple() COMMENT 'source_db.orders'");
+
+        let raw_with_whitespace = "CREATE TABLE\n  `source_db`.`orders` (id UInt64) ENGINE = MergeTree ORDER BY id";
+        assert_eq!(
+            clickhouse_rewrite_table_ddl(raw_with_whitespace, "source_db", "orders", "target_db", "orders_copy").unwrap(),
+            "CREATE TABLE\n  `target_db`.`orders_copy` (id UInt64) ENGINE = MergeTree ORDER BY id"
+        );
+    }
+
+    #[test]
+    fn clickhouse_string_literal_escapes_backslash_and_control_characters() {
+        assert_eq!(clickhouse_string_literal("plain text"), "'plain text'");
+        assert_eq!(clickhouse_string_literal("a'b\\c\n\r\t\0"), "'a\\'b\\\\c\\n\\r\\t\\0'");
+    }
+
+    #[test]
+    fn duckdb_cross_database_ddl_rewrites_only_the_create_table_reference() {
+        let raw = "CREATE TABLE \"main\".\"orders\" (id BIGINT PRIMARY KEY, code VARCHAR UNIQUE, CHECK (id > 0));";
+        let rewritten = duckdb_rewrite_table_ddl(raw, "main", "orders", "archive", "orders_copy").unwrap();
+        assert_eq!(rewritten, "CREATE TABLE \"archive\".\"orders_copy\" (id BIGINT PRIMARY KEY, code VARCHAR UNIQUE, CHECK (id > 0));");
+        assert!(duckdb_rewrite_table_ddl(raw, "main", "other", "archive", "orders_copy").is_err());
+    }
+
+    #[test]
+    fn oracle_cross_schema_ddl_only_rewrites_the_create_table_reference() {
+        let raw = "CREATE TABLE \"SRC\".\"ORDERS\" (\"ID\" NUMBER PRIMARY KEY) TABLESPACE \"APP\"";
+        let rewritten = oracle_rewrite_table_ddl(raw, "src", "orders", "dst", "orders_copy").unwrap();
+        assert_eq!(rewritten, "CREATE TABLE \"DST\".\"ORDERS_COPY\" (\"ID\" NUMBER PRIMARY KEY) TABLESPACE \"APP\"");
+        assert!(oracle_rewrite_table_ddl(raw, "src", "other", "dst", "orders_copy").is_err());
+    }
+
+    #[test]
+    fn sqlserver_cross_database_ddl_rewrites_only_the_source_table_reference() {
+        let raw = "CREATE TABLE [srcdb].[dbo].[orders] ([id] int CONSTRAINT [pk_orders] PRIMARY KEY);\nCREATE INDEX [ix_orders] ON [dbo].[orders] ([id]);";
+        let rewritten = sqlserver_rewrite_table_ddl(raw, "srcdb", "orders", "dstdb", "orders_copy").unwrap();
+        assert!(rewritten.contains("CREATE TABLE [dstdb].[dbo].[orders_copy]"));
+        assert!(rewritten.contains("CREATE INDEX [ix_orders] ON [dstdb].[dbo].[orders_copy]"));
+        assert!(sqlserver_rewrite_table_ddl(raw, "srcdb", "other", "dstdb", "orders_copy").is_err());
     }
 }
 
@@ -4021,6 +4303,12 @@ async fn migrate_same_engine(
     let same_conn = src_id == dst_id;
     let src_ref = mig_table_ref(&ct, src_schema, src_table);
     let dst_ref = mig_table_ref(&ct, dst_schema, dst_table);
+    if same_conn
+        && src_schema.eq_ignore_ascii_case(dst_schema)
+        && src_table.eq_ignore_ascii_case(dst_table)
+    {
+        return Err("源表与目标表在同一连接中同名，已拒绝迁移以保护源表".into());
+    }
     let mut errors: Vec<String> = Vec::new();
     let emit_progress = |stage: &str, total_rows: u64, migrated_rows: u64| {
         #[derive(serde::Serialize, Clone)]
@@ -4028,7 +4316,7 @@ async fn migrate_same_engine(
         let _ = app_handle.emit("migrate_progress", Progress { stage: stage.to_string(), total_rows, migrated_rows });
     };
 
-    let exists = mig_table_exists(&ct, dst_config, dst_pwd, dst_id, dst_schema, dst_table, ss_pool, registry).await.unwrap_or(false);
+    let exists = mig_table_exists(&ct, dst_config, dst_pwd, dst_id, dst_schema, dst_table, ss_pool, registry).await?;
     if strategy == "skip" && exists {
         return Ok(MigrateResult { total_rows: 0, migrated_rows: 0, skipped_rows: 0, failed_rows: 0,
             elapsed_ms: start.elapsed().as_millis() as u64, errors: vec!["目标表已存在，按「跳过」策略未迁移".into()] });
@@ -4043,13 +4331,7 @@ async fn migrate_same_engine(
     let dst_col_list = dst_col_names.iter().map(|c| mig_qid(&ct, c)).collect::<Vec<_>>().join(", ");
 
     // 行数上限（按方言）：前缀(SQLServer TOP) / 后缀(Oracle FETCH / ClickHouse LIMIT)
-    let (sel_prefix, sel_suffix) = if row_limit > 0 {
-        match ct {
-            ConnType::SqlServer => (format!("TOP {row_limit} "), String::new()),
-            ConnType::Oracle    => (String::new(), format!(" FETCH FIRST {row_limit} ROWS ONLY")),
-            _                   => (String::new(), format!(" LIMIT {row_limit}")),
-        }
-    } else { (String::new(), String::new()) };
+    let (sel_prefix, sel_suffix) = mig_select_parts(&ct, row_limit);
 
     // ── 结构 ──
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -4064,46 +4346,85 @@ async fn migrate_same_engine(
                 ConnType::SqlServer => format!("EXEC sp_rename '{}', '{}'", dst_ref.replace('\'', "''"), bak_table.replace('\'', "''")),
                 _                   => format!("RENAME TABLE {dst_ref} TO {bak_ref}"), // ClickHouse
             };
-            // 先清理可能残留的备份表
-            let _ = mig_run(dst_config, dst_pwd, dst_id, &format!("DROP TABLE IF EXISTS {bak_ref}"), ss_pool, registry).await;
+            if mig_table_exists(&ct, dst_config, dst_pwd, dst_id, dst_schema, &bak_table, ss_pool, registry).await? {
+                return Err(format!("迁移备份表 {bak_ref} 已存在；为保护旧数据，拒绝删除或覆盖"));
+            }
             mig_run(dst_config, dst_pwd, dst_id, &rename_sql, ss_pool, registry).await
                 .map_err(|e| format!("备份旧表失败: {e}"))?;
             same_engine_bak = Some(bak_ref);
         }
         let create_result: Result<(), String> = (async {
-            if same_conn {
-                let create = match ct {
-                    ConnType::Oracle    => format!("CREATE TABLE {dst_ref} AS SELECT * FROM {src_ref} WHERE 1=0"),
-                    ConnType::SqlServer => format!("SELECT * INTO {dst_ref} FROM {src_ref} WHERE 1=0"),
-                    _                   => format!("CREATE TABLE {dst_ref} AS {src_ref}"), // ClickHouse
-                };
-                mig_run(dst_config, dst_pwd, dst_id, &create, ss_pool, registry).await.map_err(|e| format!("创建目标表失败: {e}"))?;
-            } else {
-                match ct {
-                    ConnType::ClickHouse => return Err("跨连接 ClickHouse 迁移需目标表先存在（CH 建表须指定 ENGINE）".into()),
-                    _ => {
-                        let defs = cols.iter().map(|c| {
-                            let nn = if c.nullable { "" } else { " NOT NULL" };
-                            format!("{} {}{}", mig_qid(&ct, &c.name), c.data_type, nn)
-                        }).collect::<Vec<_>>().join(", ");
-                        mig_run(dst_config, dst_pwd, dst_id, &format!("CREATE TABLE {dst_ref} ({defs})"), ss_pool, registry).await
-                            .map_err(|e| format!("创建目标表失败: {e}"))?;
+            if !same_conn {
+                if ct == ConnType::ClickHouse {
+                    let source_db = if src_schema.is_empty() { src_config.database.as_deref().unwrap_or("") } else { src_schema };
+                    let target_db = if dst_schema.is_empty() { dst_config.database.as_deref().unwrap_or("") } else { dst_schema };
+                    if source_db.is_empty() || target_db.is_empty() {
+                        return Err("ClickHouse 跨连接迁移必须明确源数据库和目标数据库".into());
                     }
+                    let raw = super::clickhouse::table_ddl(src_config, src_pwd, source_db, src_table).await?;
+                    let ddl = clickhouse_rewrite_table_ddl(&raw, source_db, src_table, target_db, dst_table)?;
+                    mig_run(dst_config, dst_pwd, dst_id, &ddl, ss_pool, registry).await
+                        .map_err(|e| format!("按源表定义创建 ClickHouse 目标表失败: {e}"))?;
+                } else if ct == ConnType::Oracle {
+                    let source_schema = if src_schema.is_empty() { src_config.database.as_deref().unwrap_or("") } else { src_schema };
+                    let target_schema = if dst_schema.is_empty() { dst_config.database.as_deref().unwrap_or("") } else { dst_schema };
+                    if source_schema.is_empty() || target_schema.is_empty() {
+                        return Err("Oracle 跨连接迁移必须明确源 schema 和目标 schema".into());
+                    }
+                    let raw = super::oracle::get_table_ddl_impl(
+                        src_config.clone(), source_schema.to_string(), src_table.to_string(),
+                        src_pwd.map(str::to_string), registry,
+                    ).await?;
+                    let ddl = oracle_rewrite_table_ddl(&raw, source_schema, src_table, target_schema, dst_table)?;
+                    mig_run(dst_config, dst_pwd, dst_id, &ddl, ss_pool, registry).await
+                        .map_err(|e| format!("按源表定义创建 Oracle 目标表失败: {e}"))?;
+                } else if ct == ConnType::SqlServer {
+                    let source_db = if src_schema.is_empty() { src_config.database.as_deref().unwrap_or("") } else { src_schema };
+                    let target_db = if dst_schema.is_empty() { dst_config.database.as_deref().unwrap_or("") } else { dst_schema };
+                    if source_db.is_empty() || target_db.is_empty() {
+                        return Err("SQL Server 跨连接迁移必须明确源数据库和目标数据库".into());
+                    }
+                    let raw = super::sqlserver::dispatch_ss_ddl_in_schema(
+                        src_id, src_config, source_db, src_table, None, ss_pool,
+                    ).await?;
+                    let ddl = sqlserver_rewrite_table_ddl(&raw, source_db, src_table, target_db, dst_table)?;
+                    mig_run(dst_config, dst_pwd, dst_id, &ddl, ss_pool, registry).await
+                        .map_err(|e| format!("按源表定义创建 SQL Server 目标表失败: {e}"))?;
+                } else {
+                    let mut defs = cols.iter().map(|c| {
+                        let nn = if c.nullable { "" } else { " NOT NULL" };
+                        format!("{} {}{}", mig_qid(&ct, &c.name), c.data_type, nn)
+                    }).collect::<Vec<_>>().join(", ");
+                    let primary_key = cols.iter().filter(|c| c.key.eq_ignore_ascii_case("PRI"))
+                        .map(|c| mig_qid(&ct, &c.name)).collect::<Vec<_>>().join(", ");
+                    if !primary_key.is_empty() && matches!(ct, ConnType::Oracle | ConnType::SqlServer) {
+                        defs.push_str(&format!(", PRIMARY KEY ({primary_key})"));
+                    }
+                    mig_run(dst_config, dst_pwd, dst_id, &format!("CREATE TABLE {dst_ref} ({defs})"), ss_pool, registry).await
+                        .map_err(|e| format!("创建目标表失败: {e}"))?;
                 }
             }
             Ok(())
         }).await;
         if let Err(e) = create_result {
+            let cleanup_error = if ct == ConnType::ClickHouse {
+                clickhouse_cleanup_migration_target(dst_config, dst_pwd, dst_id, &dst_ref, ss_pool, registry).await.err()
+            } else { None };
             // 建表失败 → 还原备份
-            if let Some(ref bak_ref) = same_engine_bak {
+            let restore_error = if let Some(ref bak_ref) = same_engine_bak {
                 let restore_sql = match ct {
                     ConnType::Oracle    => format!("ALTER TABLE {bak_ref} RENAME TO {}", mig_qid(&ct, dst_table)),
                     ConnType::SqlServer => format!("EXEC sp_rename '{}', '{}'", bak_ref.replace('\'', "''"), dst_table.replace('\'', "''")),
                     _                   => format!("RENAME TABLE {bak_ref} TO {dst_ref}"),
                 };
-                let _ = mig_run(dst_config, dst_pwd, dst_id, &restore_sql, ss_pool, registry).await;
+                mig_run(dst_config, dst_pwd, dst_id, &restore_sql, ss_pool, registry).await.err()
+            } else { None };
+            let mut message = e;
+            if let Some(cleanup_error) = cleanup_error { message.push_str(&format!("; {cleanup_error}")); }
+            if let Some(restore_error) = restore_error {
+                message.push_str(&format!("; 旧表恢复失败，目标状态未确认，请手工核对: {restore_error}"));
             }
-            return Err(e);
+            return Err(message);
         }
     }
 
@@ -4158,7 +4479,32 @@ async fn migrate_same_engine(
         } else {
             // 跨连接：读源行 + 分批 INSERT（按列类型决定数值不加引号 / 文本加引号转义）
             let read_sql = format!("SELECT {sel_prefix}{sel} FROM {src_ref}{where_sql}{sel_suffix}");
-            let src_rows = mig_run(src_config, src_pwd, src_id, &read_sql, ss_pool, registry).await.map_err(|e| format!("读取源数据失败: {e}"))?;
+            let src_rows = match mig_run(src_config, src_pwd, src_id, &read_sql, ss_pool, registry).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    if structure_created {
+                        let cleanup_error = if ct == ConnType::ClickHouse {
+                            clickhouse_cleanup_migration_target(dst_config, dst_pwd, dst_id, &dst_ref, ss_pool, registry).await.err()
+                        } else {
+                            mig_run(dst_config, dst_pwd, dst_id, &format!("DROP TABLE {dst_ref}"), ss_pool, registry).await.err()
+                        };
+                        if let Some(ref bak_ref) = same_engine_bak {
+                            let restore = match ct {
+                                ConnType::Oracle => format!("ALTER TABLE {bak_ref} RENAME TO {}", mig_qid(&ct, dst_table)),
+                                ConnType::SqlServer => format!("EXEC sp_rename '{}', '{}'", bak_ref.replace('\'', "''"), dst_table.replace('\'', "''")),
+                                _ => format!("RENAME TABLE {bak_ref} TO {dst_ref}"),
+                            };
+                            if let Err(restore_error) = mig_run(dst_config, dst_pwd, dst_id, &restore, ss_pool, registry).await {
+                                return Err(format!("读取源数据失败: {e}; 旧表恢复失败，目标状态未确认，请手工核对: {restore_error}"));
+                            }
+                        }
+                        if let Some(cleanup_error) = cleanup_error {
+                            return Err(format!("读取源数据失败: {e}; {cleanup_error}"));
+                        }
+                    }
+                    return Err(format!("读取源数据失败: {e}"));
+                }
+            };
             src_total = src_rows.rows.len() as u64;
             let numeric: Vec<bool> = col_names.iter()
                 .map(|n| cols.iter().find(|c| &c.name == n).map(|c| mig_is_numeric(&c.data_type)).unwrap_or(false)).collect();
@@ -4166,7 +4512,7 @@ async fn migrate_same_engine(
                 let values = batch.iter().map(|row| {
                     let vs = row.iter().enumerate().map(|(i, v)| match v {
                         None => "NULL".to_string(),
-                        Some(s) => if *numeric.get(i).unwrap_or(&false) { s.clone() } else { format!("'{}'", s.replace('\'', "''")) },
+                        Some(s) => if *numeric.get(i).unwrap_or(&false) { s.clone() } else if ct == ConnType::ClickHouse { clickhouse_string_literal(s) } else { format!("'{}'", s.replace('\'', "''")) },
                     }).collect::<Vec<_>>().join(", ");
                     format!("({vs})")
                 }).collect::<Vec<_>>().join(", ");
@@ -4175,7 +4521,29 @@ async fn migrate_same_engine(
                     Err(e) => {
                         failed += batch.len() as u64;
                         errors.push(format!("批量插入失败: {e}"));
-                        if error_mode == "stop" { break 'batch; }
+                        if error_mode == "stop" {
+                            if structure_created {
+                                let cleanup_error = if ct == ConnType::ClickHouse {
+                                    clickhouse_cleanup_migration_target(dst_config, dst_pwd, dst_id, &dst_ref, ss_pool, registry).await.err()
+                                } else {
+                                    mig_run(dst_config, dst_pwd, dst_id, &format!("DROP TABLE {dst_ref}"), ss_pool, registry).await.err()
+                                };
+                                if let Some(ref bak_ref) = same_engine_bak {
+                                    let restore = match ct {
+                                        ConnType::Oracle => format!("ALTER TABLE {bak_ref} RENAME TO {}", mig_qid(&ct, dst_table)),
+                                        ConnType::SqlServer => format!("EXEC sp_rename '{}', '{}'", bak_ref.replace('\'', "''"), dst_table.replace('\'', "''")),
+                                        _ => format!("RENAME TABLE {bak_ref} TO {dst_ref}"),
+                                    };
+                                    if let Err(restore_error) = mig_run(dst_config, dst_pwd, dst_id, &restore, ss_pool, registry).await {
+                                        return Err(format!("批量插入失败: {e}; 旧表恢复失败，目标状态未确认，请手工核对: {restore_error}"));
+                                    }
+                                }
+                                if let Some(cleanup_error) = cleanup_error {
+                                    return Err(format!("批量插入失败: {e}; {cleanup_error}"));
+                                }
+                            }
+                            break 'batch;
+                        }
                     }
                 }
             }
@@ -4187,7 +4555,11 @@ async fn migrate_same_engine(
     // replace 策略数据传输完成后：全部成功则删备份，有失败则忽略（部分数据已写入，不回滚到旧状态）
     if let Some(ref bak_ref) = same_engine_bak {
         if failed == 0 {
-            let _ = mig_run(dst_config, dst_pwd, dst_id, &format!("DROP TABLE IF EXISTS {bak_ref}"), ss_pool, registry).await;
+            if let Err(e) = mig_run(dst_config, dst_pwd, dst_id, &format!("DROP TABLE IF EXISTS {bak_ref}"), ss_pool, registry).await {
+                if ct == ConnType::ClickHouse {
+                    return Err(format!("迁移数据已写入目标表，但清理旧表备份失败，备份仍保留 {bak_ref}，请手工核对后再处理: {e}"));
+                }
+            }
         }
         // failed > 0：保留备份供用户手动恢复，不自动还原（部分行已写入新表，还原会静默丢失新增行）
     }
@@ -4199,6 +4571,44 @@ async fn migrate_same_engine(
         total_rows: total, migrated_rows: migrated, skipped_rows: skipped, failed_rows: failed,
         elapsed_ms: start.elapsed().as_millis() as u64, errors,
     })
+}
+
+// Check actual sessions rather than saved connection IDs or host spellings.
+fn migration_preflight_is_mysql_pair(source: &ConnType, target: &ConnType) -> bool {
+    let is_mysql_family = |kind: &ConnType| matches!(
+        kind,
+        ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase
+    );
+    is_mysql_family(source) && is_mysql_family(target)
+}
+
+async fn mysql_validate_migration_target(
+    source: &mut sqlx::MySqlConnection, target: &mut sqlx::MySqlConnection,
+    source_schema: &str, source_table: &str, target_schema: &str, target_table: &str,
+) -> Result<(), String> {
+    if !source_schema.eq_ignore_ascii_case(target_schema) || !source_table.eq_ignore_ascii_case(target_table) {
+        return Ok(());
+    }
+    // MySQL named locks are instance-wide and let aliases (including alternate
+    // host spellings and SSH tunnels) prove whether both sessions hit one server.
+    let lock_name = format!("dbterm:mig:{}", uuid::Uuid::new_v4().simple());
+    let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+        .bind(&lock_name).fetch_one(&mut *source).await
+        .map_err(|e| format!("无法核实源目标是否为同一数据库实例，已中止迁移: {e}"))?;
+    if acquired != Some(1) {
+        return Err("无法核实源目标是否为同一数据库实例，已中止迁移".into());
+    }
+    let target_result: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar("SELECT GET_LOCK(?, 0)")
+        .bind(&lock_name).fetch_one(&mut *target).await;
+    let _ = sqlx::query("SELECT RELEASE_LOCK(?)").bind(&lock_name).execute(&mut *source).await;
+    match target_result {
+        Ok(Some(1)) => {
+            let _ = sqlx::query("SELECT RELEASE_LOCK(?)").bind(&lock_name).execute(&mut *target).await;
+            Ok(())
+        }
+        Ok(_) => Err("源表与目标表的库名、表名相同且连接指向同一数据库实例，已拒绝迁移以保护源表".into()),
+        Err(e) => Err(format!("无法核实源目标是否为同一数据库实例，已中止迁移: {e}")),
+    }
 }
 
 // Preflight and the locked source session must decode the same metadata.
@@ -4281,21 +4691,17 @@ pub async fn db_migrate_table(
 
     let mysql_source = matches!(src_config.conn_type, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase);
     let mysql_target = matches!(dst_config.conn_type, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase);
-    if !(mysql_source && mysql_target) {
-        return Err("此引擎组合尚不能保证完整定义、数据类型及失败恢复，已在修改目标前中止；请使用原生备份恢复工具，不会按字段摘要或文本转换降级迁移".into());
-    }
-    if mysql_source && mysql_target {
+    if migration_preflight_is_mysql_pair(&src_config.conn_type, &dst_config.conn_type) {
         use sqlx::Row;
         let source_schema = if src_schema.is_empty() { src_config.database.as_deref().unwrap_or("") } else { &src_schema };
         let target_schema = if dst_schema.is_empty() { dst_config.database.as_deref().unwrap_or("") } else { &dst_schema };
-        // 两个连接别名可能仍指向同一个实例；相同限定名保守拒绝，避免覆盖源表。
-        if source_schema.eq_ignore_ascii_case(target_schema) && src_table.eq_ignore_ascii_case(&dst_table) {
-            return Err("源表与目标表的库名、表名相同，无法排除同一实例别名，已拒绝迁移以保护源表".into());
-        }
         if source_schema.is_empty() || target_schema.is_empty() {
             return Err("安全迁移必须明确选择源数据库和目标数据库".into());
         }
         let (mut target_conn, _target_guard) = mysql_connect(&dst_config, dst_pwd.as_deref()).await?;
+        let (mut source_conn, _guard) = mysql_connect(&src_config, src_pwd.as_deref()).await?;
+        mysql_validate_migration_target(&mut source_conn, &mut target_conn,
+            source_schema, &src_table, target_schema, &dst_table).await?;
         let target_engine: Option<String> = sqlx::query_scalar("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?")
             .bind(target_schema).bind(&dst_table).fetch_optional(&mut target_conn).await
             .map_err(|e| format!("检查目标表失败: {e}"))?.flatten();
@@ -4334,7 +4740,6 @@ pub async fn db_migrate_table(
         if disable_fk || error_mode != "stop" || conflict != "error" || (do_data && !use_tx) {
             return Err("安全迁移要求启用事务回滚、保持外键检查、遇错中止且不忽略冲突".into());
         }
-        let (mut source_conn, _guard) = mysql_connect(&src_config, src_pwd.as_deref()).await?;
         if do_data && !do_structure {
             let source_ref = format!("{}.{}", q_mysql(source_schema), q_mysql(&src_table));
             let target_ref = format!("{}.{}", q_mysql(target_schema), q_mysql(&dst_table));
@@ -4384,14 +4789,19 @@ pub async fn db_migrate_table(
         && matches!(src_config.conn_type, ConnType::Oracle | ConnType::SqlServer | ConnType::ClickHouse)
     {
         let same_conn = src_id == dst_id;
-        if !same_engine_migration_is_single_atomic_statement(
-            same_conn,
-            &strategy,
-            do_structure,
-            do_data,
-            clear_before_insert,
+        if do_structure {
+            return Err("Oracle / SQL Server / ClickHouse 当前不提供可证明完整保真的结构迁移，已拒绝 CTAS/SELECT INTO 降级路径；请使用数据库原生备份/恢复工具".into());
+        }
+        if !same_engine_structure_copy_allowed(same_conn, do_structure) {
+            return Err("同一连接的结构迁移不提供 CTAS/SELECT INTO 降级路径；为保证索引、约束、默认值等结构保真，请使用数据库原生备份/恢复工具".into());
+        }
+        if same_conn && !same_engine_migration_is_single_atomic_statement(
+            true, &strategy, do_structure, do_data, clear_before_insert,
         ) {
             return Err("该数据库引擎的迁移步骤无法由当前连接包成一个已验证的原子语句；为避免留下半成品，当前仅允许同一连接、仅数据、追加模式，其他操作请使用数据库原生备份/恢复工具".into());
+        }
+        if !same_conn && !same_engine_cross_connection_supported(&src_config.conn_type, &dst_config.conn_type) {
+            return Err("源和目标必须是同一种数据库引擎，已拒绝跨类型迁移".into());
         }
         // Oracle / SQL Server / ClickHouse 同引擎路径暂未实现冲突合并（各方言 MERGE 语法差异大）。
         // 明确拒绝而非静默忽略，避免用户误以为「忽略冲突 / UPSERT」策略已生效。
@@ -4609,6 +5019,7 @@ pub async fn db_migrate_table(
 
     let mut col_types: Vec<String> = vec![];
     let mut source_mysql_ddl: Option<String> = None;
+    let mut source_duckdb_ddl: Option<String> = None;
     let mut meta_names: Vec<String> = vec![]; // 元数据列名（结果集为空时回退用）
     let (rows_cols, all_rows): (Vec<String>, Vec<Vec<Option<String>>>) = match src_config.conn_type {
         ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
@@ -4709,6 +5120,12 @@ pub async fn db_migrate_table(
         }
         ConnType::Duckdb => {
             // DD1.5 DuckDB 作为迁移源
+            if do_structure && dst_config.conn_type == ConnType::Duckdb {
+                let source_schema = if src_schema.is_empty() { "main" } else { &src_schema };
+                source_duckdb_ddl = Some(super::duckdb::dispatch_duck_ddl(
+                    &src_id, &src_config, source_schema, &src_table, &duck_pool, &registry,
+                ).await.map_err(|e| format!("读取 DuckDB 源表原始 DDL 失败，已中止迁移: {e}"))?);
+            }
             let src_q = if src_schema.is_empty() {
                 format!("\"{}\"", src_table.replace('"', "\"\""))
             } else {
@@ -4721,6 +5138,21 @@ pub async fn db_migrate_table(
             let sql = format!("SELECT {sel} FROM {src_q}{where_sql}{limit_sql}");
             let result = dispatch_duck_query(&src_id, &src_config, &sql, &duck_pool, &registry).await
                 .map_err(|e| format!("读取 DuckDB 源数据失败: {e}"))?;
+            (result.columns, result.rows)
+        }
+        ConnType::Oracle | ConnType::SqlServer | ConnType::ClickHouse => {
+            let cols = get_cols_any(&src_id, &src_config, src_pwd.as_deref(), &src_schema, &src_table, &ss_pool, &registry).await?;
+            meta_names = cols.iter().map(|c| c.name.clone()).collect();
+            col_types = cols.iter().map(|c| c.data_type.clone()).collect();
+            let (prefix, suffix) = mig_select_parts(&src_config.conn_type, row_limit);
+            let src = mig_table_ref(&src_config.conn_type, &src_schema, &src_table);
+            let select_cols = match &sel_cols {
+                Some(c) => c.iter().map(|name| mig_qid(&src_config.conn_type, name)).collect::<Vec<_>>().join(", "),
+                None => "*".to_string(),
+            };
+            let sql = format!("SELECT {prefix}{select_cols} FROM {src}{where_sql}{suffix}");
+            let result = mig_run(&src_config, src_pwd.as_deref(), &src_id, &sql, &ss_pool, &registry).await
+                .map_err(|e| format!("读取源数据失败: {e}"))?;
             (result.columns, result.rows)
         }
         _ => return Err("源连接类型不支持迁移".into()),
@@ -4778,6 +5210,10 @@ pub async fn db_migrate_table(
             let dst_q = format!("\"{}\"", dst_table.replace('"', "\"\""));
             dispatch_duck_query(&dst_id, &dst_config, &format!("SELECT 1 FROM {dst_q} LIMIT 1"), &duck_pool, &registry)
                 .await.is_ok()
+        }
+        ConnType::Oracle | ConnType::SqlServer | ConnType::ClickHouse => {
+            mig_table_exists(&dst_config.conn_type, &dst_config, dst_pwd.as_deref(), &dst_id,
+                &dst_schema, &dst_table, &ss_pool, &registry).await?
         }
         _ => return Err("目标连接类型不支持迁移".into()),
     };
@@ -5326,21 +5762,27 @@ pub async fn db_migrate_table(
                         .map_err(|e| format!("备份旧表失败: {e}"))?;
                     Some(bq)
                 } else { None };
-                // 列类型映射：从源类型推断 DuckDB 类型
-                let duckdb_cols: Vec<String> = col_names.iter().enumerate().map(|(i, name)| {
-                    let qn = format!("\"{}\"", name.replace('"', "\"\""));
-                    let t = col_types.get(i).map(|s| s.to_uppercase()).unwrap_or_default();
-                    let duck_type = if t.contains("INT") { "BIGINT" }
-                        else if t.contains("FLOAT") || t.contains("DOUBLE") || t.contains("REAL") { "DOUBLE" }
-                        else if t.contains("DECIMAL") || t.contains("NUMERIC") { "DECIMAL" }
-                        else if t.contains("BOOL") { "BOOLEAN" }
-                        else if t.contains("DATE") && !t.contains("TIME") { "DATE" }
-                        else if t.contains("TIMESTAMP") || t.contains("DATETIME") { "TIMESTAMP" }
-                        else if t.contains("BLOB") || t.contains("BINARY") { "BLOB" }
-                        else { "VARCHAR" };
-                    format!("{qn} {duck_type}")
-                }).collect();
-                let create_sql = format!("CREATE TABLE {dst_q} ({})", duckdb_cols.join(", "));
+                let create_sql = if let Some(raw) = source_duckdb_ddl.as_deref() {
+                    let source_schema = if src_schema.is_empty() { "main" } else { &src_schema };
+                    let target_schema = if dst_schema.is_empty() { "main" } else { &dst_schema };
+                    duckdb_rewrite_table_ddl(raw, source_schema, &src_table, target_schema, &dst_table)?
+                } else {
+                    // 跨类型迁移只能按列映射；同类型 DuckDB 使用原始 DDL 保留约束和索引。
+                    let duckdb_cols: Vec<String> = col_names.iter().enumerate().map(|(i, name)| {
+                        let qn = format!("\"{}\"", name.replace('"', "\"\""));
+                        let t = col_types.get(i).map(|s| s.to_uppercase()).unwrap_or_default();
+                        let duck_type = if t.contains("INT") { "BIGINT" }
+                            else if t.contains("FLOAT") || t.contains("DOUBLE") || t.contains("REAL") { "DOUBLE" }
+                            else if t.contains("DECIMAL") || t.contains("NUMERIC") { "DECIMAL" }
+                            else if t.contains("BOOL") { "BOOLEAN" }
+                            else if t.contains("DATE") && !t.contains("TIME") { "DATE" }
+                            else if t.contains("TIMESTAMP") || t.contains("DATETIME") { "TIMESTAMP" }
+                            else if t.contains("BLOB") || t.contains("BINARY") { "BLOB" }
+                            else { "VARCHAR" };
+                        format!("{qn} {duck_type}")
+                    }).collect();
+                    format!("CREATE TABLE {dst_q} ({})", duckdb_cols.join(", "))
+                };
                 if let Err(e) = dispatch_duck_query(&dst_id, &dst_config, &create_sql, &duck_pool, &registry).await {
                     // 建表失败 → 还原备份
                     if let Some(ref bq) = duck_bak_q {
@@ -6596,7 +7038,13 @@ async fn open_stream_dst(
                     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                     let bak_name = format!("__mig_bak_{}_{}", dst_table, ts);
                     let bq = q_dq(&bak_name);
-                    let _ = sqlx::query(&format!("DROP TABLE IF EXISTS {bq}")).execute(&mut conn).await;
+                    let backup_exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                    ).bind(&bak_name).fetch_one(&mut conn).await
+                        .map_err(|e| format!("无法确认迁移备份名是否空闲，未触碰原表: {e}"))?;
+                    if backup_exists {
+                        return Err(format!("迁移备份表 {bq} 已存在；为保护旧数据，拒绝删除或覆盖"));
+                    }
                     sqlx::query(&format!("ALTER TABLE {dst_q} RENAME TO {}", q_dq(&bak_name))).execute(&mut conn).await
                         .map_err(|e| format!("备份旧表失败: {e}"))?;
                     lite_bak_q = Some(bq);

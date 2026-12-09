@@ -36,6 +36,9 @@ def main():
     mysql_port, pg_port = unused_port(), unused_port()
     while mysql_port == pg_port:
         pg_port = unused_port()
+    second_mysql_port = unused_port()
+    while second_mysql_port in (mysql_port, pg_port):
+        second_mysql_port = unused_port()
     environment = {key: value for key, value in os.environ.items() if not key.startswith("DBTERM_")}
     if args.grid_payload is not None:
         payload = args.grid_payload.resolve(strict=True)
@@ -44,6 +47,7 @@ def main():
         environment["DBTERM_GRID_COMPONENT_PAYLOAD"] = str(payload)
     environment.update({
         "DBTERM_TEST_MYSQL_PORT": str(mysql_port),
+        "DBTERM_TEST_MYSQL_SECOND_PORT": str(second_mysql_port),
         "DBTERM_TEST_MYSQL_URL": f"mysql://root@127.0.0.1:{mysql_port}/mysql",
         "DBTERM_DRAFT_MYSQL_URL": f"mysql://root@127.0.0.1:{mysql_port}/mysql",
         "DBTERM_EXPORT_TEST_URL": f"mysql://root@127.0.0.1:{mysql_port}/mysql",
@@ -53,9 +57,10 @@ def main():
         "DBTERM_DRAFT_PG_URL": f"postgres://postgres@127.0.0.1:{pg_port}/postgres",
     })
     mysql = None
+    second_mysql = None
     pg_started = False
     pg_stopped = True
-    result = {"fixture": str(fixture), "mysql_port": mysql_port, "postgres_port": pg_port,
+    result = {"fixture": str(fixture), "mysql_port": mysql_port, "second_mysql_port": second_mysql_port, "postgres_port": pg_port,
               "scope": "new temporary data directories; loopback only; no desktop app",
               "excluded": ["DuckDB native library", "Redis service", "MongoDB service", "ClickHouse service"],
               "exit_code": None, "stopped": False}
@@ -78,6 +83,22 @@ def main():
                     time.sleep(0.1)
             else:
                 raise RuntimeError("temporary MySQL startup timed out")
+            subprocess.run([str(args.mysql_bin / "mysqld"), "--no-defaults", "--initialize-insecure",
+                            f"--datadir={fixture / 'mysql-second'}"], stdout=services, stderr=subprocess.STDOUT, check=True, timeout=60)
+            second_mysql = subprocess.Popen([str(args.mysql_bin / "mysqld"), "--no-defaults",
+                f"--datadir={fixture / 'mysql-second'}", "--bind-address=127.0.0.1", f"--port={second_mysql_port}",
+                f"--socket={fixture / 'mysql-second.sock'}", f"--pid-file={fixture / 'mysql-second.pid'}", "--mysqlx=0"],
+                stdout=services, stderr=subprocess.STDOUT)
+            for _ in range(150):
+                if second_mysql.poll() is not None:
+                    raise RuntimeError("second temporary MySQL exited during startup")
+                try:
+                    with socket.create_connection(("127.0.0.1", second_mysql_port), timeout=0.2):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("second temporary MySQL startup timed out")
             subprocess.run([str(args.postgres_bin / "initdb"), "-D", str(fixture / "postgres"),
                 "-U", "postgres", "--auth=trust", "--no-locale", "--encoding=UTF8"],
                 stdout=services, stderr=subprocess.STDOUT, check=True, timeout=60)
@@ -139,11 +160,14 @@ subjectAltName=IP:127.0.0.1,DNS:localhost
                 except subprocess.TimeoutExpired:
                     mysql.terminate()
                     mysql.wait(timeout=10)
-            result["stopped"] = pg_stopped and (mysql is None or mysql.poll() is not None)
+            if second_mysql is not None and second_mysql.poll() is None:
+                second_mysql.terminate()
+                second_mysql.wait(timeout=20)
+            result["stopped"] = pg_stopped and (mysql is None or mysql.poll() is not None) and (second_mysql is None or second_mysql.poll() is not None)
             (fixture / "result.json").write_text(json.dumps(result, indent=2) + "\n")
             # Preserve logs/receipt, remove only data directories created here.
             if result["stopped"]:
-                for directory in [fixture / "mysql", fixture / "postgres"]:
+                for directory in [fixture / "mysql", fixture / "mysql-second", fixture / "postgres"]:
                     if directory.exists():
                         shutil.rmtree(directory)
                 for secret in fixture.glob("*.key"):

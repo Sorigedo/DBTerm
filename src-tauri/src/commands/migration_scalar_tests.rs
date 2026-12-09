@@ -1,4 +1,34 @@
 use super::*;
+
+#[test]
+fn migration_mysql_preflight_is_limited_to_mysql_family_pairs() {
+    assert!(migration_preflight_is_mysql_pair(&ConnType::Mysql, &ConnType::Mariadb));
+    assert!(migration_preflight_is_mysql_pair(&ConnType::Tidb, &ConnType::OceanBase));
+    assert!(!migration_preflight_is_mysql_pair(&ConnType::Postgres, &ConnType::Mysql));
+    assert!(!migration_preflight_is_mysql_pair(&ConnType::Sqlite, &ConnType::Postgres));
+    assert!(!migration_preflight_is_mysql_pair(&ConnType::SqlServer, &ConnType::Oracle));
+}
+
+#[tokio::test]
+#[ignore = "requires two disposable MySQL instances DBTERM_TEST_MYSQL_PORT and DBTERM_TEST_MYSQL_SECOND_PORT"]
+async fn mysql_migration_target_allows_same_names_only_on_distinct_instances() {
+    use sqlx::Connection;
+    let port = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap();
+    let second_port = std::env::var("DBTERM_TEST_MYSQL_SECOND_PORT").unwrap();
+    let mut source = sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{port}/mysql")).await.unwrap();
+    let mut alias = sqlx::MySqlConnection::connect(&format!("mysql://root@localhost:{port}/mysql")).await.unwrap();
+    let mut distinct = sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{second_port}/mysql")).await.unwrap();
+    let result = mysql_validate_migration_target(&mut source, &mut distinct, "business", "daily", "business", "daily").await;
+    assert!(result.is_ok(), "same names on distinct servers must migrate: {result:?}");
+    let error = mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "business", "daily").await.unwrap_err();
+    assert!(error.contains("源表"), "aliases must not allow overwriting the source: {error}");
+    assert!(mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "archive", "daily").await.is_ok());
+    assert!(mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "business", "daily_copy").await.is_ok());
+    // Repeated checks must release their probe locks and keep both sessions usable.
+    assert!(mysql_validate_migration_target(&mut source, &mut distinct, "business", "daily", "business", "daily").await.is_ok());
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_TYPE='USER LEVEL LOCK' AND OBJECT_NAME LIKE 'dbterm:mig:%'").fetch_one(&mut source).await.unwrap();
+    assert_eq!(locks, 0);
+}
 #[tokio::test]
 #[ignore = "requires explicitly disposable local PostgreSQL DBTERM_TEST_PG_PORT"]
 async fn postgres_failed_restore_reports_and_preserves_backup_when_target_cannot_be_dropped() {

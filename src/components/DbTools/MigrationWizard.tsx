@@ -4,7 +4,7 @@ import { X, ArrowRight, ArrowLeft, Table2, Eye, Check, AlertCircle, ChevronDown,
 import type { ConnConfig } from '../../types'
 import SearchableSelect from './SearchableSelect'
 import { notifySchemaChanged } from '../../utils/schemaRefresh'
-import { recreateObject } from '../../utils/dbCopyPaste'
+import { isTableMigrationSupported, recreateObject } from '../../utils/dbCopyPaste'
 import { MIGRATABLE_DB_TYPES, isMysqlFamily } from '../../utils/sqlDialect'
 import { supportedMigrationStrategies, type MigrationStrategy } from '../../utils/migrationChoices'
 import { migrationResultFailure, migrationResultNotices, markMigrationUnexecuted, migrationVerificationLabel, MIGRATION_BATCH_BOUNDARY } from './migrationRunSafety'
@@ -348,8 +348,12 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
         setError(`目标与源为同一连接和 Schema，将覆盖同名${objLabel}自身。请选择不同的目标 Schema 或连接（同库复制请用「复制粘贴」）`)
         return false
       }
-      if (!isMysqlFamily(srcConnType) || !isMysqlFamily(dstConnType)) {
-        setError('完整定义迁移目前仅支持 MySQL 系数据库，请重新选择连接')
+      if (hasTables && !isTableMigrationSupported(srcConnType, dstConnType)) {
+        setError('当前源/目标数据库组合暂不支持可保真表迁移；目前支持 MySQL 系、PostgreSQL 系和 SQLite')
+        return false
+      }
+      if (hasNonTable && (!isMysqlFamily(srcConnType) || !isMysqlFamily(dstConnType))) {
+        setError('视图、函数和存储过程迁移目前仅支持 MySQL 系数据库')
         return false
       }
     }
@@ -367,7 +371,8 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
   }
 
   const runMigration = async () => {
-    if (!isMysqlFamily(srcConnType) || !isMysqlFamily(dstConnType)
+    if ((hasTables && !isTableMigrationSupported(srcConnType, dstConnType))
+      || (hasNonTable && (!isMysqlFamily(srcConnType) || !isMysqlFamily(dstConnType)))
       || (hasTables && !supportedMigrationStrategies(content).includes(strategy))) {
       setError('当前迁移组合不能保证源表定义一致，已取消执行')
       return

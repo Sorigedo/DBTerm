@@ -6,8 +6,22 @@ export interface SchemaChange { connectionId: string; schema?: string }
 
 const EVENT = 'dbterm:schema-changed'
 
+const pendingChanges = new Map<string, SchemaChange>()
+let flushScheduled = false
+
 export function notifySchemaChanged(connectionId: string, schema?: string) {
-  window.dispatchEvent(new CustomEvent<SchemaChange>(EVENT, { detail: { connectionId, schema } }))
+  const key = `${connectionId}\u0000${schema ?? ''}`
+  pendingChanges.set(key, { connectionId, schema })
+  if (flushScheduled) return
+  flushScheduled = true
+  queueMicrotask(() => {
+    flushScheduled = false
+    const changes = [...pendingChanges.values()]
+    pendingChanges.clear()
+    for (const detail of changes) {
+      window.dispatchEvent(new CustomEvent<SchemaChange>(EVENT, { detail }))
+    }
+  })
 }
 
 export function onSchemaChanged(cb: (d: SchemaChange) => void): () => void {

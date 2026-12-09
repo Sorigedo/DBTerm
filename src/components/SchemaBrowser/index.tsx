@@ -206,7 +206,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   const [importCols, setImportCols]       = useState<string[]>([])
   const [backupOpen, setBackupOpen]       = useState(false)
   const [migrationOpen, setMigrationOpen] = useState(false)
-  // 粘贴：内部剪贴板 + 跨库迁移向导预设
+  // 粘贴：内部剪贴板；跨库表直接执行迁移，向导仍保留给手动高级迁移入口
   const clipboard = useDbClipboard(s => s.clipboard)
   const [pastePreset, setPastePreset] = useState<MigratePreset | null>(null)
   const [dataDiffOpen, setDataDiffOpen]   = useState(false)
@@ -502,7 +502,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_truncate_table', { id: connectionId, schema, table: truncateTarget })
-      load()
+      notifySchemaChanged(connectionId, schema)
       setTruncateTarget(null); setTruncateInput('')
     } catch (e) {
       setDialogError(String(e))
@@ -533,7 +533,6 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           }
         } catch (e) { fails.push(`${name}：${e}`) }
       }
-      load()
       notifySchemaChanged(connectionId, schema)   // 同步刷新左侧库树计数/列表
       if (fails.length) {
         setDialogError(`以下${catLabel}删除失败：\n${fails.join('\n')}`)
@@ -552,7 +551,6 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_rename_table', { id: connectionId, schema, oldName: renameTarget, newName: renameInput.trim() })
-      load()
       notifySchemaChanged(connectionId, schema)
       setRenameTarget(null); setRenameInput('')
     } catch (e) {
@@ -566,7 +564,6 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       await invoke('db_copy_table', { id: connectionId, schema, srcTable: copyTarget, dstTable: copyInput.trim(), copyData: copyWithData })
-      load()
       notifySchemaChanged(connectionId, schema)
       setCopyTarget(null); setCopyInput(''); setCopyWithData(false)
     } catch (e) {
@@ -894,7 +891,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
   function doPasteHere() {
     pasteDbObject(
       { connectionId, connType, schema },
-      { existingNames: new Set(items.map(i => i.name)), openMigrate: setPastePreset, onDone: load },
+      { existingNames: new Set(items.map(i => i.name)), openMigrate: setPastePreset },
     )
   }
 
@@ -1146,8 +1143,8 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
                       <ArrowRightLeft size={12} /> 数据迁移向导
                     </button>
                   )}
-                  {/* 数据对比 D1：MySQL/PG 族 + Oracle / SQL Server / ClickHouse（后端 db_diff_data 支持范围）*/}
-                  {['mysql', 'mariadb', 'tidb', 'oceanBase', 'postgres', 'kingBase', 'openGauss', 'oracle', 'sqlServer', 'clickHouse'].includes(connType) && (
+                  {/* 数据对比 D1：后端已验证无损标量解码和快照的数据库 */}
+                  {['mysql', 'mariadb', 'tidb', 'oceanBase', 'postgres', 'kingBase', 'openGauss', 'sqlite'].includes(connType) && (
                     <button className="sb-ctx-item" onClick={() => { setToolsDropOpen(false); setDataDiffOpen(true) }}>
                       <GitCompare size={12} /> 数据对比 (D1)
                     </button>
@@ -1730,7 +1727,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           connectionId={connectionId} schema={schema} table={importTarget}
           columns={importCols} tables={sorted.map(t => t.name)}
           onClose={() => setImportOpen(false)}
-          onDone={() => { load() }}
+          onDone={() => setImportOpen(false)}
         />
       )}
       {backupOpen && (

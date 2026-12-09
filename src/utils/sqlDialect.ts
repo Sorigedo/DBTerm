@@ -27,13 +27,11 @@ export function dialectFamily(connType: ConnType | string): DialectFamily {
   return 'other'
 }
 
-/**
- * 支持「数据迁移向导」的连接类型单一真源（前端入口过滤 + 向导连接列表共用）。
- * 目前仅 MySQL 族通过后端的完整 SHOW CREATE TABLE 定义复制与校验。
- * 须与后端 db_extra.rs db_migrate_table 的支持范围保持一致。
- */
+/** 支持「数据迁移向导」的关系型连接类型单一真源。 */
 export const MIGRATABLE_DB_TYPES: ConnType[] = [
   'mysql', 'mariadb', 'tidb', 'oceanBase',
+  'postgres', 'kingBase', 'openGauss',
+  'sqlite', 'duckdb', 'sqlServer', 'oracle', 'clickHouse',
 ]
 
 export const isMysqlFamily = (c: ConnType | string) => dialectFamily(c) === 'mysql'

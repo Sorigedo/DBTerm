@@ -68,8 +68,12 @@ test('dialect families group compatible engines', () => {
   assert.equal(dialectFamily('clickHouse'), 'clickhouse')
 })
 
-test('migration exposes only engines with verified full-DDL fidelity', () => {
-  assert.deepEqual(MIGRATABLE_DB_TYPES, ['mysql', 'mariadb', 'tidb', 'oceanBase'])
+test('migration exposes every supported relational engine', () => {
+  assert.deepEqual(MIGRATABLE_DB_TYPES, [
+    'mysql', 'mariadb', 'tidb', 'oceanBase',
+    'postgres', 'kingBase', 'openGauss',
+    'sqlite', 'duckdb', 'sqlServer', 'oracle', 'clickHouse',
+  ])
 })
 
 test('capability helpers encode MySQL-family maintenance differences', () => {

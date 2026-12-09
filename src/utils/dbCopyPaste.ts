@@ -1,11 +1,11 @@
 // 库对象复制/粘贴（Navicat 风格）统一逻辑：
 // - 复制：写入内部剪贴板（供库内粘贴/迁移）+ 系统剪贴板（对象名，供粘贴到外部软件）+ toast。
-// - 粘贴：同库同 schema → 复制表结构+数据并自动改名 _copy/_copyN；跨 schema/连接 → 打开数据迁移向导。
+// - 粘贴：同库同 schema → 复制表结构+数据并改名 _copy/_copyN；跨 schema/连接 → 保持原表名直接迁移，已有目标表覆盖重建。
 import { copyText } from './clipboard'
 import { toast } from '../stores/toastStore'
 import { notifySchemaChanged } from './schemaRefresh'
 import { useDbClipboard, type DbObjRef, type DbObjType } from '../stores/dbClipboardStore'
-import { qid, isMysqlFamily } from './sqlDialect'
+import { qid, isMysqlFamily, MIGRATABLE_DB_TYPES } from './sqlDialect'
 import { relocateMysqlObjectDdl } from './mysqlObjectDdl'
 import type { ConnType } from '../types'
 
@@ -36,6 +36,30 @@ export interface MigratePreset {
   srcTables?: string[]
 }
 
+// 粘贴表默认是「结构 + 数据」。只开放后端已验证结构保真的流式路径；
+// Oracle/SQL Server/ClickHouse 当前仅有受限的数据路径，不能伪装成完整表迁移。
+const FULL_TABLE_MIGRATION_TYPES = new Set([
+  'mysql', 'mariadb', 'tidb', 'oceanBase',
+  'postgres', 'kingBase', 'openGauss', 'sqlite',
+])
+
+/** 与 db_migrate_table 的分支保持一致：特殊引擎只允许同引擎迁移。 */
+export function isTableMigrationSupported(srcType: string, dstType: string): boolean {
+  return (MIGRATABLE_DB_TYPES as string[]).includes(srcType)
+    && (MIGRATABLE_DB_TYPES as string[]).includes(dstType)
+    && FULL_TABLE_MIGRATION_TYPES.has(srcType)
+    && FULL_TABLE_MIGRATION_TYPES.has(dstType)
+}
+
+export function formatPasteBatchFailure(
+  completed: string[], failed: string, total: number, reason: unknown,
+): string {
+  const pending = Math.max(0, total - completed.length - 1)
+  const doneText = completed.length ? `已完成：${completed.join('、')}` : '已完成：无'
+  const pendingText = pending ? `未执行：${pending} 张表` : '未执行：无'
+  return `跨数据库粘贴失败；${doneText}；失败：${failed}；${pendingText}；原因：${String(reason)}`
+}
+
 /** 复制一个库对象：内部剪贴板 + 系统剪贴板(对象名) + 成功 toast */
 export async function copyDbObject(o: DbObjRef): Promise<void> {
   useDbClipboard.getState().copy(o)
@@ -59,7 +83,6 @@ async function duplicateTableInPlace(
   target: { connectionId: string; schema: string },
   srcName: string,
   existing: Set<string> | undefined,
-  onDone?: () => void,
 ): Promise<void> {
   const { invoke } = await import('@tauri-apps/api/core')
   const has = existing ?? new Set<string>()
@@ -74,8 +97,6 @@ async function duplicateTableInPlace(
         srcTable: srcName, dstTable: dst, copyData: true,
       })
       toast.success(`已粘贴为 "${dst}"`)
-      notifySchemaChanged(target.connectionId, target.schema)
-      onDone?.()
       return
     } catch (e) {
       lastErr = String(e)
@@ -88,7 +109,7 @@ async function duplicateTableInPlace(
   toast.error(lastErr || '复制表失败')
 }
 
-// 选一个目标 schema 内不冲突的名字：forceCopy(同库) 必加 _copy；跨库无冲突则保持原名
+// 选一个目标 schema 内不冲突的名字，仅用于同库复制或非表对象重建。
 function uniqueName(base: string, existing: Set<string>, forceCopy: boolean): string {
   if (!forceCopy && !existing.has(base)) return base
   for (let i = 0; i < 500; i++) {
@@ -143,12 +164,12 @@ export async function recreateObject(
 
 /**
  * 把内部剪贴板里的对象粘贴到目标 schema：
- * - 表：同库 → 复制结构+数据(改名 _copy)；跨库/跨连接 → 打开数据迁移向导。
+ * - 表：同库 → 复制结构+数据(改名 _copy)；跨库/跨连接 → 保持原名直接迁移。
  * - 视图/函数/存储过程：重建定义（同库改名 _copy；跨库/跨连接保持原名，冲突再 _copy）。
  */
 export async function pasteDbObject(
   target: { connectionId: string; connType: ConnType; schema: string },
-  opts: { existingNames?: Set<string>; openMigrate: (p: MigratePreset) => void; onDone?: () => void },
+  opts: { existingNames?: Set<string>; openMigrate?: (p: MigratePreset) => void; onDone?: () => void },
 ): Promise<void> {
   const { clipboard: clip, clipboardTables } = useDbClipboard.getState()
   if (!clip) { toast.info('剪贴板为空，请先复制一个对象'); return }
@@ -159,22 +180,69 @@ export async function pasteDbObject(
 
   // ── 表 ──
   if (clip.objType === 'table') {
-    if (!isMysqlFamily(clip.connType) || !isMysqlFamily(target.connType)) {
-      toast.error('此数据库组合尚不能保证完整定义复制，已拒绝粘贴')
-      return
-    }
     if (sameSchema) {
+      if (!isMysqlFamily(clip.connType) || !isMysqlFamily(target.connType)) {
+        toast.error('同库同 Schema 复制目前仅支持 MySQL 系数据库')
+        return
+      }
       // 同库同 schema：逐个复制结构+数据并自动改名（_copy/_copyN）
       for (const name of tableNames) {
-        await duplicateTableInPlace(target, name, opts.existingNames, opts.onDone)
+        await duplicateTableInPlace(target, name, opts.existingNames)
       }
+      notifySchemaChanged(target.connectionId, target.schema)
+      opts.onDone?.()
     } else {
-      // 跨库/跨连接：打开数据迁移向导，预选全部源表（多表则默认全部勾选）
-      opts.openMigrate({
-        srcId: clip.connectionId, srcSchema: clip.schema, srcTable: clip.name,
-        dstId: target.connectionId, dstSchema: target.schema,
-        srcTables: tableNames,
-      })
+      if (!isTableMigrationSupported(clip.connType, target.connType)) {
+        toast.error('当前源/目标数据库组合不支持跨库表迁移，请选择同引擎或通用 SQL 数据库')
+        return
+      }
+      // 跨库/跨连接：直接走统一迁移命令，保持源表名；目标已有同名表时覆盖重建并保留恢复备份。
+      const { invoke } = await import('@tauri-apps/api/core')
+      const completed: string[] = []
+      try {
+        for (const name of tableNames) {
+          try {
+            const result = await invoke<{ migratedRows: number; failedRows: number; errors?: string[] }>('db_migrate_table', {
+              srcId: clip.connectionId,
+              srcSchema: clip.schema,
+              srcTable: name,
+              dstId: target.connectionId,
+              dstSchema: target.schema,
+              dstTable: name,
+              // 粘贴就是迁移：目标同名表按覆盖重建处理，后端会先备份旧表，失败时恢复。
+              strategy: 'replace',
+              batchSize: 500,
+              options: {
+                conflictMode: 'error',
+                content: 'both',
+                whereClause: null,
+                rowLimit: null,
+                disableFk: false,
+                useTransaction: true,
+                errorMode: 'stop',
+                columnMap: null,
+              },
+            })
+            const errors = result.errors ?? []
+            if (result.failedRows > 0 || errors.length > 0) {
+              throw new Error(errors.join('；') || `迁移 ${name} 失败`)
+            }
+            completed.push(name)
+          } catch (e) {
+            toast.error(formatPasteBatchFailure(completed, name, tableNames.length, e))
+            if (completed.length) {
+              notifySchemaChanged(target.connectionId, target.schema)
+              opts.onDone?.()
+            }
+            return
+          }
+        }
+        toast.success(completed.length === 1 ? '已粘贴表到目标数据库' : `已粘贴 ${completed.length} 张表到目标数据库`)
+        notifySchemaChanged(target.connectionId, target.schema)
+        opts.onDone?.()
+      } catch (e) {
+        toast.error(`跨数据库粘贴失败：${String(e)}`)
+      }
     }
     return
   }

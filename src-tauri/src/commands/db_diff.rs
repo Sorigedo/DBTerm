@@ -58,6 +58,8 @@ struct ProgressEvt {
 
 enum DbConn {
     MySql(sqlx::mysql::MySqlConnection, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>),
+    Postgres(sqlx::postgres::PgConnection, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>),
+    Sqlite(sqlx::sqlite::SqliteConnection),
 }
 
 async fn open_conn(id: &str, storage: &State<'_, StorageState>) -> Result<DbConn, String> {
@@ -73,7 +75,25 @@ async fn open_conn(id: &str, storage: &State<'_, StorageState>) -> Result<DbConn
             let (conn, guard) = super::query::mysql_connect(&config, pwd_opt.as_deref()).await?;
             Ok(DbConn::MySql(conn, guard))
         }
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss | ConnType::Oracle | ConnType::SqlServer | ConnType::ClickHouse => Err("当前引擎尚未提供无损类型解码与一致性快照，已拒绝生成可靠性不足的数据对比结果".into()),
+        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
+            let (conn, guard) = super::query::pg_connect(&config, pwd_opt.as_deref()).await?;
+            Ok(DbConn::Postgres(conn, guard))
+        }
+        ConnType::Sqlite => {
+            use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions};
+            use std::str::FromStr;
+            let url = super::query::sqlite_url(&config)?;
+            let conn = SqliteConnectOptions::from_str(&url)
+                .map_err(|e| format!("SQLite URL 解析失败: {e}"))?
+                .read_only(true)
+                .busy_timeout(std::time::Duration::from_secs(30))
+                .log_statements(log::LevelFilter::Off)
+                .connect()
+                .await
+                .map_err(|e| format!("SQLite 连接失败: {e}"))?;
+            Ok(DbConn::Sqlite(conn))
+        }
+        ConnType::Oracle | ConnType::SqlServer | ConnType::ClickHouse | ConnType::Duckdb => Err("当前引擎尚未提供无损类型解码与一致性快照，已拒绝生成可靠性不足的数据对比结果".into()),
         _ => Err("暂不支持此连接类型的数据对比".into()),
     }
 }
@@ -155,6 +175,45 @@ async fn refill(
             let sql = build_chunk_sql(&tbl, &order, pk_cols, chunk.cursor.as_deref(), true)?;
             let sql = sql.replacen("SELECT *", &format!("SELECT {}", chunk.projection.as_deref().unwrap()), 1);
             fetch_rows_mysql(c, &sql).await?
+        }
+        DbConn::Postgres(c, _guard) => {
+            use sqlx::Row;
+            let schema = if schema.is_empty() { "public" } else { schema };
+            if chunk.projection.is_none() {
+                let metadata = sqlx::query("SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position")
+                    .bind(schema).bind(table).fetch_all(&mut *c).await.map_err(|e| e.to_string())?;
+                let projection = metadata.iter().map(|row| {
+                    let name: String = row.try_get("column_name").map_err(|e| e.to_string())?;
+                    let quoted = q(&name, false);
+                    Ok(format!("CAST({quoted} AS TEXT) AS {quoted}"))
+                }).collect::<Result<Vec<_>, String>>()?.join(", ");
+                if projection.is_empty() { return Err("无法读取完整字段投影，已停止对比".into()); }
+                chunk.projection = Some(projection);
+            }
+            let tbl = format!("{}.{}", q(schema, false), q(table, false));
+            let order = pk_cols.iter().map(|c| q(c, false)).collect::<Vec<_>>().join(", ");
+            let sql = build_chunk_sql(&tbl, &order, pk_cols, chunk.cursor.as_deref(), false)?
+                .replacen("SELECT *", &format!("SELECT {}", chunk.projection.as_deref().unwrap()), 1);
+            fetch_rows_pg(c, &sql).await?
+        }
+        DbConn::Sqlite(c) => {
+            use sqlx::Row;
+            let table_ref = if schema.is_empty() || schema == "main" { q(table, false) } else { format!("{}.{}", q(schema, false), q(table, false)) };
+            if chunk.projection.is_none() {
+                let pragma = format!("PRAGMA {}.table_info({})", if schema.is_empty() { "main" } else { schema }, q(table, false));
+                let metadata = sqlx::query(&pragma).fetch_all(&mut *c).await.map_err(|e| e.to_string())?;
+                let projection = metadata.iter().map(|row| {
+                    let name: String = row.try_get("name").map_err(|e| e.to_string())?;
+                    let quoted = q(&name, false);
+                    Ok(format!("CAST({quoted} AS TEXT) AS {quoted}"))
+                }).collect::<Result<Vec<_>, String>>()?.join(", ");
+                if projection.is_empty() { return Err("无法读取完整字段投影，已停止对比".into()); }
+                chunk.projection = Some(projection);
+            }
+            let order = pk_cols.iter().map(|c| q(c, false)).collect::<Vec<_>>().join(", ");
+            let sql = build_chunk_sql(&table_ref, &order, pk_cols, chunk.cursor.as_deref(), false)?
+                .replacen("SELECT *", &format!("SELECT {}", chunk.projection.as_deref().unwrap()), 1);
+            fetch_rows_sqlite(c, &sql).await?
         }
     };
 
@@ -251,6 +310,56 @@ async fn fetch_rows_mysql(
     Ok((cols, rows))
 }
 
+async fn fetch_rows_pg(
+    conn: &mut sqlx::postgres::PgConnection,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
+    use sqlx::{Column, Row, ValueRef};
+    use futures::TryStreamExt;
+    let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
+    let mut cols = Vec::new();
+    let mut rows = Vec::new();
+    let mut budget = super::query_result_budget::ResultBudget::default();
+    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
+        if cols.is_empty() { cols = row.columns().iter().map(|c| c.name().to_owned()).collect(); }
+        budget.start_row()?;
+        let mut values = Vec::with_capacity(cols.len());
+        for i in 0..cols.len() {
+            let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
+            let value = if raw.is_null() { None } else { Some(row.try_get::<String, _>(i).map_err(|e| format!("字段 {} 不是可无损文本: {e}", cols[i]))?) };
+            budget.cell(value.as_deref())?;
+            values.push(value);
+        }
+        rows.push(values);
+    }
+    Ok((cols, rows))
+}
+
+async fn fetch_rows_sqlite(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
+    use sqlx::{Column, Row, ValueRef};
+    use futures::TryStreamExt;
+    let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
+    let mut cols = Vec::new();
+    let mut rows = Vec::new();
+    let mut budget = super::query_result_budget::ResultBudget::default();
+    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
+        if cols.is_empty() { cols = row.columns().iter().map(|c| c.name().to_owned()).collect(); }
+        budget.start_row()?;
+        let mut values = Vec::with_capacity(cols.len());
+        for i in 0..cols.len() {
+            let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
+            let value = if raw.is_null() { None } else { Some(row.try_get::<String, _>(i).map_err(|e| format!("字段 {} 不是可无损文本: {e}", cols[i]))?) };
+            budget.cell(value.as_deref())?;
+            values.push(value);
+        }
+        rows.push(values);
+    }
+    Ok((cols, rows))
+}
+
 // ── PK 辅助 ───────────────────────────────────────────────────────────────────
 
 fn row_pk(col_names: &[String], row: &[Option<String>], pk_cols: &[String]) -> Vec<Option<String>> {
@@ -305,7 +414,12 @@ fn validate_sample_memory(groups: &[&[DiffSample]]) -> Result<(), String> {
 }
 
 fn validate_key_kind(kind: &str, nullable: bool, primary: bool) -> Result<(), String> {
-    if nullable || !primary || !matches!(kind, "tinyint"|"smallint"|"mediumint"|"int"|"bigint") {
+    let normalized = kind.trim().to_ascii_lowercase();
+    let integer = matches!(normalized.as_str(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" |
+        "integer" | "int2" | "int4" | "int8"
+    );
+    if nullable || !primary || !integer {
         return Err("精确对比当前要求完整、非空的整数主键；不支持猜测字符串排序、浮点或小数主键".into());
     }
     Ok(())
@@ -326,9 +440,11 @@ fn validate_chunk_keys(columns: &[String], rows: &[Vec<Option<String>>], keys: &
     Ok(())
 }
 
-async fn prepare_comparison(conn: &mut DbConn, schema: &str, table: &str, keys: &[String]) -> Result<Vec<(String,String,String,String)>,String> {
+async fn prepare_mysql_comparison(conn: &mut DbConn, schema: &str, table: &str, keys: &[String]) -> Result<Vec<(String,String,String,String)>,String> {
     use sqlx::Row;
-    let DbConn::MySql(c, _) = conn;
+    let DbConn::MySql(c, _) = conn else {
+        return Err("内部错误：MySQL 对比预检收到错误的连接类型".into());
+    };
     // Comparison transports Unicode independently of the user's query encoding.
     // A legacy results charset can replace distinct stored characters with '?',
     // which would turn a real difference into a false equality. This changes
@@ -364,6 +480,66 @@ async fn prepare_comparison(conn: &mut DbConn, schema: &str, table: &str, keys: 
     let engine: Option<String> = sqlx::query_scalar("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'").bind(schema).bind(table).fetch_optional(&mut *c).await.map_err(|e| e.to_string())?.flatten();
     if engine.as_deref()!=Some("InnoDB") { return Err("精确对比要求 InnoDB 基础表的一致性快照".into()); }
     Ok(signature)
+}
+
+async fn prepare_comparison(conn: &mut DbConn, schema: &str, table: &str, keys: &[String]) -> Result<Vec<(String,String,String,String)>,String> {
+    match conn {
+        DbConn::MySql(_, _) => prepare_mysql_comparison(conn, schema, table, keys).await,
+        DbConn::Postgres(c, _) => {
+            use sqlx::Row;
+            sqlx::Executor::execute(&mut *c, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(|e| e.to_string())?;
+            let schema = if schema.is_empty() { "public" } else { schema };
+            let rows = sqlx::query("SELECT c.column_name, c.data_type, c.is_nullable, CASE WHEN k.column_name IS NULL THEN '' ELSE 'PRI' END AS column_key, COALESCE(k.ordinal_position, 0) AS key_position FROM information_schema.columns c LEFT JOIN information_schema.key_column_usage k ON k.table_schema=c.table_schema AND k.table_name=c.table_name AND k.column_name=c.column_name AND k.constraint_name IN (SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema=c.table_schema AND table_name=c.table_name AND constraint_type='PRIMARY KEY') WHERE c.table_schema=$1 AND c.table_name=$2 ORDER BY c.ordinal_position")
+                .bind(schema).bind(table).fetch_all(&mut *c).await.map_err(|e| e.to_string())?;
+            if rows.is_empty() { return Err("对比表不存在或无权读取元数据".into()); }
+            let mut actual_keys = Vec::new();
+            let mut signature = Vec::new();
+            for row in rows {
+                let name: String = row.try_get("column_name").map_err(|e| e.to_string())?;
+                let kind: String = row.try_get("data_type").map_err(|e| e.to_string())?;
+                let primary: String = row.try_get("column_key").map_err(|e| e.to_string())?;
+                let nullable: String = row.try_get("is_nullable").map_err(|e| e.to_string())?;
+                let is_primary = primary == "PRI";
+                if is_primary { actual_keys.push(name.clone()); }
+                if keys.contains(&name) { validate_key_kind(&kind, nullable != "NO", is_primary)?; }
+                signature.push((name, kind.clone(), format!("{kind}|{nullable}|{primary}"), String::new()));
+            }
+            actual_keys.sort();
+            let mut expected = keys.to_vec(); expected.sort();
+            if expected != actual_keys || expected.iter().collect::<std::collections::HashSet<_>>().len() != expected.len() { return Err("必须选择完整主键，不能使用重复或非唯一列".into()); }
+            Ok(signature)
+        }
+        DbConn::Sqlite(c) => {
+            use sqlx::Row;
+            sqlx::Executor::execute(&mut *c, "BEGIN").await.map_err(|e| e.to_string())?;
+            let table_q = q(table, false);
+            let pragma = format!("PRAGMA {}.table_info({})", if schema.is_empty() { "main" } else { schema }, table_q);
+            let rows = sqlx::query(&pragma).fetch_all(&mut *c).await.map_err(|e| e.to_string())?;
+            if rows.is_empty() { return Err("对比表不存在或无权读取元数据".into()); }
+            let primary_count = rows.iter().filter(|row| row.try_get::<i64, _>("pk").unwrap_or(0) > 0).count();
+            let rowid_primary_key = primary_count == 1 && rows.iter().any(|row| {
+                row.try_get::<i64, _>("pk").unwrap_or(0) == 1
+                    && row.try_get::<String, _>("type").unwrap_or_default().trim().eq_ignore_ascii_case("INTEGER")
+            });
+            let mut actual_keys = Vec::new();
+            let mut signature = Vec::new();
+            for row in rows {
+                let name: String = row.try_get("name").map_err(|e| e.to_string())?;
+                let kind: String = row.try_get::<String, _>("type").unwrap_or_default();
+                let notnull: i64 = row.try_get("notnull").map_err(|e| e.to_string())?;
+                let pk: i64 = row.try_get("pk").map_err(|e| e.to_string())?;
+                let is_primary = pk > 0;
+                if is_primary { actual_keys.push(name.clone()); }
+                let nullable = notnull == 0 && !(rowid_primary_key && is_primary);
+                if keys.contains(&name) { validate_key_kind(&kind, nullable, is_primary)?; }
+                signature.push((name, kind.clone(), format!("{kind}|{}|{}", if nullable { "YES" } else { "NO" }, if is_primary { "PRI" } else { "" }), String::new()));
+            }
+            actual_keys.sort();
+            let mut expected = keys.to_vec(); expected.sort();
+            if expected != actual_keys || expected.iter().collect::<std::collections::HashSet<_>>().len() != expected.len() { return Err("必须选择完整主键，不能使用重复或非唯一列".into()); }
+            Ok(signature)
+        }
+    }
 }
 
 // ── Tauri 命令 ────────────────────────────────────────────────────────────────
@@ -405,6 +581,45 @@ async fn scan_comparison(
     src_conn: &mut DbConn, src_schema: &str, src_table: &str,
     dst_conn: &mut DbConn, dst_schema: &str, dst_table: &str,
     pk_cols: &[String], mut emit: impl FnMut(ProgressEvt),
+) -> Result<DataDiffResult, String> {
+    let result = scan_comparison_inner(
+        src_conn, src_schema, src_table, dst_conn, dst_schema, dst_table, pk_cols, &mut emit,
+    ).await;
+
+    match result {
+        Ok(value) => {
+            if let Err(error) = finish_transaction(src_conn, true).await {
+                let _ = finish_transaction(src_conn, false).await;
+                let _ = finish_transaction(dst_conn, false).await;
+                return Err(error);
+            }
+            if let Err(error) = finish_transaction(dst_conn, true).await {
+                let _ = finish_transaction(dst_conn, false).await;
+                return Err(error);
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = finish_transaction(src_conn, false).await;
+            let _ = finish_transaction(dst_conn, false).await;
+            Err(error)
+        }
+    }
+}
+
+async fn finish_transaction(conn: &mut DbConn, commit: bool) -> Result<(), String> {
+    let sql = if commit { "COMMIT" } else { "ROLLBACK" };
+    match conn {
+        DbConn::MySql(c, _) => sqlx::Executor::execute(&mut *c, sql).await.map(|_| ()).map_err(|e| e.to_string()),
+        DbConn::Postgres(c, _) => sqlx::Executor::execute(&mut *c, sql).await.map(|_| ()).map_err(|e| e.to_string()),
+        DbConn::Sqlite(c) => sqlx::Executor::execute(&mut *c, sql).await.map(|_| ()).map_err(|e| e.to_string()),
+    }
+}
+
+async fn scan_comparison_inner(
+    src_conn: &mut DbConn, src_schema: &str, src_table: &str,
+    dst_conn: &mut DbConn, dst_schema: &str, dst_table: &str,
+    pk_cols: &[String], emit: &mut impl FnMut(ProgressEvt),
 ) -> Result<DataDiffResult, String> {
     let src_columns = prepare_comparison(src_conn, src_schema, src_table, pk_cols).await?;
     let dst_columns = prepare_comparison(dst_conn, dst_schema, dst_table, pk_cols).await?;
@@ -893,6 +1108,74 @@ mod tests {
         assert!(chunk.needs_refill());
         chunk.done = true;
         assert!(!chunk.needs_refill());
+    }
+
+    #[test]
+    fn comparison_accepts_integer_primary_key_names_from_supported_families() {
+        for kind in ["tinyint", "smallint", "mediumint", "int", "bigint", "integer", "int2", "int4", "int8", "INTEGER"] {
+            assert!(validate_key_kind(kind, false, true).is_ok(), "{kind} should be accepted");
+        }
+        assert!(validate_key_kind("text", false, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn sqlite_chunk_decode_rejects_oversized_result_before_retaining_it() {
+        use sqlx::{Connection, Executor};
+
+        let mut conn = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)").await.unwrap();
+        let value = "x".repeat(crate::commands::query_result_budget::MAX_RESULT_BYTES + 1);
+        sqlx::query("INSERT INTO t (id, value) VALUES (1, ?)")
+            .bind(value)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let error = fetch_rows_sqlite(&mut conn, "SELECT CAST(value AS TEXT) AS value FROM t")
+            .await
+            .unwrap_err();
+        assert!(error.contains("内存安全上限"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_scan_finishes_transactions_on_success_and_error() {
+        use sqlx::{Connection, Executor};
+
+        let mut source = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let mut target = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for conn in [&mut source, &mut target] {
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)").await.unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 'same')").await.unwrap();
+        }
+        let mut source_conn = DbConn::Sqlite(source);
+        let mut target_conn = DbConn::Sqlite(target);
+        let keys = vec!["id".to_string()];
+        scan_comparison(
+            &mut source_conn, "main", "t", &mut target_conn, "main", "t", &keys, |_| {},
+        ).await.unwrap();
+        if let DbConn::Sqlite(conn) = &mut source_conn {
+            conn.execute("BEGIN IMMEDIATE").await.unwrap();
+            conn.execute("ROLLBACK").await.unwrap();
+        }
+
+        let mut source = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let mut target = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        for conn in [&mut source, &mut target] {
+            conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, value TEXT)").await.unwrap();
+        }
+        let mut source_conn = DbConn::Sqlite(source);
+        let mut target_conn = DbConn::Sqlite(target);
+        let error = match scan_comparison(
+            &mut source_conn, "main", "t", &mut target_conn, "main", "t", &keys, |_| {},
+        ).await {
+            Ok(_) => panic!("text primary key must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("整数主键"));
+        if let DbConn::Sqlite(conn) = &mut source_conn {
+            conn.execute("BEGIN IMMEDIATE").await.unwrap();
+            conn.execute("ROLLBACK").await.unwrap();
+        }
     }
 
     #[test]
