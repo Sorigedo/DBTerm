@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useEffect, useRef } from 'react'
+import { useState, useMemo, useCallback, useEffect, useRef, useDeferredValue } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ChevronUp, Filter, X, ArrowUpDown, BarChart2, AlertCircle, Copy, PanelRight, ChevronRight as ChevronRightIcon, Plus, Minus, Check, Clock, CalendarDays, Pencil } from 'lucide-react'
 import type { EditCtx } from './index'
@@ -24,7 +24,7 @@ import { formatDateQuickValue, resolveDateQuickFillKind, type DateQuickFillKind 
 import { planAtomicSave } from './atomicSavePlan'
 import { createSaveLifecycle } from './saveLifecycle'
 import { stageCellUpdate } from './stagedCellUpdates'
-import { projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
+import { isResultViewSettled, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
 import { buildRollbackUpdates, requireRollbackScalarType, rollbackScalarLiteral } from './rollbackSql'
 
 interface QueryResult {
@@ -373,26 +373,32 @@ export default function ResultTable({
   const [filterCol, setFilterCol] = useState<number>(-1) // -1 = 全列
   const [sortCol, setSortCol] = useState<number>(-1)
   const [sortAsc, setSortAsc] = useState(true)
+  // 大结果集过滤/排序放到低优先级渲染，避免输入框每次按键都同步扫描全部行。
+  const deferredFilterText = useDeferredValue(filterText)
+  const deferredFilterCol = useDeferredValue(filterCol)
+  const deferredSortCol = useDeferredValue(sortCol)
+  const deferredSortAsc = useDeferredValue(sortAsc)
   // Store source indices for edits and selected rows; display order is independent.
-  const resultView = useMemo(() => projectResultView(result?.rows ?? [], filterText.trim() ? row => {
-    const q = filterText.trim().toLowerCase()
+  const resultView = useMemo(() => projectResultView(result?.rows ?? [], deferredFilterText.trim() ? row => {
+    const q = deferredFilterText.trim().toLowerCase()
     if (!q) return true
-    return filterCol >= 0 ? (row[filterCol] ?? '').toLowerCase().includes(q)
+    return deferredFilterCol >= 0 ? (row[deferredFilterCol] ?? '').toLowerCase().includes(q)
       : row.some(cell => (cell ?? '').toLowerCase().includes(q))
-  } : undefined, sortCol >= 0 ? (a, b) => {
-    const cmp = compareCellValue(a[sortCol] ?? '', b[sortCol] ?? '')
-    return sortAsc ? cmp : -cmp
-  } : undefined), [result, filterText, filterCol, sortCol, sortAsc])
+  } : undefined, deferredSortCol >= 0 ? (a, b) => {
+    const cmp = compareCellValue(a[deferredSortCol] ?? '', b[deferredSortCol] ?? '')
+    return deferredSortAsc ? cmp : -cmp
+  } : undefined), [result, deferredFilterText, deferredFilterCol, deferredSortCol, deferredSortAsc])
   const filteredRows = resultView.rows
   const filterMatchIndex = useRef(-1)
   useEffect(() => { filterMatchIndex.current = -1 }, [resultView])
   function moveFilterMatch(direction: number) {
-    if (!filterText.trim() || !filteredRows.length) return
+    if (!isResultViewSettled(filterText, deferredFilterText, filterCol, deferredFilterCol, sortCol, deferredSortCol, sortAsc, deferredSortAsc)) return
+    if (!deferredFilterText.trim() || !filteredRows.length) return
     const current = filterMatchIndex.current
     const index = current < 0 ? (direction > 0 ? 0 : filteredRows.length - 1) : (current + direction + filteredRows.length) % filteredRows.length
     filterMatchIndex.current = index
     const absRow = sourceIndexAt(resultView, index)
-    const col = filterCol >= 0 ? filterCol : Math.max(0, filteredRows[index].findIndex(value => (value ?? '').toLowerCase().includes(filterText.trim().toLowerCase())))
+    const col = deferredFilterCol >= 0 ? deferredFilterCol : Math.max(0, filteredRows[index].findIndex(value => (value ?? '').toLowerCase().includes(deferredFilterText.trim().toLowerCase())))
     setFocusedCell({ absRow, col }); setSelectedRows(new Set([String(absRow)]))
     if (viewMode === 'form') setFormIdx(index)
     if (tableScrollRef.current) { tableScrollRef.current.scrollTop = index * GRID_ROW_HEIGHT; syncGridViewport() }

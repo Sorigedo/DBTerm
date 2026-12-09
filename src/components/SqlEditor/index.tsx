@@ -110,6 +110,7 @@ import { appendAuditLog } from '../../utils/auditLog'
 import { markBatchCancelledFrom, markBatchSkippedFrom, updateBatchItem } from './queryBatchCancel'
 import { BatchResultBudget } from './queryBatchMemory'
 import { hasMysqlDelimiterDirective, hasMysqlUserPreparedStmt, hasMysqlUserVariable, isMysqlOnlyScript, splitSqlStatements, stripSqlComments } from './sqlSplit'
+import { canReuseExecutedResult } from './exportReuse'
 import { applySqlVariables, findSqlVariables, type SqlVariable } from './sqlVariables'
 import { columnsOfTable, memberColumnsForAlias, selectAliasColumnsBefore, stripQuoteIdent, tableForAlias } from './sqlCompletion'
 import { affectedRowsDisplay } from './affectedRowsDisplay'
@@ -1730,7 +1731,9 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       sqlToExport = target
       setExportResultSets(priorSets)
     } else {
-      setExportResultSets([])
+      const current = resultRef.current
+      const canReuseCurrent = canReuseExecutedResult(current, target, lastRunSql)
+      setExportResultSets(canReuseCurrent && current ? [{ sql: target, result: current }] : [])
       if (stmts.length > 1) {
         toast.warning(sel
           ? `选中含 ${stmts.length} 条语句，请先执行后再导出多 Sheet Excel`
@@ -1745,7 +1748,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     }
     setExportSql(sqlToExport)
     setExportOpen(true)
-  }, [getSelectedSql, sqlText, connType, multiResultsRef.current])
+  }, [getSelectedSql, sqlText, connType, lastRunSql])
 
   // 执行计划：把当前/选中 SQL 包成对应方言的 EXPLAIN 执行，结果走结果区
   const runExplain = useCallback(() => {

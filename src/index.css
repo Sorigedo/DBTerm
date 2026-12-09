@@ -1252,8 +1252,8 @@ body.tab-dragging .tab.active:hover {
   position: fixed;
   inset: 0;
   background: rgba(0,0,0,0.55);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -9610,8 +9610,8 @@ body.column-dragging .result-th:hover { background: var(--surface); }
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -11065,7 +11065,7 @@ body.resizing {
 /* ── DbTools 通用模态 ────────────────────────────────────────── */
 .dbtool-overlay {
   position: fixed; inset: 0; z-index: 8000;
-  background: rgba(0,0,0,0.55); backdrop-filter: blur(6px);
+  background: rgba(0,0,0,0.55); backdrop-filter: blur(2px);
   display: flex; align-items: center; justify-content: center;
 }
 .dbtool-modal {
@@ -11973,6 +11973,7 @@ html[data-color-scheme="dark"] {
   font-size: 12px;
   font-weight: 600;
   text-align: left;
+  cursor: pointer;
 }
 .export-dock__head:hover { background: var(--surface-hover); }
 .export-dock__head-spacer { flex: 1; }
@@ -11991,7 +11992,8 @@ html[data-color-scheme="dark"] {
 .export-dock__body { border-top: 1px solid var(--border-subtle); }
 .export-dock__list { max-height: min(360px, 52vh); overflow-y: auto; }
 .export-dock__task { padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); }
-.export-dock__task-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.export-dock__task-main { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
+.export-dock__task-main:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .export-dock__task-text { flex: 1; min-width: 0; }
 .export-dock__task-label {
   overflow: hidden;

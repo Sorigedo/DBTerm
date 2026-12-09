@@ -2025,6 +2025,7 @@ pub async fn db_export_table(
                 done,
                 cancelled: false,
                 error: None,
+                phase: None,
             });
         }
     };
@@ -2088,7 +2089,7 @@ pub async fn db_export_table(
         drop(cleanup);
         return super::db_export::db_stream_export(
             id, select_sql, path, format, "utf8".into(), table,
-            task_id.unwrap_or_else(|| format!("table-export-{}", uuid::Uuid::new_v4())), None,
+            task_id.unwrap_or_else(|| format!("table-export-{}", uuid::Uuid::new_v4())), None, None,
             storage, ss_pool, duck_pool, registry, cancel_map, app_handle,
         ).await;
     }
@@ -2140,7 +2141,7 @@ pub async fn db_export_table(
         drop(cleanup);
         return super::db_export::db_stream_export(
             id, select_sql, path, format, "utf8".into(), table,
-            task_id.unwrap_or_else(|| format!("table-export-{}", uuid::Uuid::new_v4())), None,
+            task_id.unwrap_or_else(|| format!("table-export-{}", uuid::Uuid::new_v4())), None, None,
             storage, ss_pool, duck_pool, registry, cancel_map, app_handle,
         ).await;
     }

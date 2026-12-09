@@ -7,7 +7,7 @@ import { notifySchemaChanged } from '../../utils/schemaRefresh'
 import { isTableMigrationSupported, recreateObject } from '../../utils/dbCopyPaste'
 import { MIGRATABLE_DB_TYPES, isMysqlFamily } from '../../utils/sqlDialect'
 import { supportedMigrationStrategies, type MigrationStrategy } from '../../utils/migrationChoices'
-import { migrationResultFailure, migrationResultNotices, markMigrationUnexecuted, migrationVerificationLabel, MIGRATION_BATCH_BOUNDARY } from './migrationRunSafety'
+import { migrationResultFailure, migrationResultNotices, markMigrationUnexecuted, migrationStageLabel, migrationVerificationLabel, MIGRATION_BATCH_BOUNDARY } from './migrationRunSafety'
 import type { MigrationVerificationResult } from './migrationRunSafety'
 
 interface Props {
@@ -110,11 +110,11 @@ function SelectField({ label, value, onChange, options }: {
   )
 }
 
-function ProgressBar({ value, max, color = 'var(--accent)' }: { value: number; max: number; color?: string }) {
+function ProgressBar({ value, max, color = 'var(--accent)', indeterminate = false }: { value: number; max: number; color?: string; indeterminate?: boolean }) {
   const pct = max > 0 ? Math.min(100, Math.round((value / max) * 100)) : 0
   return (
     <div style={{ width: '100%', height: 6, background: 'var(--surface-2)', borderRadius: 3, overflow: 'hidden' }}>
-      <div className={max > 0 ? undefined : 'migration-progress-indeterminate'} style={{ width: max > 0 ? `${pct}%` : '35%', height: '100%', background: color, borderRadius: 3, transition: 'width 0.2s' }} />
+      <div className={indeterminate || max <= 0 ? 'migration-progress-indeterminate' : undefined} style={{ width: indeterminate || max <= 0 ? '35%' : `${pct}%`, height: '100%', background: color, borderRadius: 3, transition: 'width 0.2s' }} />
     </div>
   )
 }
@@ -221,10 +221,10 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
   const [loading] = useState(false)
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !migrating) onClose() }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  }, [migrating, onClose])
 
   // Load src schemas when srcId changes
   useEffect(() => {
@@ -829,7 +829,11 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
                 耗时 {(elapsed / 1000).toFixed(1)}s
               </span>
             </div>
-            <ProgressBar value={tableProgress.filter(t => t.done).length} max={selectedObjs.length} />
+            <ProgressBar
+              value={tableProgress.filter(t => t.done).length}
+              max={selectedObjs.length}
+              indeterminate={migrating && tableProgress.filter(t => t.done).length === 0}
+            />
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflow: 'auto' }}>
               {tableProgress.map((tp, i) => {
@@ -848,7 +852,7 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
                       background: tp.error ? 'rgba(220,38,38,0.1)' : tp.done ? 'rgba(22,163,74,0.1)' : i === currentTableIdx ? 'var(--accent-bg)' : 'var(--surface)',
                       color: tp.error ? '#dc2626' : tp.done ? '#16a34a' : i === currentTableIdx ? 'var(--accent)' : 'var(--text-muted)',
                     }}>
-                      {tp.stage}
+                      {migrationStageLabel(tp.stage)}
                     </span>
                     {tp.totalRows > 0 && (
                       <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -856,8 +860,16 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
                       </span>
                     )}
                   </div>
-                  {tp.totalRows > 0 && !tp.error && (
-                    <ProgressBar value={tp.migratedRows} max={tp.totalRows} color={tp.done ? '#16a34a' : 'var(--accent)'} />
+                  {!tp.error && !tp.done && i === currentTableIdx && (
+                    <ProgressBar
+                      value={tp.migratedRows}
+                      max={tp.totalRows}
+                      color="var(--accent)"
+                      indeterminate={migrating && tp.stage !== 'migrating'}
+                    />
+                  )}
+                  {tp.totalRows > 0 && !tp.error && tp.done && (
+                    <ProgressBar value={tp.migratedRows} max={tp.totalRows} color="var(--success)" />
                   )}
                   {tp.error && (
                     <div style={{ fontSize: 11, color: 'var(--error)', marginTop: 4 }}>{tp.error}</div>
@@ -871,7 +883,9 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
             </div>
 
             {migrating && (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>迁移进行中，请勿关闭窗口…</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>
+                当前阶段会随数据库响应更新；已写入行数才会计入进度。迁移进行中暂不能关闭窗口。
+              </div>
             )}
           </div>
         )
@@ -913,7 +927,7 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
               {tableProgress.map(tp => (
                 <div key={`${tp.objType ?? 'table'}::${tp.table}`} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 12, color: tp.error ? 'var(--error)' : 'var(--text)' }}>
                   <span style={{ fontFamily: 'var(--font-mono)' }}>{tp.table}</span>
-                  <span>{tp.stage}</span>
+                  <span>{migrationStageLabel(tp.stage)}</span>
                 </div>
               ))}
             </div>
@@ -971,7 +985,7 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
   }
 
   return createPortal(
-    <div className="cdlg-overlay" onMouseDown={onClose}>
+    <div className="cdlg-overlay" onMouseDown={() => { if (!migrating) onClose() }}>
       <div
         className="cdlg-box"
         onMouseDown={e => e.stopPropagation()}

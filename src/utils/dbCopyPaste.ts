@@ -4,9 +4,10 @@
 import { copyText } from './clipboard'
 import { toast } from '../stores/toastStore'
 import { notifySchemaChanged } from './schemaRefresh'
-import { useDbClipboard, type DbObjRef, type DbObjType } from '../stores/dbClipboardStore'
+import { syncDbClipboardFromStorage, useDbClipboard, type DbObjRef, type DbObjType } from '../stores/dbClipboardStore'
 import { qid, isMysqlFamily, MIGRATABLE_DB_TYPES } from './sqlDialect'
 import { relocateMysqlObjectDdl } from './mysqlObjectDdl'
+import { makeTableMigratePreset, type MigratePreset } from './dbCopyPastePlan'
 import type { ConnType } from '../types'
 
 export const OBJ_LABEL: Record<DbObjType, string> = {
@@ -26,15 +27,7 @@ export function dedupeKeyEvent(ev: { __dbObjHandled?: boolean } | null | undefin
   return true
 }
 
-export interface MigratePreset {
-  srcId: string
-  srcSchema: string
-  srcTable: string
-  dstId: string
-  dstSchema: string
-  /** 多表迁移时的全部源表（含 srcTable）；单表时省略 */
-  srcTables?: string[]
-}
+export type { MigratePreset } from './dbCopyPastePlan'
 
 // 粘贴表默认是「结构 + 数据」。只开放后端已验证结构保真的流式路径；
 // Oracle/SQL Server/ClickHouse 当前仅有受限的数据路径，不能伪装成完整表迁移。
@@ -171,6 +164,8 @@ export async function pasteDbObject(
   target: { connectionId: string; connType: ConnType; schema: string },
   opts: { existingNames?: Set<string>; openMigrate?: (p: MigratePreset) => void; onDone?: () => void },
 ): Promise<void> {
+  // 多窗口各自拥有独立 Zustand 实例；粘贴前再读一次共享剪贴板，避免复制发生在另一窗口时状态滞后。
+  syncDbClipboardFromStorage()
   const { clipboard: clip, clipboardTables } = useDbClipboard.getState()
   if (!clip) { toast.info('剪贴板为空，请先复制一个对象'); return }
 
@@ -196,53 +191,17 @@ export async function pasteDbObject(
         toast.error('当前源/目标数据库组合不支持跨库表迁移，请选择同引擎或通用 SQL 数据库')
         return
       }
-      // 跨库/跨连接：直接走统一迁移命令，保持源表名；目标已有同名表时覆盖重建并保留恢复备份。
-      const { invoke } = await import('@tauri-apps/api/core')
-      const completed: string[] = []
-      try {
-        for (const name of tableNames) {
-          try {
-            const result = await invoke<{ migratedRows: number; failedRows: number; errors?: string[] }>('db_migrate_table', {
-              srcId: clip.connectionId,
-              srcSchema: clip.schema,
-              srcTable: name,
-              dstId: target.connectionId,
-              dstSchema: target.schema,
-              dstTable: name,
-              // 粘贴就是迁移：目标同名表按覆盖重建处理，后端会先备份旧表，失败时恢复。
-              strategy: 'replace',
-              batchSize: 500,
-              options: {
-                conflictMode: 'error',
-                content: 'both',
-                whereClause: null,
-                rowLimit: null,
-                disableFk: false,
-                useTransaction: true,
-                errorMode: 'stop',
-                columnMap: null,
-              },
-            })
-            const errors = result.errors ?? []
-            if (result.failedRows > 0 || errors.length > 0) {
-              throw new Error(errors.join('；') || `迁移 ${name} 失败`)
-            }
-            completed.push(name)
-          } catch (e) {
-            toast.error(formatPasteBatchFailure(completed, name, tableNames.length, e))
-            if (completed.length) {
-              notifySchemaChanged(target.connectionId, target.schema)
-              opts.onDone?.()
-            }
-            return
-          }
-        }
-        toast.success(completed.length === 1 ? '已粘贴表到目标数据库' : `已粘贴 ${completed.length} 张表到目标数据库`)
-        notifySchemaChanged(target.connectionId, target.schema)
-        opts.onDone?.()
-      } catch (e) {
-        toast.error(`跨数据库粘贴失败：${String(e)}`)
+      // 跨库/跨连接：打开原有迁移页面，由页面负责冲突策略、执行进度和结果校验。
+      // 这里不能绕过向导直接调用后端，否则用户看不到迁移页面，也无法确认迁移选项。
+      if (!opts.openMigrate) {
+        toast.error('无法打开跨数据库迁移页面，请从数据库对象列表执行粘贴')
+        return
       }
+      opts.openMigrate(makeTableMigratePreset(
+        { connectionId: clip.connectionId, schema: clip.schema },
+        { connectionId: target.connectionId, schema: target.schema },
+        tableNames,
+      ))
     }
     return
   }

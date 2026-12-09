@@ -10,7 +10,7 @@ on:
         description: '本次发布说明，会追加到 Release 正文顶部'
         required: false
         default: |
-          ## DBTerm v0.2.6
+          ## DBTerm v0.2.7
 
           - 修复表结构编辑中索引、外键、触发器和字段属性无法正确保存的问题。
           - 完善 SQL Server、PostgreSQL 及兼容数据库的字段与主键修改。

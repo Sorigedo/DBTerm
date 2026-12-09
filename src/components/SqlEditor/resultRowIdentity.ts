@@ -2,6 +2,22 @@ export interface ResultRowIdentity<T> { row: T; sourceIndex: number }
 
 export interface ResultRowView<T> { rows: T[]; sourceIndices: number[] | null }
 
+export function isResultViewSettled(
+  filterText: string,
+  deferredFilterText: string,
+  filterCol: number,
+  deferredFilterCol: number,
+  sortCol: number,
+  deferredSortCol: number,
+  sortAsc: boolean,
+  deferredSortAsc: boolean,
+): boolean {
+  return filterText === deferredFilterText
+    && filterCol === deferredFilterCol
+    && sortCol === deferredSortCol
+    && sortAsc === deferredSortAsc
+}
+
 /** Reuse untouched rows; filtered/sorted views store numbers, not one object per row. */
 export function projectResultView<T>(
   rows: T[], include?: (row: T) => boolean, compare?: (left: T, right: T) => number,

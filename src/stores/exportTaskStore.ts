@@ -25,6 +25,19 @@ export interface ExportTask {
 
 // 取消函数存在 store 外部，避免 Zustand 状态含不可序列化对象。
 const cancelHandlers = new Map<string, () => void | Promise<void>>()
+const restoreHandlers = new Map<string, () => void>()
+
+export function registerExportRestoreHandler(id: string, handler: () => void) {
+  restoreHandlers.set(id, handler)
+}
+
+export function unregisterExportRestoreHandler(id: string) {
+  restoreHandlers.delete(id)
+}
+
+export function getExportRestoreHandler(id: string) {
+  return restoreHandlers.get(id)
+}
 
 export function registerExportCancelHandler(id: string, handler: () => void | Promise<void>) {
   cancelHandlers.set(id, handler)
@@ -47,6 +60,7 @@ interface ExportTaskState {
   clearDone: () => void
   expanded: boolean
   setExpanded: (expanded: boolean) => void
+  toggleExpanded: () => void
 }
 
 export const useExportTaskStore = create<ExportTaskState>((set) => ({
@@ -78,15 +92,18 @@ export const useExportTaskStore = create<ExportTaskState>((set) => ({
 
   removeTask: (id) => {
     cancelHandlers.delete(id)
+    restoreHandlers.delete(id)
     set(s => ({ tasks: s.tasks.filter(t => t.id !== id) }))
   },
 
   clearDone: () => {
     set(s => {
       s.tasks.filter(t => t.status !== 'running').forEach(t => cancelHandlers.delete(t.id))
+      s.tasks.filter(t => t.status !== 'running').forEach(t => restoreHandlers.delete(t.id))
       return { tasks: s.tasks.filter(t => t.status === 'running') }
     })
   },
 
   setExpanded: (expanded) => set({ expanded }),
+  toggleExpanded: () => set(s => ({ expanded: !s.expanded })),
 }))

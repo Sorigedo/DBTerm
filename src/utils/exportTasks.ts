@@ -3,6 +3,19 @@ import { invoke } from '@tauri-apps/api/core'
 import { toast } from '../stores/toastStore'
 import { registerExportCancelHandler, unregisterExportCancelHandler, useExportTaskStore, type ExportTask } from '../stores/exportTaskStore'
 
+const PROGRESS_UI_INTERVAL_MS = 250
+const progressUiAt = new Map<string, number>()
+
+export function shouldPublishExportProgress(taskId: string, done = false): boolean {
+  const now = Date.now()
+  if (done || now - (progressUiAt.get(taskId) ?? 0) >= PROGRESS_UI_INTERVAL_MS) {
+    progressUiAt.set(taskId, now)
+    if (done) window.setTimeout(() => progressUiAt.delete(taskId), 0)
+    return true
+  }
+  return false
+}
+
 export interface ExportProgressEvent {
   rows: number
   elapsed_ms: number
@@ -11,6 +24,7 @@ export interface ExportProgressEvent {
   done: boolean
   cancelled: boolean
   error: string | null
+  phase?: 'query' | 'writing'
 }
 
 interface MongoExportProgressEvent {
@@ -124,13 +138,25 @@ export function queueLocalTextExport(
   })
 }
 
-export function updateExportTaskFromProgress(taskId: string, progress: ExportProgressEvent) {
+export function updateExportTaskFromProgress(taskId: string, progress: ExportProgressEvent, alreadyThrottled = false) {
+  if (!alreadyThrottled && !shouldPublishExportProgress(taskId, progress.done)) return
   const store = useExportTaskStore.getState()
+  const speed = progress.rows_per_sec > 0
+    ? progress.rows_per_sec
+    : progress.elapsed_ms > 0 && progress.rows > 0
+    ? Math.max(1, Math.round(progress.rows * 1000 / progress.elapsed_ms))
+    : undefined
   store.updateTask(taskId, {
     progressRows: progress.rows,
-    speed: progress.rows_per_sec,
+    speed,
     fileBytes: progress.file_bytes || undefined,
-    message: progress.done ? undefined : `已导出 ${progress.rows.toLocaleString()} 行`,
+    message: progress.done
+      ? undefined
+      : progress.phase === 'query'
+      ? '数据库正在执行查询…'
+      : progress.phase === 'writing'
+      ? '正在写入导出文件…'
+      : `已导出 ${progress.rows.toLocaleString()} 行`,
   })
 }
 
@@ -190,6 +216,7 @@ export async function queueTableExport(options: TableExportOptions): Promise<str
     })
     if (!message.includes('已取消')) toast.error(`导出失败：${message}`)
   }).finally(() => {
+    progressUiAt.delete(taskId)
     unlisten()
   })
 

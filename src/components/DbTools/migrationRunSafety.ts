@@ -25,6 +25,21 @@ export function markMigrationUnexecuted<T extends { stage: string; done: boolean
   return items.map((item, index) => index < start || item.done ? item : { ...item, stage: '未执行', unexecuted: true })
 }
 
+const MIGRATION_STAGE_LABELS: Record<string, string> = {
+  preparing: '准备连接',
+  checking_target: '检查目标',
+  reading: '读取源数据',
+  preparing_target: '准备目标表',
+  writing: '写入数据',
+  migrating: '迁移中',
+  verifying: '校验数据',
+  done: '完成',
+}
+
+export function migrationStageLabel(stage: string): string {
+  return MIGRATION_STAGE_LABELS[stage] ?? stage
+}
+
 export interface MigrationVerificationResult {
   table: string
   srcCount: number

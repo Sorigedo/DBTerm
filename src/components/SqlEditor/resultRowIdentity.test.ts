@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { projectResultRows, rowRangeSourceIndices, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity.ts'
+import { projectResultRows, rowRangeSourceIndices, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices, isResultViewSettled } from './resultRowIdentity.ts'
+
+test('deferred result matching is blocked until filter and sort state catches up', () => {
+  assert.equal(isResultViewSettled('new', 'old', 1, 0, 2, 2, false, true), false)
+  assert.equal(isResultViewSettled('new', 'new', 1, 1, 2, 2, true, true), true)
+})
 
 test('unfiltered result view shares original rows without per-row identities or copied arrays', () => {
   const rows = Array.from({ length: 100000 }, (_, i) => [String(i)])

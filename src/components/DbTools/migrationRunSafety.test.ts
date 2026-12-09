@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { migrationResultFailure, migrationResultNotices, markMigrationUnexecuted, migrationVerificationLabel } from './migrationRunSafety.ts'
+import { migrationResultFailure, migrationResultNotices, markMigrationUnexecuted, migrationStageLabel, migrationVerificationLabel } from './migrationRunSafety.ts'
 
 test('migration nonzero failures and reported errors halt the batch', () => {
   assert.match(migrationResultFailure({ failedRows: 2, errors: ['duplicate'] }, 'replace') ?? '', /2/)
@@ -25,6 +25,12 @@ test('fail-stop marks remaining objects unexecuted and preserves prior results',
   assert.equal(result[2].done, false)
   assert.equal(result[2].stage, '未执行')
   assert.equal(result[2].unexecuted, true)
+})
+
+test('migration stages use clear Chinese labels and preserve unknown backend stages', () => {
+  assert.equal(migrationStageLabel('checking_target'), '检查目标')
+  assert.equal(migrationStageLabel('writing'), '写入数据')
+  assert.equal(migrationStageLabel('future_stage'), 'future_stage')
 })
 
 test('equal row counts never claim complete content equality', () => {

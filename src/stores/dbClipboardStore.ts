@@ -3,6 +3,8 @@ import type { ConnType } from '../types'
 
 export type DbObjType = 'table' | 'view' | 'function' | 'procedure'
 
+const DB_CLIPBOARD_STORAGE_KEY = 'dbterm-db-object-clipboard'
+
 /** 库树中一个可被选中/复制的对象（表/视图/函数/存储过程） */
 export interface DbObjRef {
   connectionId: string
@@ -10,6 +12,49 @@ export interface DbObjRef {
   schema: string
   objType: DbObjType
   name: string
+}
+
+export interface SerializedDbClipboard {
+  clipboard: DbObjRef
+  clipboardTables: string[]
+}
+
+function isDbObjRef(value: unknown): value is DbObjRef {
+  if (!value || typeof value !== 'object') return false
+  const o = value as Partial<DbObjRef>
+  return typeof o.connectionId === 'string'
+    && typeof o.connType === 'string'
+    && typeof o.schema === 'string'
+    && (o.objType === 'table' || o.objType === 'view' || o.objType === 'function' || o.objType === 'procedure')
+    && typeof o.name === 'string'
+}
+
+export function serializeDbClipboard(clipboard: DbObjRef, clipboardTables: string[]): string {
+  return JSON.stringify({ clipboard, clipboardTables })
+}
+
+export function deserializeDbClipboard(raw: string | null | undefined): SerializedDbClipboard | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<SerializedDbClipboard>
+    if (!isDbObjRef(parsed.clipboard) || !Array.isArray(parsed.clipboardTables)
+      || parsed.clipboardTables.some(name => typeof name !== 'string')) return null
+    const names = parsed.clipboardTables.filter(Boolean)
+    return { clipboard: parsed.clipboard, clipboardTables: names.length ? names : [parsed.clipboard.name] }
+  } catch {
+    return null
+  }
+}
+
+function readPersistedClipboard(): SerializedDbClipboard | null {
+  try { return deserializeDbClipboard(globalThis.localStorage?.getItem(DB_CLIPBOARD_STORAGE_KEY)) } catch { return null }
+}
+
+function persistClipboard(clipboard: DbObjRef | null, clipboardTables: string[] = []): void {
+  try {
+    if (clipboard) globalThis.localStorage?.setItem(DB_CLIPBOARD_STORAGE_KEY, serializeDbClipboard(clipboard, clipboardTables))
+    else globalThis.localStorage?.removeItem(DB_CLIPBOARD_STORAGE_KEY)
+  } catch { /* 当前窗口仍可继续使用内存剪贴板 */ }
 }
 
 export function sameObj(a: DbObjRef | null, b: DbObjRef | null): boolean {
@@ -35,14 +80,42 @@ interface DbClipboardState {
   clear:    () => void
 }
 
+const persisted = readPersistedClipboard()
+
 export const useDbClipboard = create<DbClipboardState>((set) => ({
   pasteTarget: null,
   setPasteTarget: (pasteTarget) => set({ pasteTarget }),
   selected: null,
-  clipboard: null,
-  clipboardTables: [],
+  clipboard: persisted?.clipboard ?? null,
+  clipboardTables: persisted?.clipboardTables ?? [],
   select:   (selected) => set({ selected }),
-  copy:     (clipboard) => set({ clipboard, clipboardTables: [clipboard.name] }),
-  copyMany: (primary, names) => set({ clipboard: primary, clipboardTables: names }),
-  clear:    () => set({ clipboard: null, clipboardTables: [] }),
+  copy:     (clipboard) => {
+    const clipboardTables = [clipboard.name]
+    set({ clipboard, clipboardTables })
+    persistClipboard(clipboard, clipboardTables)
+  },
+  copyMany: (primary, names) => {
+    const clipboardTables = names.filter(Boolean)
+    set({ clipboard: primary, clipboardTables })
+    persistClipboard(primary, clipboardTables)
+  },
+  clear:    () => {
+    set({ clipboard: null, clipboardTables: [] })
+    persistClipboard(null)
+  },
 }))
+
+/** 从共享存储同步其他 WebView 窗口刚复制的数据库对象。 */
+export function syncDbClipboardFromStorage(): void {
+  const next = readPersistedClipboard()
+  useDbClipboard.setState({
+    clipboard: next?.clipboard ?? null,
+    clipboardTables: next?.clipboardTables ?? [],
+  })
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === DB_CLIPBOARD_STORAGE_KEY) syncDbClipboardFromStorage()
+  })
+}

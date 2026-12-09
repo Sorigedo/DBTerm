@@ -190,6 +190,20 @@ pub struct ExportProgressEvt {
     pub done: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    pub phase: Option<String>,
+}
+
+fn emit_export_phase(app: &tauri::AppHandle, event: &str, phase: &str) {
+    let _ = app.emit(event, serde_json::json!({
+        "rows": 0,
+        "elapsed_ms": 0,
+        "rows_per_sec": 0,
+        "file_bytes": 0,
+        "done": false,
+        "cancelled": false,
+        "error": null,
+        "phase": phase,
+    }));
 }
 
 // ── 连接 ──────────────────────────────────────────────────────────────────────
@@ -758,8 +772,7 @@ impl XlsxWriter {
 
 fn xlsx_sheet_options() -> zip::write::SimpleFileOptions {
     zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(1))
+        .compression_method(zip::CompressionMethod::Stored)
         .large_file(true)
 }
 
@@ -782,6 +795,12 @@ fn xlsx_col_ref(mut col: usize) -> String {
 }
 
 fn push_xml_text(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'' | b'_' | 0..=31))
+        && !s.contains('\u{FFFE}') && !s.contains('\u{FFFF}')
+    {
+        out.push_str(s);
+        return;
+    }
     for (index,ch) in s.char_indices() {
         // Escape a literal OOXML escape prefix so Excel never interprets user
         // text such as _x0041_ as the character A.
@@ -879,7 +898,7 @@ fn mysql_export_cell(row: &sqlx::mysql::MySqlRow, i: usize, kind: MySqlExportCel
         // Decode its UTF-8 text directly, without parsing into floating-point JSON
         // values (which would round high-precision decimals or large integers).
         MySqlExportCellKind::Json => row.try_get_unchecked::<Option<String>, _>(i).ok().flatten(),
-        MySqlExportCellKind::Text => row.try_get::<Option<String>, _>(i).ok().flatten()
+        MySqlExportCellKind::Text => row.try_get_unchecked::<Option<String>, _>(i).ok().flatten()
             .or_else(|| row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().and_then(|b| String::from_utf8(b).ok())),
         MySqlExportCellKind::Bytes => row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten()
             .map(|b| String::from_utf8(b).unwrap_or_else(|e| format!("0x{}", hex::encode(e.into_bytes())))),
@@ -897,15 +916,16 @@ pub(crate) fn mysql_export_values_checked(row: &sqlx::mysql::MySqlRow) -> Result
 
 /// Never confuse a failed conversion with a genuine protocol NULL.
 fn mysql_export_cell_checked(row: &sqlx::mysql::MySqlRow, i: usize, kind: MySqlExportCellKind) -> Result<Option<String>, String> {
-    use sqlx::{Column, Row, TypeInfo, Decode, MySql};
+    use sqlx::{Column, Row, TypeInfo, Decode, MySql, ValueRef};
     let fail = || format!("列 {}（{}）无法无损导出，已停止且未发布文件", row.column(i).name(), row.column(i).type_info().name());
     let raw = row.try_get_raw(i).map_err(|_| fail())?;
-    let bytes = match <&[u8] as Decode<MySql>>::decode(raw) {
-        Ok(bytes) => bytes,
-        Err(error) if error.is::<sqlx::error::UnexpectedNullError>() => return Ok(None),
-        Err(_) => return Err(fail()),
-    };
+    if raw.is_null() {
+        if matches!(kind, MySqlExportCellKind::Date | MySqlExportCellKind::DateTime)
+            && row.try_get_unchecked::<Vec<u8>, _>(i).is_ok() { return Err(fail()); }
+        return Ok(None);
+    }
     if matches!(kind, MySqlExportCellKind::Bytes) {
+        let bytes = <&[u8] as Decode<MySql>>::decode(raw).map_err(|_| fail())?;
         return Ok(Some(format!("0x{}", hex::encode(bytes))));
     }
     if row.column(i).type_info().name().eq_ignore_ascii_case("YEAR") {
@@ -1365,7 +1385,7 @@ async fn export_mysql(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1424,7 +1444,7 @@ async fn export_pg(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1473,7 +1493,7 @@ async fn export_sqlite(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1501,6 +1521,7 @@ async fn export_xlsx_mysql(
             let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
             cell_kinds = mysql_export_cell_kinds(row.columns());
             xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
+            emit_export_phase(app, event, "writing");
             cols = Some(names);
         }
         let col_names = cols.as_ref().unwrap();
@@ -1517,7 +1538,7 @@ async fn export_xlsx_mysql(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1560,7 +1581,7 @@ async fn export_xlsx_pg(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1601,7 +1622,7 @@ async fn export_xlsx_sqlite(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -1681,7 +1702,7 @@ async fn export_sqlserver(
                     let _ = app.emit(event, ExportProgressEvt {
                         rows, elapsed_ms: ms,
                         rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None,
+                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                     });
                 }
             }
@@ -1750,7 +1771,7 @@ async fn export_xlsx_sqlserver(
                     let _ = app.emit(event, ExportProgressEvt {
                         rows, elapsed_ms: ms,
                         rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None,
+                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                     });
                 }
             }
@@ -1811,7 +1832,7 @@ async fn export_clickhouse_tcp(
                 let _ = app.emit(event, ExportProgressEvt {
                     rows, elapsed_ms: ms,
                     rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                    file_bytes: 0, done: false, cancelled: false, error: None,
+                    file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                 });
             }
         }
@@ -1859,7 +1880,7 @@ async fn export_xlsx_clickhouse_tcp(
                 let _ = app.emit(event, ExportProgressEvt {
                     rows, elapsed_ms: ms,
                     rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                    file_bytes: 0, done: false, cancelled: false, error: None,
+                    file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                 });
             }
         }
@@ -1956,7 +1977,7 @@ async fn export_clickhouse_http_rows(
                     let _ = app.emit(event, ExportProgressEvt {
                         rows, elapsed_ms: ms,
                         rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None,
+                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                     });
                 }
             }
@@ -2170,7 +2191,7 @@ async fn export_duckdb_via_temp_csv(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -2217,7 +2238,7 @@ async fn export_xlsx_duckdb_via_temp_csv(
             let _ = app.emit(event, ExportProgressEvt {
                 rows, elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None,
+                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
             });
         }
     }
@@ -2264,7 +2285,7 @@ async fn export_oracle(
                     let _ = app.emit(event, ExportProgressEvt {
                         rows, elapsed_ms: ms,
                         rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None,
+                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                     });
                 }
             } else {
@@ -2309,7 +2330,7 @@ async fn export_xlsx_oracle(
                     let _ = app.emit(event, ExportProgressEvt {
                         rows, elapsed_ms: ms,
                         rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None,
+                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
                     });
                 }
             } else {
@@ -2377,6 +2398,7 @@ pub async fn db_stream_export(
     encoding: String,
     insert_table: String,
     task_id: String,
+    cancel_token: Option<String>,
     database: Option<String>,
     storage: State<'_, StorageState>,
     ss_pool: State<'_, SsPool>,
@@ -2399,7 +2421,21 @@ pub async fn db_stream_export(
     let _registration = ExportCancelRegistration { map: Arc::clone(&cancel_map), task_id: task_id.clone(), flag: Arc::clone(&cancel) };
     let event = format!("export_progress_{task_id}");
     let start = Instant::now();
-    let result = db_stream_export_staged(id, sql, staged.path.clone(), format, encoding, insert_table, task_id, database, storage, ss_pool, duck_pool, registry, app.clone(), Arc::clone(&cancel)).await
+    emit_export_phase(&app, &event, "query");
+    let registration = cancel_token.as_ref()
+        .map(|token| crate::commands::query::abort_register_for(token, &id))
+        .transpose()?;
+    let (_abort_guard, abort_rx) = registration.map_or((None, None), |(guard, rx)| (Some(guard), Some(rx)));
+    let run = db_stream_export_staged(id, sql, staged.path.clone(), format, encoding, insert_table, task_id, database, storage, ss_pool, duck_pool, registry, app.clone(), Arc::clone(&cancel));
+    let result = if let Some(mut abort_rx) = abort_rx {
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => result,
+            _ = &mut abort_rx => Err("导出已取消".to_string()),
+        }
+    } else {
+        run.await
+    }
         .and_then(|rows| {
             if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
             staged.commit()?;
@@ -2414,7 +2450,7 @@ pub async fn db_stream_export(
     let _ = app.emit(&event, ExportProgressEvt { rows, elapsed_ms,
         rows_per_sec: if elapsed_ms > 0 { rows * 1000 / elapsed_ms } else { 0 },
         file_bytes: if result.is_ok() { std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0) } else { 0 },
-        done: true, cancelled, error,
+        done: true, cancelled, error, phase: None,
     });
     result
 }
@@ -3481,9 +3517,8 @@ mod archive_tests {
     }
 
     #[test]
-    fn xlsx_writer_deflates_large_worksheet_xml_with_fast_level() {
-        assert_eq!(xlsx_sheet_options().get_compression_level(), Some(1));
-        let id = unique_id("xlsx-fast-deflate-sheet");
+    fn xlsx_writer_stores_large_worksheet_xml_without_cpu_heavy_compression() {
+        let id = unique_id("xlsx-fast-stored-sheet");
         let output = std::env::temp_dir().join(format!("{id}.xlsx"));
         let file = std::fs::File::create(&output).unwrap();
         let mut writer = XlsxWriter::new(file).unwrap();
@@ -3495,7 +3530,7 @@ mod archive_tests {
         let file = std::fs::File::open(&output).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         let sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
-        assert_eq!(sheet.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(sheet.compression(), zip::CompressionMethod::Stored);
         std::fs::remove_file(output).ok();
     }
 

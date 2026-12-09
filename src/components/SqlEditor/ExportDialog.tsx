@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom'
 import { X, Download, FolderOpen, CheckCircle, XCircle, Loader, AlertTriangle, Minus } from 'lucide-react'
 import SearchableSelect from '../DbTools/SearchableSelect'
 import { formatDuration } from '../../utils/formatDuration'
-import { unregisterExportCancelHandler, useExportTaskStore } from '../../stores/exportTaskStore'
-import { registerStreamExportCancellation, updateExportTaskFromProgress } from '../../utils/exportTasks'
+import { registerExportRestoreHandler, unregisterExportCancelHandler, unregisterExportRestoreHandler, useExportTaskStore } from '../../stores/exportTaskStore'
+import { registerStreamExportCancellation, shouldPublishExportProgress, updateExportTaskFromProgress } from '../../utils/exportTasks'
 
 interface Props {
   connectionId: string
@@ -29,6 +29,30 @@ interface ProgressEvt {
   done: boolean
   cancelled: boolean
   error: string | null
+  phase?: 'query' | 'writing'
+}
+
+function cachedCsv(v: string | null): string {
+  if (v === null) return ''
+  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
+}
+
+function cachedSql(v: string | null): string {
+  if (v === null) return 'NULL'
+  if (/^-?\d+(\.\d+)?$/.test(v)) return v
+  return `'${v.replace(/'/g, "''")}'`
+}
+
+function cachedText(result: { columns: string[]; rows: (string | null)[][] }, format: Format, table: string): string {
+  const { columns, rows } = result
+  if (format === 'csv') return `${columns.map(cachedCsv).join(',')}\n${rows.map(row => row.map(cachedCsv).join(',')).join('\n')}\n`
+  if (format === 'tsv') return `${columns.map(cachedCsv).join('\t')}\n${rows.map(row => row.map(cachedCsv).join('\t')).join('\n')}\n`
+  if (format === 'json') return JSON.stringify(rows.map(row => Object.fromEntries(columns.map((c, i) => [c, row[i] ?? null]))), null, 2)
+  if (format === 'jsonl') return `${rows.map(row => JSON.stringify(Object.fromEntries(columns.map((c, i) => [c, row[i] ?? null])))).join('\n')}\n`
+  if (format === 'sql') return `${rows.map(row => `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${row.map(cachedSql).join(', ')});`).join('\n')}\n`
+  const header = `| ${columns.join(' | ')} |`
+  const divider = `| ${columns.map(c => '-'.repeat(Math.max(c.length, 3))).join(' | ')} |`
+  return `${[header, divider, ...rows.map(row => `| ${row.map(v => (v ?? 'NULL').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ')).join(' | ')} |`)].join('\n')}\n`
 }
 
 interface DuckCopyResult {
@@ -86,10 +110,19 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
   const [elapsedMs,   setElapsedMs]   = useState(0)
   const [cancelling,  setCancelling]  = useState(false)
   const [minimized,   setMinimized]   = useState(false)
+  const [starting,    setStarting]    = useState(false)
   const exportStartRef = useRef(0)
   const exportTokenRef = useRef<string | null>(null)
   const activeTaskIdRef = useRef<string | null>(null)
   const cancelRequestedRef = useRef(false)
+  const startLockRef = useRef(false)
+
+  useEffect(() => {
+    if (phase !== 'config') {
+      startLockRef.current = false
+      setStarting(false)
+    }
+  }, [phase])
 
   // 运行期间本地刷新耗时；后端流式进度没回来前也能看到已运行时间
   useEffect(() => {
@@ -141,7 +174,11 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
       if (taskId && taskId === activeTaskIdRef.current) setMinimized(false)
     }
     window.addEventListener('dbterm:restore-export-dialog', restore)
-    return () => window.removeEventListener('dbterm:restore-export-dialog', restore)
+    return () => {
+      window.removeEventListener('dbterm:restore-export-dialog', restore)
+      const taskId = activeTaskIdRef.current
+      if (taskId) unregisterExportRestoreHandler(taskId)
+    }
   }, [])
 
   const pickFile = async () => {
@@ -158,26 +195,62 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
   }
 
   const startExport = useCallback(async () => {
-    if (!filePath.trim()) return
+    if (!filePath.trim() || startLockRef.current) return
+    startLockRef.current = true
+    setStarting(true)
     setPhase('running')
     setProgress(null)
     setErrorMsg('')
     setCancelling(false)
     cancelRequestedRef.current = false
-    const token = null
-    exportTokenRef.current = token
     const exportSql = sqlText.trim()
     const taskId = useExportTaskStore.getState().addTask({
       connId: connectionId,
       label: `${guessTableName(sqlText)} · ${FORMAT_OPTS.find(item => item.value === format)?.label ?? format}`,
       filePath: filePath.trim(),
-      cancelable: true,
+      cancelable: resultSets.length !== 1,
       message: '正在执行查询…',
     })
+    const token = taskId.replace(/[^A-Za-z0-9]/g, '')
+    exportTokenRef.current = token
     activeTaskIdRef.current = taskId
+    registerExportRestoreHandler(taskId, () => setMinimized(false))
     registerStreamExportCancellation(taskId, connectionId, () => exportTokenRef.current, () => {
       cancelRequestedRef.current = true
     })
+
+    // 当前 SQL 已经在结果区执行过时，直接导出缓存结果，避免复杂 SQL 被数据库再次执行。
+    if (resultSets.length === 1) {
+      const cached = resultSets[0].result
+      try {
+        const { invoke } = await import('@tauri-apps/api/core')
+        if (format === 'xlsx') {
+          const xlsx = await import('xlsx')
+          const ws = xlsx.utils.aoa_to_sheet([cached.columns, ...cached.rows])
+          const wb = xlsx.utils.book_new()
+          xlsx.utils.book_append_sheet(wb, ws, '查询结果')
+          const bytes = new Uint8Array(xlsx.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer)
+          await invoke('write_export_bytes', { filePath: filePath.trim(), data: Array.from(bytes) })
+          useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes: bytes.byteLength, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
+          setFinalRows(cached.rows.length)
+          setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: bytes.byteLength, done: true, cancelled: false, error: null })
+        } else {
+          const content = cachedText(cached, format, insertTable)
+          await invoke('write_local_file', { path: filePath.trim(), content })
+          useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes: new Blob([content]).size, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
+          setFinalRows(cached.rows.length)
+          setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: new Blob([content]).size, done: true, cancelled: false, error: null })
+        }
+        setPhase('done')
+      } catch (e) {
+        const msg = String(e)
+        useExportTaskStore.getState().updateTask(taskId, { status: 'error', error: msg, message: '导出失败', finishedAt: Date.now() })
+        setErrorMsg(msg); setPhase('error')
+      } finally {
+        unregisterExportCancelHandler(taskId)
+      }
+      return
+    }
 
     // 多语句结果不能交给单 SQL 流式导出（后端只会生成一个 Sheet）。
     // 结果已在执行阶段缓存，使用同一套 SheetJS 依赖组装工作簿后写入用户选择的路径。
@@ -262,8 +335,9 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
       const { listen } = await import('@tauri-apps/api/event')
       unlisten = await listen<ProgressEvt>(`export_progress_${taskId}`, e => {
         const evt = e.payload
+        if (!shouldPublishExportProgress(taskId, evt.done)) return
         setProgress(evt)
-        updateExportTaskFromProgress(taskId, evt)
+        updateExportTaskFromProgress(taskId, evt, true)
         if (evt.done) {
           if (evt.cancelled) {
             useExportTaskStore.getState().updateTask(taskId, { status: 'cancelled', message: '已取消', finishedAt: Date.now() })
@@ -291,6 +365,7 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
         encoding,
         insertTable,
         taskId,
+        cancelToken: token,
         database: schema || undefined,
       })
     } catch (e) {
@@ -462,10 +537,11 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
                 <button onClick={onClose} style={btnCancel}>取消</button>
                 <button
                   onClick={startExport}
-                  disabled={!filePath.trim()}
-                  style={{ ...btnPrimary, opacity: filePath.trim() ? 1 : 0.5 }}
+                  type="button"
+                  disabled={!filePath.trim() || starting}
+                  style={{ ...btnPrimary, opacity: filePath.trim() && !starting ? 1 : 0.5 }}
                 >
-                  开始导出
+                  {starting ? '准备导出…' : '开始导出'}
                 </button>
               </div>
             </>
@@ -474,11 +550,14 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
           {/* ─── 进行中 ──────────────────────────────────── */}
           {phase === 'running' && (
             <>
+              {(() => {
+                const querying = !progress || progress.phase === 'query'
+                return <>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                   <Loader size={16} className="spin" color="var(--accent)" />
                   <span style={{ fontSize: 13, color: 'var(--text)' }}>
-                    {progress ? `已导出 ${progress.rows.toLocaleString()} 行` : '正在执行查询…'}
+                    {querying ? '数据库正在执行查询…' : `正在写入导出文件 · 已导出 ${progress.rows.toLocaleString()} 行`}
                   </span>
                 </div>
                 <span style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
@@ -497,8 +576,8 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
 
               {progress && (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, marginBottom: 16 }}>
-                  <StatCard label="导出速度" value={`${progress.rows_per_sec.toLocaleString()} 行/秒`} />
-                  <StatCard label="已用时间" value={formatDuration(progress.elapsed_ms)} />
+                  <StatCard label="导出速度" value={querying ? '等待查询结果' : `${progress.rows_per_sec.toLocaleString()} 行/秒`} />
+                  <StatCard label="已用时间" value={formatDuration(runningElapsedMs)} />
                   <StatCard label="行数" value={progress.rows.toLocaleString()} />
                 </div>
               )}
@@ -512,6 +591,8 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
                   {cancelling ? '取消中…' : '取消导出'}
                 </button>
               </div>
+                </>
+              })()}
             </>
           )}
 
