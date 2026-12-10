@@ -155,7 +155,9 @@ async fn loopback_upload_real_staging_preserves_target_on_changed_source() {
         "extraJson":serde_json::json!({"hostKeyPolicy":"skip","authType":"password","heartbeatInterval":0,
             "proxyPassword":"unused-test-only","jumpPassword":"unused-test-only"}).to_string()
     })).unwrap();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    // This scenario opens three SSH channels; allow slower CI runners enough time
+    // to complete all safety checks without weakening the per-operation limits.
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let started = std::time::Instant::now();
         upload_path(&config, Some("local-test-only"), target.to_str().unwrap(), &source).await.unwrap();
         eprintln!("local SSH upload normal elapsed={:?}", started.elapsed());

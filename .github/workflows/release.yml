@@ -10,7 +10,7 @@ on:
         description: '本次发布说明，会追加到 Release 正文顶部'
         required: false
         default: |
-          ## DBTerm v0.2.8
+          ## DBTerm v0.2.9
 
           - 优化 SQL 编辑器和 SSH 终端的选中、高亮性能，减少连续操作卡顿。
           - 修复 SSH 搜索高亮随终端滚动后错位的问题。
