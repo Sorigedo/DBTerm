@@ -1971,7 +1971,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     lineNumbers: true, highlightActiveLine: true, foldGutter: false, dropCursor: false,
     allowMultipleSelections: false, indentOnInput: true, syntaxHighlighting: true,
     bracketMatching: true, closeBrackets: true, autocompletion: true,
-    rectangularSelection: false, crosshairCursor: false, highlightSelectionMatches: true,
+    rectangularSelection: false, crosshairCursor: false, highlightSelectionMatches: false,
   }), [])
   const onEditorChange = useCallback((value: string) => {
     setSqlDraft(value)

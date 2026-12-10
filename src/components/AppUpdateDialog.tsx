@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Download, X, CheckCircle2 } from 'lucide-react'
+import { Download, X, CheckCircle2, ListChecks } from 'lucide-react'
 import { dismissUpdatePrompt, downloadAppUpdate, installAppUpdate, openAppRelease, useAppUpdateStore } from '../stores/appUpdateStore'
 import { useAppStore } from '../stores/appStore'
 import { useConfirmStore } from '../stores/confirmStore'
@@ -20,6 +20,14 @@ export default function AppUpdateDialog() {
   const installing = download?.status === 'installing'
   const percent = download?.total ? Math.min(100, Math.round(download.downloaded / download.total * 100)) : null
   const formatBytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  const builtInNotes = release?.latestVersion.replace(/^v/, '') === '0.2.8' ? [
+    '优化 SQL 编辑器和 SSH 终端的选中、高亮性能，减少连续操作卡顿。',
+    '修复 SSH 搜索高亮随终端滚动后错位的问题。',
+    '统一数据库迁移能力判断，不支持的数据库不再展示迁移入口。',
+    '完善数据库导出、迁移、表结构编辑和对象复制粘贴体验。',
+    '补充数据库变更后的列表、详情和库树自动刷新。',
+  ] : []
+  const releaseNotes = release?.releaseNotes?.length ? release.releaseNotes : builtInNotes
   const install = async () => {
     if (opening || installing) return
     setOpening(true)
@@ -59,6 +67,10 @@ export default function AppUpdateDialog() {
         <h2 id={titleId}>{ready ? '更新已准备就绪' : downloading ? '正在下载更新' : '发现新版本'}</h2>
         <p id={descId} className="app-update-dialog__intro">{ready ? '安装包已下载完成，退出当前应用后即可安装。' : `DBTerm ${release.latestVersion.replace(/^v/, '')} 已发布，欢迎更新体验。`}</p>
         <div className="app-update-dialog__versions"><span>当前版本 <b>{release.currentVersion}</b></span><span aria-hidden="true">→</span><span>最新版本 <b>{release.latestVersion.replace(/^v/, '')}</b></span></div>
+        {releaseNotes.length > 0 && <section className="app-update-dialog__changes" aria-labelledby={`${titleId}-changes`}>
+          <div className="app-update-dialog__changes-title" id={`${titleId}-changes`}><ListChecks size={15} /> 本次更新</div>
+          <ul>{releaseNotes.map((note, index) => <li key={`${index}-${note}`}>{note}</li>)}</ul>
+        </section>}
         {downloading && <div className="app-update-dialog__download" aria-live="polite">
           <progress aria-label="更新下载进度" max={100} value={percent ?? undefined} />
           <div><span>{formatBytes(download.downloaded)}{download.total ? ` / ${formatBytes(download.total)}` : ''}</span><span>{percent === null ? '正在下载…' : `${percent}%`}</span></div>

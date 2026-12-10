@@ -9,7 +9,7 @@ import { toast } from './toastStore'
 
 const LATEST_RELEASE_URL = 'https://github.com/Sorigedo/DBTerm/releases/latest'
 
-interface ReleaseInfo { currentVersion: string; latestVersion: string; releaseUrl: string; downloadAvailable?: boolean; assetName?: string }
+interface ReleaseInfo { currentVersion: string; latestVersion: string; releaseUrl: string; downloadAvailable?: boolean; assetName?: string; releaseNotes?: string[] }
 interface DownloadProgress { version: string; downloaded: number; total: number | null }
 interface DownloadedUpdate { version: string; assetName: string; size: number }
 interface UpdateDownload extends DownloadProgress { status: 'downloading' | 'ready' | 'installing' | 'error'; error: string; assetName?: string }

@@ -1137,7 +1137,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
                 <div className="sb-ctx-menu" ref={(el) => clampIntoViewport(el)}
                   style={{ position: 'fixed', top: toolsDropPos.top, left: toolsDropPos.left, zIndex: 8500, maxHeight: '70vh', overflowY: 'auto' }}
                   onMouseLeave={() => setToolsDropOpen(false)}>
-                  {/* 迁移入口仅开放已支持完整源表定义复制与校验的 MySQL 系。 */}
+                  {/* 迁移入口仅开放后端已验证可保真的表迁移类型。 */}
                   {(MIGRATABLE_DB_TYPES as string[]).includes(connType) && (
                     <button className="sb-ctx-item" onClick={() => { setToolsDropOpen(false); setMigrationOpen(true) }}>
                       <ArrowRightLeft size={12} /> 数据迁移向导

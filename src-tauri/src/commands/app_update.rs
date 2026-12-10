@@ -28,6 +28,8 @@ struct GitHubRelease {
     draft: bool,
     prerelease: bool,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
 
@@ -39,6 +41,7 @@ pub struct AppRelease {
     release_url: String,
     download_available: bool,
     asset_name: Option<String>,
+    release_notes: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -100,6 +103,18 @@ fn matching_asset(release: &GitHubRelease) -> Option<&ReleaseAsset> {
         .find(|asset| asset.name == name && asset.size > 0)
 }
 
+fn release_notes(body: Option<&str>) -> Vec<String> {
+    body.unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_start_matches(['-', '*', '+', ' ', '\t']).trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| line.replace("**", "").replace('`', ""))
+        .take(12)
+        .collect()
+}
+
 async fn fetch_release(version: Option<&str>) -> Result<Option<GitHubRelease>, String> {
     let mut url = reqwest::Url::parse(RELEASE_API).map_err(|e| e.to_string())?;
     {
@@ -143,6 +158,7 @@ pub async fn check_app_update(app: tauri::AppHandle) -> Result<Option<AppRelease
         release_url: "https://github.com/Sorigedo/DBTerm/releases/latest".into(),
         download_available: asset_name.is_some(),
         asset_name,
+        release_notes: release_notes(release.body.as_deref()),
     }))
 }
 

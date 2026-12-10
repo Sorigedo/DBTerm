@@ -26,7 +26,7 @@ import SearchableSelect from '../DbTools/SearchableSelect'
 import type { ConnType } from '../../types'
 import {
   qid, tableRef, dialectFamily, isMysqlFamily, sqlServerRename,
-  supportsShowStatements, supportsMyMaintenance, supportsOptimizeTable, checkTableSql,
+  supportsShowStatements, supportsMyMaintenance, supportsOptimizeTable, checkTableSql, MIGRATABLE_DB_TYPES,
 } from '../../utils/sqlDialect'
 import { useAppStore } from '../../stores/appStore'
 import { copyText } from '../../utils/clipboard'
@@ -1421,7 +1421,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             <Upload size={12} strokeWidth={1.8} />导入数据
           </button>
           )}
-          {['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType) && <button onClick={() => {
+          {(MIGRATABLE_DB_TYPES as string[]).includes(connType) && <button onClick={() => {
             openCatBrowser(schemaCtx.schema, 'tables')
             openDbTool(connectionId, schemaCtx.schema, 'migrate')
             setSchemaCtx(null)

@@ -637,6 +637,9 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
     }
     // 每次视口重渲染（滚动/新数据/resize）后刷新叠加层位置
     xterm.onRender(() => { renderOverlay() })
+    // xterm 滚动时不保证触发 onRender；显式重算 viewportY，避免高亮留在旧屏幕坐标。
+    xterm.onScroll(renderOverlay)
+    xterm.onResize(renderOverlay)
     // 字体异步加载：@fontsource 的 @font-face 可能在 open() 后才就绪，等字体加载完强制刷新
     document.fonts.ready.then(() => {
       if (!mountedRef.current) return
@@ -713,41 +716,70 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
     // 撕离支持：登记「序列化当前画面」闭包（仅用稳定公开 buffer API，纯文本含滚屏），供新窗口还原
     registerSerializer(sessionId, () => serializeXtermBuffer(xterm))
     // 选中即复制（按设置实时读取）
+    let copyTimer = 0
+    let copySelection = ''
     let hlTimer = 0
-    let hlBusy  = false
+    let scanRaf = 0
+    let scanToken = 0
     xterm.onSelectionChange(() => {
       // 选中即复制
       if (useSettingsStore.getState().copyOnSelect) {
         const s = xterm.getSelection()
-        if (s) navigator.clipboard.writeText(s).catch(() => {})
+        clearTimeout(copyTimer)
+        if (!s) {
+          copySelection = ''
+        } else {
+          copyTimer = window.setTimeout(() => {
+            const current = xterm.getSelection()
+            if (current && current === s && current !== copySelection) {
+              copySelection = current
+              navigator.clipboard.writeText(current).catch(() => {})
+            }
+          }, 100)
+        }
       }
       // IDE 风格：双击选词后高亮 buffer 中所有同词（不跳转，搜索栏才跳转）
-      if (searchOpenRef.current || hlBusy) return
+      if (searchOpenRef.current) return
       clearTimeout(hlTimer)
+      cancelAnimationFrame(scanRaf)
+      scanToken++
+      const currentScanToken = scanToken
       hlTimer = window.setTimeout(() => {
         const sel = xterm.getSelection().trim()
         // 清空选区或选了多词：清除高亮
         if (!sel || /[\s\r\n]/.test(sel) || sel.length < 2 || sel.length > 80) {
           termClearHlRef.current?.(); return
         }
-        hlBusy = true
-        // 扫描整个 buffer，找所有匹配，生成 decoration 高亮（不移动选区）
+        // 分帧扫描整个 buffer，避免长 scrollback 的同步遍历阻塞终端绘制。
         const buf     = xterm.buffer.active
         const selLow  = sel.toLowerCase()
         const total   = buf.baseY + xterm.rows
         const matches: Array<{row: number, col: number}> = []
-        for (let row = 0; row < total; row++) {
-          const line = buf.getLine(row); if (!line) continue
-          const text = line.translateToString(true)
-          let off = 0
-          while (off < text.length) {
-            const idx = text.toLowerCase().indexOf(selLow, off)
-            if (idx < 0) break
-            matches.push({ row, col: strIdxToCol(line, idx) }); off = idx + 1
+        const SCAN_BATCH_SIZE = 200
+        let row = 0
+        const scanBatch = () => {
+          if (currentScanToken !== scanToken || xterm.getSelection().trim() !== sel) {
+            return
+          }
+          const end = Math.min(total, row + SCAN_BATCH_SIZE)
+          for (; row < end; row++) {
+            const line = buf.getLine(row); if (!line) continue
+            const text = line.translateToString(true)
+            const textLow = text.toLowerCase()
+            let off = 0
+            while (off < text.length) {
+              const idx = textLow.indexOf(selLow, off)
+              if (idx < 0) break
+              matches.push({ row, col: strIdxToCol(line, idx) }); off = idx + 1
+            }
+          }
+          if (row < total) {
+            scanRaf = requestAnimationFrame(scanBatch)
+          } else {
+            termHlRef.current?.(matches, sel)
           }
         }
-        termHlRef.current?.(matches, sel)
-        requestAnimationFrame(() => { hlBusy = false })
+        scanRaf = requestAnimationFrame(scanBatch)
       }, 120) as unknown as number
     })
 
@@ -1209,7 +1241,10 @@ export default function Terminal({ sessionId, connectionId, connType, active = f
       ro.disconnect()
       disposeDragRecovery()
       listeners.dispose()
+      clearTimeout(copyTimer)
       clearTimeout(hlTimer)
+      cancelAnimationFrame(scanRaf)
+      scanToken++
       searchMatchesRef.current = []
       unregisterSerializer(sessionId)
       trzszFilterRef.current?.stopTransferringFiles()

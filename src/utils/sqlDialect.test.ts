@@ -68,11 +68,11 @@ test('dialect families group compatible engines', () => {
   assert.equal(dialectFamily('clickHouse'), 'clickhouse')
 })
 
-test('migration exposes every supported relational engine', () => {
+test('migration exposes only engines with verified full table migration', () => {
   assert.deepEqual(MIGRATABLE_DB_TYPES, [
     'mysql', 'mariadb', 'tidb', 'oceanBase',
     'postgres', 'kingBase', 'openGauss',
-    'sqlite', 'duckdb', 'sqlServer', 'oracle', 'clickHouse',
+    'sqlite',
   ])
 })
 

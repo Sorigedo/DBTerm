@@ -29,19 +29,10 @@ export function dedupeKeyEvent(ev: { __dbObjHandled?: boolean } | null | undefin
 
 export type { MigratePreset } from './dbCopyPastePlan'
 
-// 粘贴表默认是「结构 + 数据」。只开放后端已验证结构保真的流式路径；
-// Oracle/SQL Server/ClickHouse 当前仅有受限的数据路径，不能伪装成完整表迁移。
-const FULL_TABLE_MIGRATION_TYPES = new Set([
-  'mysql', 'mariadb', 'tidb', 'oceanBase',
-  'postgres', 'kingBase', 'openGauss', 'sqlite',
-])
-
 /** 与 db_migrate_table 的分支保持一致：特殊引擎只允许同引擎迁移。 */
 export function isTableMigrationSupported(srcType: string, dstType: string): boolean {
   return (MIGRATABLE_DB_TYPES as string[]).includes(srcType)
     && (MIGRATABLE_DB_TYPES as string[]).includes(dstType)
-    && FULL_TABLE_MIGRATION_TYPES.has(srcType)
-    && FULL_TABLE_MIGRATION_TYPES.has(dstType)
 }
 
 export function formatPasteBatchFailure(
