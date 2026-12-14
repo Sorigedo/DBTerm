@@ -99,6 +99,7 @@ AGENTS.md
 AGENTS.local.md
 agents.md
 agents.local.md
+!/AGENTS.md
 .codex/
 .codex*
 .cursor/

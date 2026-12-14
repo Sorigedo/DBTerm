@@ -34,7 +34,7 @@ test('unknown connection types expose no database-specific templates', () => {
 })
 
 test('preserves every template DB tag and its declared count', () => {
-  const strategy = readFileSync(new URL('./dbaTemplatesStrategy.ts', import.meta.url), 'utf8')
+  const strategy = readFileSync(new URL('./dbaTemplatesStrategy.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   const templates = strategy.match(/export const DBA_TEMPLATES: DbaTemplate\[\] = \[([\s\S]*?)\n\]\n/)
   assert.ok(templates, 'template data should live in the database strategy module')
   const counts = new Map<string, number>()
@@ -57,4 +57,12 @@ test('preserves every template DB tag and its declared count', () => {
     sqlserver: 7,
     tidb: 8,
   })
+})
+
+test('finds the DBA template list in Windows CRLF checkouts', () => {
+  const windowsStrategy = readFileSync(new URL('./dbaTemplatesStrategy.ts', import.meta.url), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .replaceAll('\n', '\r\n')
+    .replace(/\r\n/g, '\n')
+  assert.ok(windowsStrategy.match(/export const DBA_TEMPLATES: DbaTemplate\[\] = \[([\s\S]*?)\n\]\n/))
 })

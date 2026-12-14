@@ -2,10 +2,18 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 
-const source = readFileSync(new URL('./BinlogFlashbackPanel.tsx', import.meta.url), 'utf8')
+const source = readFileSync(new URL('./BinlogFlashbackPanel.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
 const builderStart = source.indexOf('  const genFlashbackCmd = () => {')
 const builderEnd = source.indexOf('\n\n  const copyCmd', builderStart)
 const builder = source.slice(builderStart, builderEnd)
+
+test('binlog source extraction finds the command block in Windows CRLF checkouts', () => {
+  const windowsSource = source.replaceAll('\n', '\r\n').replace(/\r\n/g, '\n')
+  const start = windowsSource.indexOf('  const genFlashbackCmd = () => {')
+  const end = windowsSource.indexOf('\n\n  const copyCmd', start)
+  assert.ok(start >= 0)
+  assert.ok(end > start)
+})
 
 test('MySQL and MariaDB retain one shared binlog flashback command template', () => {
   assert.ok(source.includes("const supported = connType === 'mysql' || connType === 'mariadb'"))
