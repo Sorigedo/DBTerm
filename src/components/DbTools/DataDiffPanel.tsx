@@ -3,11 +3,10 @@ import { createPortal } from 'react-dom'
 import { X, GitCompareArrows, Copy, Check, CheckCircle2, AlertTriangle, Loader } from 'lucide-react'
 import { useAppStore } from '../../stores/appStore'
 import SearchableSelect from './SearchableSelect'
-import { createDiffRequestOwner, diffCell, equalDiffCells, comparisonSampleSummary, isBinaryDiffType, diffEncodingLabel, type DiffCell } from './dataDiffState'
+import { createDiffRequestOwner, diffCell, equalDiffCells, comparisonSampleSummary, isBinaryDiffType, diffEncodingLabel, decodeSqliteDiffValue, supportsDataDiffSelector, type DiffCell } from './dataDiffState'
 
 interface Props {
   connectionId: string
-  connType: string
   schema: string
   onClose: () => void
 }
@@ -337,7 +336,7 @@ export default function DataDiffPanel({ connectionId, schema, onClose }: Props) 
             <div style={diffCardStyle}>
               <div style={diffCardLabel}>源</div>
               <SearchableSelect value={srcConnId} onChange={setSrcConnId} disabled={running} mono={false} searchPlaceholder="搜索连接…"
-                items={connections.filter(c => ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(c.type)).map(c => ({ value: c.id, label: c.name }))} />
+                items={connections.filter(c => supportsDataDiffSelector(c.type)).map(c => ({ value: c.id, label: c.name }))} />
               <SearchableSelect value={srcSchema} onChange={setSrcSchema} disabled={running}
                 options={srcSchemas} placeholder="选择 Schema" searchPlaceholder="搜索 schema…" />
               <SearchableSelect value={srcTable} onChange={setSrcTable} disabled={running || loadingTables}
@@ -350,7 +349,7 @@ export default function DataDiffPanel({ connectionId, schema, onClose }: Props) 
             <div style={diffCardStyle}>
               <div style={diffCardLabel}>目标</div>
               <SearchableSelect value={dstConnId} onChange={setDstConnId} disabled={running} mono={false} searchPlaceholder="搜索连接…"
-                items={connections.filter(c => ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(c.type)).map(c => ({ value: c.id, label: c.name }))} />
+                items={connections.filter(c => supportsDataDiffSelector(c.type)).map(c => ({ value: c.id, label: c.name }))} />
               <SearchableSelect value={dstSchema} onChange={setDstSchema} disabled={running}
                 options={dstSchemas} placeholder="选择 Schema" searchPlaceholder="搜索 schema…" />
               <SearchableSelect value={dstTable} onChange={setDstTable} disabled={running || loadingDstTables}
@@ -617,8 +616,15 @@ function NullTag() {
 }
 
 function DiffCellValue({ cell, encoding }: { cell: DiffCell; encoding?: string }) {
-  if (cell.kind === 'null') return <NullTag />
   if (cell.kind === 'missing') return <span style={{ color: 'var(--text-muted)' }}>缺失列</span>
+  if (cell.value === null) return <NullTag />
+  if (encoding === 'sqlite-storage-class') {
+    const decoded = decodeSqliteDiffValue(cell.value)
+    if (decoded.kind === 'binary') return <span title={`SQLite BLOB（十六进制）：${decoded.value}`}>二进制 · {decoded.value}</span>
+    if (decoded.kind === 'number') return <span title={`SQLite 数值：${decoded.value}`}>{decoded.value}</span>
+    if (decoded.value === '') return <span style={{ color: 'var(--text-muted)', fontStyle: 'italic' }}>空字符串</span>
+    return <span title={`文本：${JSON.stringify(decoded.value)}`}>{JSON.stringify(decoded.value)}</span>
+  }
   const encodingLabel = diffEncodingLabel(encoding)
   if (encodingLabel) return <span title={`${encodingLabel}：${cell.value}`}>{encodingLabel} · {cell.value}</span>
   if (cell.kind === 'binary') return <span title={`二进制（十六进制）：${cell.value}`}>二进制 · {cell.value}</span>

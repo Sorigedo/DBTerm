@@ -5,16 +5,20 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Lightbulb, Loader2, AlertTriangle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectOgIndexAdvisePanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
 
 interface Advise { schema: string; table: string; column: string }
 
-export default function OgIndexAdvisePanel({ connectionId, onClose, embedded }: Props) {
+export default function OgIndexAdvisePanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectOgIndexAdvisePanelStrategy(connType)
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -32,19 +36,11 @@ export default function OgIndexAdvisePanel({ connectionId, onClose, embedded }: 
     if (!sql) { setError('请输入要分析的查询语句'); return }
     setLoading(true); setError(''); setResult(null)
     try {
+      if (!strategy) throw new Error('当前连接类型不支持 openGauss 索引推荐')
       const { invoke } = await import('@tauri-apps/api/core')
       type R = { columns: string[]; rows: (string | null)[][] }
-      // 单引号转义，传入 gs_index_advise
-      const escaped = sql.replace(/'/g, "''")
-      const res = await invoke<R>('execute_query', { id: connectionId, sql: `SELECT * FROM gs_index_advise('${escaped}')` })
-      // 返回列通常为 schema, table, column
-      const ci = (name: string) => res.columns.findIndex(c => c.toLowerCase() === name)
-      const si = ci('schema'), ti = ci('table'), coli = ci('column')
-      setResult(res.rows.map(r => ({
-        schema: String(r[si >= 0 ? si : 0] ?? ''),
-        table: String(r[ti >= 0 ? ti : 1] ?? ''),
-        column: String(r[coli >= 0 ? coli : 2] ?? ''),
-      })))
+      const res = await invoke<R>('execute_query', { id: connectionId, sql: strategy.buildSql(sql) })
+      setResult(strategy.mapResult(res.columns, res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 

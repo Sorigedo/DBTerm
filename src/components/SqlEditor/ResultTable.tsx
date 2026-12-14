@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom'
 import { Loader2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ChevronUp, Filter, X, ArrowUpDown, BarChart2, AlertCircle, Copy, PanelRight, ChevronRight as ChevronRightIcon, Plus, Minus, Check, Clock, CalendarDays, Pencil } from 'lucide-react'
 import type { EditCtx } from './index'
 import type { ConnType } from '../../types'
-import { qid, tableRef as dialectTableRef, sqlStr } from '../../utils/sqlDialect'
 import { appendRollback } from '../../stores/rollbackStore'
 import BlobViewPanel from './BlobViewPanel'
 import ChartPanel from './ChartPanel'
@@ -24,8 +23,13 @@ import { formatDateQuickValue, resolveDateQuickFillKind, type DateQuickFillKind 
 import { planAtomicSave } from './atomicSavePlan'
 import { createSaveLifecycle } from './saveLifecycle'
 import { stageCellUpdate } from './stagedCellUpdates'
-import { isResultViewSettled, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
-import { buildRollbackUpdates, requireRollbackScalarType, rollbackScalarLiteral } from './rollbackSql'
+import { isResultViewSettled, narrowResultCandidates, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
+import { buildRollbackUpdates, requireRollbackScalarType } from './rollbackSql'
+import { selectResultSqlStrategy } from './resultSqlStrategy'
+import { formatSelectedRowsTsv } from './resultClipboard'
+import { compareResultCellValues } from './resultSort'
+import { boundedRowBatches, boundedTextChunks } from './exportDialogStrategy'
+import { formatResultTextChunks } from './resultExport'
 
 interface QueryResult {
   columns: string[]
@@ -153,52 +157,6 @@ function csvEscape(v: string | null): string {
   return v
 }
 
-function sqlLiteral(v: string | null): string {
-  if (v === null) return 'NULL'
-  if (/^-?\d+(\.\d+)?$/.test(v)) return v
-  return sqlStr(v)
-}
-
-function parseSortNumber(v: string): number | null {
-  if (!/^-?(?:\d+\.?\d*|\d*\.\d+)(?:[eE][+-]?\d+)?$/.test(v)) return null
-  const n = Number(v)
-  return Number.isFinite(n) ? n : null
-}
-
-function parseSortTime(v: string): number | null {
-  const s = v.trim()
-  const m = s.match(
-    /^(\d{4})[-/](\d{2})[-/](\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?)?(?:Z|[+-]\d{2}:?\d{2})?$/
-  )
-  if (!m) return null
-  const [, yy, mm, dd, hh = '0', mi = '0', ss = '0', ms = '0'] = m
-  const tz = /Z|[+-]\d{2}:?\d{2}$/.test(s)
-  if (tz) {
-    const t = Date.parse(s.replace(' ', 'T'))
-    return Number.isFinite(t) ? t : null
-  }
-  const t = Date.UTC(
-    Number(yy),
-    Number(mm) - 1,
-    Number(dd),
-    Number(hh),
-    Number(mi),
-    Number(ss),
-    Number(ms.padEnd(3, '0')),
-  )
-  return Number.isFinite(t) ? t : null
-}
-
-function compareCellValue(av: string, bv: string): number {
-  const an = parseSortNumber(av)
-  const bn = parseSortNumber(bv)
-  if (an !== null && bn !== null) return an - bn
-  const at = parseSortTime(av)
-  const bt = parseSortTime(bv)
-  if (at !== null && bt !== null) return at - bt
-  return av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' })
-}
-
 // 当前焦点、事件或文本选区是否在编辑器 / 输入框。
 // CodeMirror 只读视图在 WebKit 中不保证 activeElement 始终是 .cm-content，
 // 因此也检查 .cm-editor 祖先和选区锚点，避免结果表抢占 DDL 的全选/复制。
@@ -248,31 +206,6 @@ function textSelectionOutsideGrid(): boolean {
   return true
 }
 
-function generateSql(
-  change: StagedChange,
-  columns: string[],
-  editCtx: EditCtx,
-  connType: ConnType
-): string {
-  const tref = dialectTableRef(connType, editCtx.schema, editCtx.table)
-  if (change.type === 'insert') {
-    const cols = columns.map((c) => qid(connType, c)).join(', ')
-    const vals = change.row.map(sqlLiteral).join(', ')
-    return `INSERT INTO ${tref} (${cols}) VALUES (${vals});`
-  }
-  if (change.type === 'delete') {
-    const where = editCtx.pkCols
-      .map((pk, i) => `${qid(connType, pk)}=${sqlLiteral(change.pkValues[i])}`)
-      .join(' AND ')
-    return `DELETE FROM ${tref} WHERE ${where};`
-  }
-  // update
-  const where = editCtx.pkCols
-    .map((pk, i) => `${qid(connType, pk)}=${sqlLiteral(change.pkValues[i])}`)
-    .join(' AND ')
-  return `UPDATE ${tref} SET ${qid(connType, columns[change.col])}=${sqlLiteral(change.newVal)} WHERE ${where};`
-}
-
 export default function ResultTable({
   result,
   running,
@@ -286,6 +219,7 @@ export default function ResultTable({
   queryLimit = 200,
   onQueryLimitChange,
 }: Props) {
+  const resultSql = selectResultSqlStrategy(connType)
   const [, setPage] = useState(0)
   const [exportOnlySelected] = useState(false)
 
@@ -378,6 +312,26 @@ export default function ResultTable({
   const deferredFilterCol = useDeferredValue(filterCol)
   const deferredSortCol = useDeferredValue(sortCol)
   const deferredSortAsc = useDeferredValue(sortAsc)
+  const sourceRows = result?.rows ?? []
+  const committedFilterView = useRef<{
+    rows: (string | null)[][]
+    query: string
+    column: number
+    sortCol: number
+    sortAsc: boolean
+    sourceIndices: number[] | null
+  } | null>(null)
+  const previousFilterView = committedFilterView.current
+  const filterCandidates = previousFilterView?.rows === sourceRows
+    ? narrowResultCandidates(
+      previousFilterView.sourceIndices,
+      previousFilterView.query,
+      deferredFilterText,
+      previousFilterView.column,
+      deferredFilterCol,
+      previousFilterView.sortCol === deferredSortCol && previousFilterView.sortAsc === deferredSortAsc,
+    )
+    : undefined
   // Store source indices for edits and selected rows; display order is independent.
   const resultView = useMemo(() => projectResultView(result?.rows ?? [], deferredFilterText.trim() ? row => {
     const q = deferredFilterText.trim().toLowerCase()
@@ -385,9 +339,23 @@ export default function ResultTable({
     return deferredFilterCol >= 0 ? (row[deferredFilterCol] ?? '').toLowerCase().includes(q)
       : row.some(cell => (cell ?? '').toLowerCase().includes(q))
   } : undefined, deferredSortCol >= 0 ? (a, b) => {
-    const cmp = compareCellValue(a[deferredSortCol] ?? '', b[deferredSortCol] ?? '')
+    const cmp = compareResultCellValues(a[deferredSortCol] ?? '', b[deferredSortCol] ?? '')
     return deferredSortAsc ? cmp : -cmp
-  } : undefined), [result, deferredFilterText, deferredFilterCol, deferredSortCol, deferredSortAsc])
+  } : undefined, filterCandidates), [result, deferredFilterText, deferredFilterCol, deferredSortCol, deferredSortAsc, filterCandidates])
+  useEffect(() => {
+    if (!deferredFilterText.trim()) {
+      committedFilterView.current = null
+      return
+    }
+    committedFilterView.current = {
+      rows: sourceRows,
+      query: deferredFilterText,
+      column: deferredFilterCol,
+      sortCol: deferredSortCol,
+      sortAsc: deferredSortAsc,
+      sourceIndices: resultView.sourceIndices,
+    }
+  }, [sourceRows, deferredFilterText, deferredFilterCol, deferredSortCol, deferredSortAsc, resultView])
   const filteredRows = resultView.rows
   const filterMatchIndex = useRef(-1)
   useEffect(() => { filterMatchIndex.current = -1 }, [resultView])
@@ -866,15 +834,13 @@ export default function ResultTable({
       try {
       // R6 回滚 SQL 存档
       if (connectionId && editCtx && result) {
-        const tgt = dialectTableRef(connType, editCtx.schema, editCtx.table)
+        const tgt = resultSql.tableRef(editCtx.schema, editCtx.table)
         const reverseLines = buildRollbackUpdates(connType, tgt, columns, editCtx.pkCols, editCtx.columnTypes, updates)
 
         for (const del of deletes) {
           const rowData = result.rows[del.absRow]
           columns.forEach(column => requireRollbackScalarType(column, editCtx.columnTypes))
-          const colList = columns.map(c => qid(connType, c)).join(', ')
-          const valList = rowData.map(v => rollbackScalarLiteral(connType, v)).join(', ')
-          reverseLines.push(`INSERT INTO ${tgt} (${colList}) VALUES (${valList});`)
+          reverseLines.push(resultSql.buildInsertSql(tgt, columns, rowData, true))
         }
 
         if (reverseLines.length > 0) {
@@ -903,7 +869,7 @@ export default function ResultTable({
       toast.info('结果集已切换，本次变更未提交')
     }
     if (mounted.current) setCommitting(false)
-  }, [editCtx, connectionId, connType, stagedChanges, result, onRefresh, saveLifecycle, saveNeedsRefresh])
+  }, [editCtx, connectionId, connType, resultSql, stagedChanges, result, onRefresh, saveLifecycle, saveNeedsRefresh])
 
   const rollbackAll = useCallback(() => {
     if (saveLifecycle.busy) return
@@ -922,20 +888,21 @@ export default function ResultTable({
 
   // 生成选中行文本（多格式），不写剪贴板
   const buildRowsText = useCallback((fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md'): string => {
+    if (!result || selectedRows.size === 0) return ''
     const rows = selectedRowData()
-    if (!rows.length || !result) return ''
+    if (!rows.length) return ''
     const cols = result.columns
-    if (fmt === 'tsv') return rows.map(r => r.map(v => v ?? '').join('\t')).join('\n')
+    if (fmt === 'tsv') return formatSelectedRowsTsv(rows)
     if (fmt === 'csv') return [cols.map(csvEscape).join(','), ...rows.map(r => r.map(csvEscape).join(','))].join('\n')
     if (fmt === 'json') return JSON.stringify(rows.map(r => Object.fromEntries(cols.map((c, i) => [c, r[i]]))), null, 2)
     if (fmt === 'sql') {
-      const tbl = editCtx ? dialectTableRef(connType, editCtx.schema, editCtx.table) : 'your_table'
-      return rows.map(r => `INSERT INTO ${tbl} (${cols.map(c => qid(connType, c)).join(', ')}) VALUES (${r.map(sqlLiteral).join(', ')});`).join('\n')
+      const tbl = editCtx ? resultSql.tableRef(editCtx.schema, editCtx.table) : 'your_table'
+      return rows.map(row => resultSql.buildInsertSql(tbl, cols, row)).join('\n')
     }
     const h = `| ${cols.join(' | ')} |`
     const d = `| ${cols.map(() => '---').join(' | ')} |`
     return [h, d, ...rows.map(r => `| ${r.map(v => (v ?? 'NULL').replace(/\|/g, '\\|')).join(' | ')} |`)].join('\n')
-  }, [selectedRowData, result, editCtx, connType])
+  }, [selectedRowData, result, editCtx, resultSql])
 
   // 复制选中行（写剪贴板 + 提示）——供右键菜单/导出菜单显式调用
   const copyRows = useCallback((fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md') => {
@@ -1038,10 +1005,8 @@ export default function ResultTable({
       if (isInEditorOrInput()) return
       if (!focusedCell || !result) return
       const row = result.rows[focusedCell.absRow] ?? []
-      const cols = result.columns.map(c => qid(connType, c)).join(', ')
-      const vals = row.map(v => sqlLiteral(v)).join(', ')
-      const tbl = editCtx ? dialectTableRef(connType, editCtx.schema, editCtx.table) : qid(connType, '?')
-      navigator.clipboard.writeText(`INSERT INTO ${tbl} (${cols}) VALUES (${vals});`).then(() => toast.success('已复制 INSERT 语句')).catch(() => {})
+      const tbl = editCtx ? resultSql.tableRef(editCtx.schema, editCtx.table) : resultSql.quoteIdentifier('?')
+      navigator.clipboard.writeText(resultSql.buildInsertSql(tbl, result.columns, row)).then(() => toast.success('已复制 INSERT 语句')).catch(() => {})
     },
     tableExport: () => { if (result) exportResult('csv') },
     tableViewMode: () => setViewMode(m => m === 'grid' ? 'json' : m === 'json' ? 'text' : m === 'text' ? 'form' : 'grid'),
@@ -1138,16 +1103,19 @@ export default function ResultTable({
   // ──────────────────────────────────────────────
   // 导出
   // ──────────────────────────────────────────────
-  const getExportRows = useCallback(() => {
-    if (!result) return []
-    return exportOnlySelected && selectedRows.size > 0
-      ? result.rows.filter((_, i) => selectedRows.has(String(i)))
-      : result.rows
-  }, [result, exportOnlySelected, selectedRows])
-
   const exportResult = useCallback(async (format: 'csv' | 'json' | 'sql' | 'md' | 'xlsx') => {
     if (!result || result.rows.length === 0) return
-    const rows = getExportRows()
+    const selectedIndices = exportOnlySelected && selectedRows.size > 0
+      ? [...selectedRows].map(key => Number.parseInt(key, 10)).filter(index => Number.isSafeInteger(index) && index >= 0 && index < result.rows.length).sort((a, b) => a - b)
+      : null
+    const totalRows = selectedIndices?.length ?? result.rows.length
+    const exportRows = function* (): Generator<(string | null)[]> {
+      if (selectedIndices) {
+        for (const index of selectedIndices) yield result.rows[index]
+      } else {
+        yield* result.rows
+      }
+    }
     try {
       const { save } = await import('@tauri-apps/plugin-dialog')
       const path = await save({
@@ -1159,53 +1127,69 @@ export default function ResultTable({
         connectionId: connectionId ?? 'query-result',
         label: `当前查询结果 · ${format.toUpperCase()}`,
         filePath: path,
-        totalRows: rows.length,
+        totalRows,
         message: format === 'xlsx' ? '正在生成 Excel 文件…' : '正在生成导出文件…',
-        run: async () => {
+        run: async taskId => {
           const { invoke } = await import('@tauri-apps/api/core')
+          const exportId = `result${taskId.replace(/[^A-Za-z0-9]/g, '')}`
           if (format === 'xlsx') {
-            const xlsx = await import('xlsx')
-            const wsData = [result.columns, ...rows.map(row => row.map(value => value ?? ''))]
-            const ws = xlsx.utils.aoa_to_sheet(wsData)
-            const wb = xlsx.utils.book_new()
-            xlsx.utils.book_append_sheet(wb, ws, '查询结果')
-            const buf = new Uint8Array(xlsx.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer)
-            await invoke('write_local_bytes', { path, bytes: Array.from(buf) })
-            return { fileBytes: buf.byteLength }
+            let started = false
+            try {
+              await invoke('begin_cached_xlsx_export', { exportId, filePath: path, columns: result.columns })
+              started = true
+              function* xlsxRows(): Generator<string[]> {
+                for (const row of exportRows()) yield row.map(value => value ?? '')
+              }
+              for (const batch of boundedRowBatches(xlsxRows())) {
+                await invoke('append_cached_xlsx_export', { exportId, rows: batch })
+              }
+              const fileBytes = await invoke<number>('finish_cached_xlsx_export', { exportId })
+              started = false
+              return { fileBytes }
+            } catch (error) {
+              if (started) await invoke('abort_cached_xlsx_export', { exportId }).catch(() => {})
+              throw error
+            }
           }
 
-          let content = ''
-          if (format === 'csv') {
-            const head = result.columns.map(column => csvEscape(column)).join(',')
-            const body = rows.map(row => row.map(csvEscape).join(',')).join('\n')
-            content = `${head}\n${body}\n`
-          } else if (format === 'json') {
-            const objs = rows.map(row => Object.fromEntries(result.columns.map((column, i) => [column, row[i]])))
-            content = JSON.stringify(objs, null, 2)
-          } else if (format === 'sql') {
-            const cols = result.columns.join(', ')
-            const lines = rows.map(row => `INSERT INTO your_table (${cols}) VALUES (${row.map(sqlLiteral).join(', ')});`)
-            content = `-- 共 ${rows.length} 行，请将 your_table 替换为实际表名\n${lines.join('\n')}\n`
-          } else {
-            const header = `| ${result.columns.join(' | ')} |`
-            const divider = `| ${result.columns.map(column => '-'.repeat(Math.max(column.length, 3))).join(' | ')} |`
-            const body = rows.map(row => `| ${row.map(value => (value ?? 'NULL').replace(/\|/g, '\\|')).join(' | ')} |`)
-            content = [header, divider, ...body].join('\n') + '\n'
+          let started = false
+          try {
+            await invoke('begin_cached_text_export', { exportId, filePath: path })
+            started = true
+            const encoder = new TextEncoder()
+            let fileBytes = 0
+            const parts = formatResultTextChunks(
+              result.columns,
+              exportRows(),
+              format,
+              totalRows,
+              row => resultSql.buildExportInsertSql('your_table', result.columns, [row]),
+            )
+            const append = async (content: string) => {
+              if (!content) return
+              fileBytes += encoder.encode(content).byteLength
+              await invoke('append_cached_text_export', { exportId, content })
+            }
+            for (const chunk of boundedTextChunks(parts)) await append(chunk)
+            await invoke('finish_cached_text_export', { exportId })
+            started = false
+            return { fileBytes }
+          } catch (error) {
+            if (started) await invoke('abort_cached_text_export', { exportId }).catch(() => {})
+            throw error
           }
-          await invoke('write_local_file', { path, content })
-          return { fileBytes: new Blob([content]).size }
         },
         complete: info => ({
-          progressRows: rows.length,
+          progressRows: totalRows,
           fileBytes: info.fileBytes,
-          message: `导出完成 · ${rows.length.toLocaleString()} 行`,
+          message: `导出完成 · ${totalRows.toLocaleString()} 行`,
         }),
-        successMessage: `查询结果导出完成：${rows.length.toLocaleString()} 行`,
+        successMessage: `查询结果导出完成：${totalRows.toLocaleString()} 行`,
       })
     } catch (e) {
       toast.error('创建导出任务失败：' + String(e))
     }
-  }, [result, getExportRows, connectionId])
+  }, [result, exportOnlySelected, selectedRows, connectionId, resultSql])
 
   // ──────────────────────────────────────────────
   // 右键菜单处理
@@ -1769,7 +1753,7 @@ export default function ResultTable({
             <div style={{ flex: 1, overflow: 'auto', padding: '16px 20px' }}>
               <pre className="result-preview-sql">
                 {stagedChanges
-                  .map((c) => generateSql(c, result.columns, editCtx, connType))
+                  .map((c) => resultSql.buildChangeSql(c, result.columns, editCtx.schema, editCtx.table, editCtx.pkCols))
                   .join('\n')}
               </pre>
             </div>

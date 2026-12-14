@@ -2,9 +2,12 @@
 import { useState, useEffect, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Server, Activity, Database, AlertTriangle, BarChart2, Clock, Zap } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectClickHousePanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -115,7 +118,8 @@ const TH: React.CSSProperties = {
 }
 
 
-export default function ClickHousePanel({ connectionId, onClose, embedded }: Props) {
+export default function ClickHousePanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectClickHousePanelStrategy(connType)
   const [tab, setTab] = useState<Tab>('parts')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -139,137 +143,59 @@ export default function ClickHousePanel({ connectionId, onClose, embedded }: Pro
   const loadParts = useCallback(async () => {
     setLoading(true); setError('')
     try {
-      const rows = await q(`
-        SELECT database, table, partition,
-          countIf(active) AS parts_count,
-          formatReadableQuantity(sumIf(rows, active)) AS rows_total,
-          formatReadableSize(sumIf(bytes_on_disk, active)) AS compressed,
-          formatReadableSize(sumIf(data_uncompressed_bytes, active)) AS uncompressed,
-          if(sumIf(data_uncompressed_bytes, active) > 0,
-            toString(round(sumIf(bytes_on_disk, active) / sumIf(data_uncompressed_bytes, active), 3)),
-            '0') AS ratio,
-          1 AS is_active
-        FROM system.parts
-        WHERE database NOT IN ('system')
-        GROUP BY database, table, partition
-        ORDER BY sumIf(bytes_on_disk, active) DESC
-        LIMIT 200`)
-      setParts(rows.map(r => ({
-        db: r[0], table: r[1], partition: r[2],
-        partsCount: Number(r[3]), rowsTotal: r[4],
-        compressedBytes: r[5], uncompressedBytes: r[6],
-        compressionRatio: r[7], isActive: true,
-      })))
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      const rows = await q(strategy.partsSql)
+      setParts(strategy.mapParts(rows))
 
       // system.merges 无 result_part_count 列；num_parts 为参与合并的源 part 数（每次合并产出 1 个结果 part）
-      const mrows = await q(`
-        SELECT database, table, elapsed, progress,
-          formatReadableQuantity(rows_read) AS rows_read,
-          formatReadableQuantity(rows_written) AS rows_written,
-          num_parts
-        FROM system.merges
-        ORDER BY elapsed DESC
-        LIMIT 50`)
-      setMerges(mrows.map(r => ({
-        db: r[0], table: r[1], elapsed: r[2], progress: r[3],
-        rowsRead: r[4], rowsWritten: r[5], numParts: Number(r[6]),
-      })))
+      const mrows = await q(strategy.mergesSql)
+      setMerges(strategy.mapMerges(mrows))
     } catch (e) { setError(String(e)) }
     setLoading(false)
-  }, [connectionId])
+  }, [connectionId, strategy])
 
   const loadMutations = useCallback(async () => {
     setLoading(true); setError('')
     try {
-      const rows = await q(`
-        SELECT database, table, mutation_id, command,
-          is_done, parts_to_do, parts_done,
-          latest_fail_reason, toString(create_time) AS create_time
-        FROM system.mutations
-        ORDER BY create_time DESC
-        LIMIT 100`)
-      setMutations(rows.map(r => ({
-        db: r[0], table: r[1], mutationId: r[2], command: r[3],
-        isDone: r[4] === '1', partsToMutate: Number(r[5]),
-        partsDone: Number(r[6]), failReason: r[7], createTime: r[8],
-      })))
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      const rows = await q(strategy.mutationsSql)
+      setMutations(strategy.mapMutations(rows))
     } catch (e) { setError(String(e)) }
     setLoading(false)
-  }, [connectionId])
+  }, [connectionId, strategy])
 
   const loadCluster = useCallback(async () => {
     setLoading(true); setError('')
     try {
-      const rows = await q(`
-        SELECT cluster, shard_num, shard_weight, replica_num,
-          host_name, host_address, port, is_local, user
-        FROM system.clusters
-        ORDER BY cluster, shard_num, replica_num`)
-      setCluster(rows.map(r => ({
-        clusterName: r[0], shard: Number(r[1]), shardWeight: Number(r[2]),
-        replica: Number(r[3]), hostName: r[4], hostAddress: r[5],
-        port: Number(r[6]), isLocal: r[7] === '1', user: r[8],
-      })))
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      const rows = await q(strategy.clustersSql)
+      setCluster(strategy.mapClusters(rows))
 
-      const rrows = await q(`
-        SELECT database, table, engine, is_leader, is_readonly,
-          absolute_delay, queue_size, inserts_in_queue, merges_in_queue
-        FROM system.replicas
-        ORDER BY absolute_delay DESC
-        LIMIT 100`).catch(() => [] as string[][])
-      setReplicas(rrows.map(r => ({
-        db: r[0], table: r[1], engine: r[2],
-        isLeader: r[3] === '1', isReadonly: r[4] === '1',
-        absoluteDelay: Number(r[5]), queueSize: Number(r[6]),
-        insertsInQueue: Number(r[7]), mergesInQueue: Number(r[8]),
-      })))
+      const rrows = await q(strategy.replicasSql).catch(() => [] as string[][])
+      setReplicas(strategy.mapReplicas(rrows))
     } catch (e) { setError(String(e)) }
     setLoading(false)
-  }, [connectionId])
+  }, [connectionId, strategy])
 
   const loadSlowQueries = useCallback(async () => {
     setLoading(true); setError('')
     try {
-      const rows = await q(`
-        SELECT query_id, user,
-          toString(round(query_duration_ms / 1000, 2)) AS elapsed_sec,
-          formatReadableQuantity(read_rows) AS read_rows,
-          formatReadableSize(read_bytes) AS read_bytes,
-          formatReadableSize(memory_usage) AS memory_usage,
-          query
-        FROM system.query_log
-        WHERE type = 'QueryFinish'
-          AND query_duration_ms > 1000
-          AND event_time >= now() - 3600
-        ORDER BY query_duration_ms DESC
-        LIMIT 50`).catch(() => [] as string[][])
-      setSlowQueries(rows.map(r => ({
-        queryId: r[0], user: r[1], elapsed: r[2] + 's',
-        readRows: r[3], readBytes: r[4], memoryUsage: r[5],
-        queryNormalized: r[6],
-      })))
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      const rows = await q(strategy.slowQueriesSql).catch(() => [] as string[][])
+      setSlowQueries(strategy.mapSlowQueries(rows))
     } catch (e) { setError(String(e)) }
     setLoading(false)
-  }, [connectionId])
+  }, [connectionId, strategy])
 
   const loadProcesses = useCallback(async () => {
     setLoading(true); setError('')
     try {
-      const rows = await q(`
-        SELECT query_id, user,
-          toString(round(elapsed, 2)) AS elapsed_sec,
-          formatReadableQuantity(read_rows) AS read_rows,
-          formatReadableSize(memory_usage) AS memory_usage,
-          query
-        FROM system.processes
-        ORDER BY elapsed DESC`)
-      setProcesses(rows.map(r => ({
-        queryId: r[0], user: r[1], elapsed: r[2] + 's',
-        readRows: r[3], memoryUsage: r[4], query: r[5],
-      })))
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      const rows = await q(strategy.processesSql)
+      setProcesses(strategy.mapProcesses(rows))
     } catch (e) { setError(String(e)) }
     setLoading(false)
-  }, [connectionId])
+  }, [connectionId, strategy])
 
   useEffect(() => {
     if (tab === 'parts') loadParts()
@@ -281,7 +207,8 @@ export default function ClickHousePanel({ connectionId, onClose, embedded }: Pro
 
   async function killQuery(queryId: string) {
     try {
-      await q(`KILL QUERY WHERE query_id = '${queryId.replace(/'/g, "''")}'`)
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 运维面板')
+      await q(strategy.killQuerySql(queryId))
       setKillConfirm(false); setKillTarget(null)
       loadProcesses()
     } catch (e) { setError(String(e)) }

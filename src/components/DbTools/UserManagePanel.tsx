@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import { X, RefreshCw, UserPlus, Trash2, Key, Shield, AlertTriangle, Plus, Minus } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
 import SearchableSelect from './SearchableSelect'
-import { qid, sqlStr } from '../../utils/sqlDialect'
+import { selectUserManageStrategy } from './userManageStrategy'
 
 interface DbUser {
   name: string
@@ -58,9 +58,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
   const [dropInput, setDropInput] = useState('')
 
   const isPg     = ['postgres', 'kingBase', 'openGauss'].includes(connType)
-  const isMaria  = connType === 'mariadb'
-  const q = (s: string) => qid(connType, s)
-  const mysqlAccount = (name: string, host: string) => `${sqlStr(name)}@${sqlStr(host)}`
+  const strategy = selectUserManageStrategy(connType)
 
   // MA5.1 — MariaDB 角色状态
   const [roles, setRoles]           = useState<string[]>([])
@@ -85,13 +83,13 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
   }
 
   const loadRoles = async () => {
-    if (!isMaria) return
+    if (!strategy.roles.supported) return
     setRolesLoading(true)
     try {
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: "SELECT User FROM mysql.user WHERE is_role = 'Y' ORDER BY User",
+        sql: strategy.roles.listSql,
       })
       setRoles(res.rows.map(r => String(r[0] ?? '')))
     } catch { /* 旧版 MariaDB 无 is_role 列，忽略 */ }
@@ -104,7 +102,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
     setActing(true); setMsg('')
     try {
       type R = { columns: string[]; rows: (string | null)[][] }
-      await invoke<R>('execute_query', { id: connectionId, sql: `CREATE ROLE ${q(newRoleName.trim())}` })
+      await invoke<R>('execute_query', { id: connectionId, sql: strategy.roles.create(newRoleName.trim()) })
       setMsg(`角色 ${newRoleName} 创建成功`)
       setNewRoleName('')
       loadRoles()
@@ -118,7 +116,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
     setActing(true); setMsg('')
     try {
       type R = { columns: string[]; rows: (string | null)[][] }
-      await invoke<R>('execute_query', { id: connectionId, sql: `DROP ROLE ${q(name)}` })
+      await invoke<R>('execute_query', { id: connectionId, sql: strategy.roles.drop(name) })
       setMsg(`角色 ${name} 已删除`)
       loadRoles()
     } catch (e) { setMsg(String(e)) }
@@ -129,7 +127,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
     if (!grantRoleUser || !grantRoleName) { setMsg('请填写用户和角色名'); return }
     const u = users.find(x => `${x.name}@${x.host}` === grantRoleUser)
     if (!u) { setMsg('用户不存在，请刷新后重试'); return }
-    const sql = `GRANT ${q(grantRoleName)} TO ${mysqlAccount(u.name, u.host)}`
+    const sql = strategy.roles.grant(grantRoleName, u.name, u.host)
     if (!window.confirm(`确认执行：${sql}？`)) return
     setActing(true); setMsg('')
     try {
@@ -144,8 +142,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
     if (!defaultRoleUser || !defaultRoleName) { setMsg('请填写用户和默认角色'); return }
     const u = users.find(x => `${x.name}@${x.host}` === defaultRoleUser)
     if (!u) { setMsg('用户不存在，请刷新后重试'); return }
-    const role = defaultRoleName === 'NONE' ? 'NONE' : q(defaultRoleName)
-    const sql = `SET DEFAULT ROLE ${role} FOR ${mysqlAccount(u.name, u.host)}`
+    const sql = strategy.roles.setDefault(defaultRoleName, u.name, u.host)
     if (!window.confirm(`确认执行：${sql}？`)) return
     setActing(true); setMsg('')
     try {
@@ -260,7 +257,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
             ['list','用户列表'],
             ['create','新建用户'],
             ['grant','授权/回收'],
-            ...(isMaria ? [['roles','角色管理']] : []),
+            ...(strategy.roles.supported ? [['roles','角色管理']] : []),
           ] as [Tab,string][]).map(([t, label]) => (
             <button key={t} onClick={() => setTab(t)} style={{
               padding: '8px 14px', fontSize: 12, background: 'transparent', border: 'none',
@@ -400,7 +397,7 @@ export default function UserManagePanel({ connectionId, connType, onClose }: Pro
           )}
 
           {/* MA5.1 — MariaDB 角色管理 */}
-          {tab === 'roles' && isMaria && (
+          {tab === 'roles' && strategy.roles.supported && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {/* 创建角色 */}
               <div style={{ padding: '12px 14px', border: '1px solid var(--border)', borderRadius: 8, background: 'var(--surface-2)' }}>

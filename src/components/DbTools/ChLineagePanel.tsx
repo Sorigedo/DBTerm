@@ -1,9 +1,12 @@
 import { useState, useEffect, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { X, GitBranch, RefreshCw, Loader2 } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectChLineagePanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -38,7 +41,8 @@ function computeLayers(nodes: LineageNode[], edges: LineageEdge[]): Map<string, 
   return layer
 }
 
-export default function ChLineagePanel({ connectionId, onClose, embedded }: Props) {
+export default function ChLineagePanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectChLineagePanelStrategy(connType)
   const [data, setData] = useState<Lineage | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -46,9 +50,10 @@ export default function ChLineagePanel({ connectionId, onClose, embedded }: Prop
   const load = async () => {
     setLoading(true)
     try {
+      if (!strategy) throw new Error('当前连接类型不支持 ClickHouse 物化视图血缘')
       const { invoke } = await import('@tauri-apps/api/core')
-      const res = await invoke<Lineage>('ch_mv_lineage', { id: connectionId })
-      setData(res); setError('')
+      const res = await invoke<unknown>('ch_mv_lineage', { id: connectionId })
+      setData(strategy.parseLineage(res)); setError('')
     } catch (e) {
       setError(String(e))
     } finally {

@@ -16,7 +16,7 @@ export interface PgColumnMetadata { columns: MetadataColumn[]; tableComment: str
 interface Rows { columns: string[]; rows: (string | number | boolean | null)[][] }
 const q = (value: string) => qid('postgres',value)
 const serialDefault = (value: string) => /^\s*nextval\s*\(/i.test(value)
-/** One server-side transaction owns the lock, name allocation, backfill and default. */
+/** Acquire PostgreSQL's DDL lock before reading MAX so sequence initialization cannot race with writes. */
 function sequenceSetup(schema:string,table:string,c:PgEditColumn,addColumn=false,physicalSql:string[]=[]):string {
   const column=c.name.trim(),ref=tableRef('postgres',schema,table),qColumn=q(column)
   // ASCII names remain below PostgreSQL's 63-byte identifier limit, including suffixes.
@@ -24,10 +24,8 @@ function sequenceSetup(schema:string,table:string,c:PgEditColumn,addColumn=false
   for(const char of `${schema}\0${table}\0${column}`)hash=Math.imul(hash ^ char.charCodeAt(0),16777619)
   const base=`dbterm_seq_${(hash >>> 0).toString(16)}`
   const body=`DECLARE seq_name text; candidate integer := 0; next_value bigint; BEGIN
-    LOCK TABLE ${ref} IN ACCESS EXCLUSIVE MODE;
     ${physicalSql.join('\n    ')}
     ${addColumn ? `ALTER TABLE ${ref} ADD COLUMN ${qColumn} ${typeSql(c)};` : ''}
-    SELECT GREATEST(COALESCE(MAX(${qColumn})::numeric,0)+1,1)::bigint INTO next_value FROM ${ref};
     LOOP
       seq_name := ${sqlStr(base)} || '_' || candidate::text;
       candidate := candidate + 1;
@@ -39,8 +37,9 @@ function sequenceSetup(schema:string,table:string,c:PgEditColumn,addColumn=false
         END;
       END IF;
     END LOOP;
-    PERFORM setval(format('%I.%I',${sqlStr(schema)},seq_name)::regclass,next_value,false);
     EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN %I SET DEFAULT nextval(%L::regclass)',${sqlStr(schema)},${sqlStr(table)},${sqlStr(column)},format('%I.%I',${sqlStr(schema)},seq_name));
+    SELECT GREATEST(COALESCE(MAX(${qColumn})::numeric,0)+1,1)::bigint INTO next_value FROM ${ref};
+    PERFORM setval(format('%I.%I',${sqlStr(schema)},seq_name)::regclass,next_value,false);
     EXECUTE format('ALTER SEQUENCE %I.%I OWNED BY %I.%I.%I',${sqlStr(schema)},seq_name,${sqlStr(schema)},${sqlStr(table)},${sqlStr(column)});
     ${addColumn ? `EXECUTE format('UPDATE %I.%I SET %I=nextval(%L::regclass) WHERE %I IS NULL',${sqlStr(schema)},${sqlStr(table)},${sqlStr(column)},format('%I.%I',${sqlStr(schema)},seq_name),${sqlStr(column)});` : ''}
     ${!c.nullable || c.primaryKey ? `ALTER TABLE ${ref} ALTER COLUMN ${qColumn} SET NOT NULL;` : ''}

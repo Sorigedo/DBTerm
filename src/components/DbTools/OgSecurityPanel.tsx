@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Shield, Eye, EyeOff, Lock, AlertTriangle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectOgSecurityPanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -31,7 +34,8 @@ interface MaskAction {
   maskFunction: string
 }
 
-export default function OgSecurityPanel({ connectionId, onClose, embedded }: Props) {
+export default function OgSecurityPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectOgSecurityPanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'audit' | 'masking' | 'encrypt'>('audit')
@@ -55,91 +59,47 @@ export default function OgSecurityPanel({ connectionId, onClose, embedded }: Pro
   }
 
   const loadAudit = async () => {
+    if (!strategy) return
     // 检测统一审计开关
     try {
-      const res = await q(`SELECT setting FROM pg_settings WHERE name = 'enable_security_policy'`)
-      setAuditEnabled((res.rows[0]?.[0] ?? 'off') === 'on')
+      const res = await q(strategy.auditEnabledSql)
+      setAuditEnabled(strategy.mapAuditEnabled(res.rows))
     } catch { setAuditEnabled(false) }
 
     // 审计策略列表（gs_auditing_policy）
     try {
-      const res = await q(`SELECT
-          polname AS policy_name,
-          CASE poltype WHEN 'a' THEN 'ACCESS' WHEN 'p' THEN 'PRIVILEGE' ELSE poltype::text END AS policy_type,
-          CASE polenabled WHEN true THEN '启用' ELSE '禁用' END AS enabled,
-          COALESCE(polcomments, '') AS comments
-        FROM gs_auditing_policy
-        ORDER BY polname`)
-      setAuditPolicies(res.rows.map(r => ({
-        policyName: String(r[0] ?? ''),
-        policyType: String(r[1] ?? ''),
-        enabled:    String(r[2] ?? ''),
-        comments:   String(r[3] ?? ''),
-      })))
+      const res = await q(strategy.auditPoliciesSql)
+      setAuditPolicies(strategy.mapAuditPolicies(res.rows))
     } catch {
       setAuditPolicies([])
     }
   }
 
   const loadMasking = async () => {
+    if (!strategy) return
     // 脱敏策略（gs_masking_policy）
     try {
-      const res = await q(`SELECT
-          polname AS policy_name,
-          CASE polenabled WHEN true THEN '启用' ELSE '禁用' END AS enabled,
-          COALESCE(polfilter::text, '') AS filter_clause,
-          COALESCE(polcomments, '') AS comments
-        FROM gs_masking_policy
-        ORDER BY polname`)
-      setMaskPolicies(res.rows.map(r => ({
-        policyName:   String(r[0] ?? ''),
-        enabled:      String(r[1] ?? ''),
-        filterClause: String(r[2] ?? ''),
-        comments:     String(r[3] ?? ''),
-      })))
+      const res = await q(strategy.maskPoliciesSql)
+      setMaskPolicies(strategy.mapMaskPolicies(res.rows))
     } catch {
       setMaskPolicies([])
     }
 
     // 脱敏动作（关联列）
     try {
-      const res = await q(`SELECT
-          p.polname AS policy_name,
-          n.nspname AS schema_name,
-          c.relname AS table_name,
-          a.attname AS column_name,
-          ma.actfunc AS mask_function
-        FROM gs_masking_policy_actions ma
-        JOIN gs_masking_policy p ON p.oid = ma.policyoid
-        JOIN pg_attribute a ON a.attnum = ma.actcolumn
-        JOIN pg_class c ON c.oid = a.attrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        ORDER BY p.polname, n.nspname, c.relname, a.attname`)
-      setMaskActions(res.rows.map(r => ({
-        policyName:   String(r[0] ?? ''),
-        schemaName:   String(r[1] ?? ''),
-        tableName:    String(r[2] ?? ''),
-        columnName:   String(r[3] ?? ''),
-        maskFunction: String(r[4] ?? ''),
-      })))
+      const res = await q(strategy.maskActionsSql)
+      setMaskActions(strategy.mapMaskActions(res.rows))
     } catch {
       setMaskActions([])
     }
   }
 
   const loadEncrypt = async () => {
+    if (!strategy) return
     // 全密态列加密：识别 encrypted_columns 或 CLIENT_MASTER_KEY 定义
     try {
-      const res = await q(`SELECT
-          n.nspname || '.' || c.relname AS table_fqn
-        FROM pg_attribute a
-        JOIN pg_class c ON c.oid = a.attrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE a.attkvtype IS NOT NULL AND a.attkvtype != 0
-          AND n.nspname NOT IN ('pg_catalog','information_schema','sys')
-        GROUP BY n.nspname, c.relname
-        ORDER BY n.nspname, c.relname`)
-      setEncryptTables(res.rows.map(r => String(r[0] ?? '')))
+      const res = await q(strategy.encryptTablesSql)
+      setEncryptTables(strategy.mapEncryptTables(res.rows))
     } catch {
       // attkvtype 不存在于非 openGauss
       setEncryptTables([])
@@ -149,6 +109,7 @@ export default function OgSecurityPanel({ connectionId, onClose, embedded }: Pro
   const load = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持 openGauss 安全面板')
       if (tab === 'audit')   await loadAudit()
       if (tab === 'masking') await loadMasking()
       if (tab === 'encrypt') await loadEncrypt()

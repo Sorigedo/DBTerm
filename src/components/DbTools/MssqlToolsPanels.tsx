@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { RefreshCw, Play } from 'lucide-react'
 import { friendlyDbError } from '../../utils/dbError'
+import { selectMssqlToolsStrategy } from './mssqlToolsStrategy'
 
 interface Props {
   connectionId: string
@@ -77,28 +78,20 @@ function useQuery(connectionId: string, sql: string) {
 const idx = (cols: string[], name: string) => cols.indexOf(name)
 
 // ── 1. 索引碎片整理 ──
-const FRAG_SQL = `SELECT s.name AS schema_name, t.name AS table_name, i.name AS index_name,
-  CAST(ips.avg_fragmentation_in_percent AS DECIMAL(5,1)) AS frag_pct, ips.page_count
-FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ips
-JOIN sys.tables t ON t.object_id = ips.object_id
-JOIN sys.schemas s ON s.schema_id = t.schema_id
-JOIN sys.indexes i ON i.object_id = ips.object_id AND i.index_id = ips.index_id
-WHERE ips.avg_fragmentation_in_percent > 5 AND ips.page_count > 100 AND i.name IS NOT NULL
-ORDER BY ips.avg_fragmentation_in_percent DESC`
-
 export function MssqlIndexFragPanel({ connectionId, onRunSql }: Props) {
-  const { res, loading, error, reload } = useQuery(connectionId, FRAG_SQL)
+  const { res, loading, error, reload } = useQuery(connectionId, selectMssqlToolsStrategy('sqlServer')!.fragmentSql)
   const si = idx(res.columns, 'schema_name'), ti = idx(res.columns, 'table_name'), ii = idx(res.columns, 'index_name'), fi = idx(res.columns, 'frag_pct')
   return (
     <Shell title="碎片率 > 5% 且页数 > 100 的索引（建议 ≥30% REBUILD，否则 REORGANIZE）" loading={loading} error={error} onRefresh={reload}
       footer={<div style={{ padding: '6px 12px', borderTop: '1px solid var(--border)', fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>共 {res.rows.length} 个 · 点「整理」把语句发到编辑器执行</div>}>
       <Table cols={res.columns} rows={res.rows} action={(row) => {
         const frag = Number(row[fi] ?? 0)
-        const op = frag >= 30 ? 'REBUILD' : 'REORGANIZE'
-        const sql = `ALTER INDEX [${row[ii]}] ON [${row[si]}].[${row[ti]}] ${op};`
-        return <button onClick={() => onRunSql?.(sql)}
+        const maintenance = selectMssqlToolsStrategy('sqlServer')!.buildIndexMaintenanceSql(
+          row[si], row[ti], row[ii], frag,
+        )
+        return <button onClick={() => onRunSql?.(maintenance.sql)}
           style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 5, fontSize: 11, cursor: 'pointer', background: 'var(--accent-bg)', color: 'var(--accent)', border: '1px solid var(--border)' }}>
-          <Play size={11} /> {op === 'REBUILD' ? '重建' : '整理'}
+          <Play size={11} /> {maintenance.operation === 'REBUILD' ? '重建' : '整理'}
         </button>
       }} />
     </Shell>
@@ -106,19 +99,8 @@ export function MssqlIndexFragPanel({ connectionId, onRunSql }: Props) {
 }
 
 // ── 2. SQL Agent 作业 ──
-const JOBS_SQL = `SELECT j.name AS job_name,
-  CASE WHEN j.enabled = 1 THEN '启用' ELSE '禁用' END AS status,
-  c.name AS category,
-  (SELECT TOP 1 CASE h.run_status WHEN 1 THEN '成功' WHEN 0 THEN '失败' WHEN 3 THEN '取消' ELSE '其他' END
-     FROM msdb.dbo.sysjobhistory h WHERE h.job_id = j.job_id AND h.step_id = 0 ORDER BY h.run_date DESC, h.run_time DESC) AS last_result,
-  (SELECT TOP 1 CONVERT(VARCHAR, msdb.dbo.agent_datetime(h.run_date, h.run_time), 120)
-     FROM msdb.dbo.sysjobhistory h WHERE h.job_id = j.job_id AND h.step_id = 0 ORDER BY h.run_date DESC, h.run_time DESC) AS last_run
-FROM msdb.dbo.sysjobs j
-LEFT JOIN msdb.dbo.syscategories c ON c.category_id = j.category_id
-ORDER BY j.name`
-
 export function MssqlAgentJobsPanel({ connectionId }: Props) {
-  const { res, loading, error, reload } = useQuery(connectionId, JOBS_SQL)
+  const { res, loading, error, reload } = useQuery(connectionId, selectMssqlToolsStrategy('sqlServer')!.agentJobsSql)
   return (
     <Shell title="SQL Server Agent 作业（msdb.sysjobs）" loading={loading} error={error} onRefresh={reload}
       footer={<div style={{ padding: '6px 12px', borderTop: '1px solid var(--border)', fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>共 {res.rows.length} 个作业</div>}>
@@ -128,25 +110,8 @@ export function MssqlAgentJobsPanel({ connectionId }: Props) {
 }
 
 // ── 3. 等待统计 ──
-const WAITS_SQL = `SELECT TOP 30 wait_type,
-  waiting_tasks_count,
-  wait_time_ms,
-  signal_wait_time_ms,
-  (wait_time_ms - signal_wait_time_ms) AS resource_wait_ms,
-  CAST(100.0 * wait_time_ms / NULLIF(SUM(wait_time_ms) OVER (), 0) AS DECIMAL(5,1)) AS pct
-FROM sys.dm_os_wait_stats
-WHERE wait_time_ms > 0 AND wait_type NOT IN (
-  'CLR_SEMAPHORE','LAZYWRITER_SLEEP','RESOURCE_QUEUE','SLEEP_TASK','SLEEP_SYSTEMTASK',
-  'SQLTRACE_BUFFER_FLUSH','WAITFOR','LOGMGR_QUEUE','CHECKPOINT_QUEUE','REQUEST_FOR_DEADLOCK_SEARCH',
-  'XE_TIMER_EVENT','BROKER_TO_FLUSH','BROKER_TASK_STOP','CLR_MANUAL_EVENT','CLR_AUTO_EVENT',
-  'DISPATCHER_QUEUE_SEMAPHORE','FT_IFTS_SCHEDULER_IDLE_WAIT','XE_DISPATCHER_WAIT','XE_DISPATCHER_JOIN',
-  'SQLTRACE_INCREMENTAL_FLUSH_SLEEP','ONDEMAND_TASK_QUEUE','BROKER_EVENTHANDLER','SLEEP_BPOOL_FLUSH',
-  'DIRTY_PAGE_POLL','HADR_FILESTREAM_IOMGR_IOCOMPLETION','SP_SERVER_DIAGNOSTICS_SLEEP'
-)
-ORDER BY wait_time_ms DESC`
-
 export function MssqlWaitStatsPanel({ connectionId }: Props) {
-  const { res, loading, error, reload } = useQuery(connectionId, WAITS_SQL)
+  const { res, loading, error, reload } = useQuery(connectionId, selectMssqlToolsStrategy('sqlServer')!.waitStatsSql)
   return (
     <Shell title="Top 30 等待事件（sys.dm_os_wait_stats，已过滤无害等待）" loading={loading} error={error} onRefresh={reload}
       footer={<div style={{ padding: '6px 12px', borderTop: '1px solid var(--border)', fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>wait_time_ms = 资源等待 + 信号等待；signal 高说明 CPU 压力</div>}>
@@ -156,32 +121,16 @@ export function MssqlWaitStatsPanel({ connectionId }: Props) {
 }
 
 // ── 4. 备份历史 / AlwaysOn ──
-const BACKUP_SQL = `SELECT TOP 50 bs.database_name,
-  CASE bs.type WHEN 'D' THEN '完整' WHEN 'I' THEN '差异' WHEN 'L' THEN '日志' WHEN 'F' THEN '文件' ELSE bs.type END AS type,
-  CONVERT(VARCHAR, bs.backup_start_date, 120) AS start_time,
-  CONVERT(VARCHAR, bs.backup_finish_date, 120) AS finish_time,
-  CAST(bs.backup_size / 1048576.0 AS DECIMAL(12,1)) AS size_mb,
-  bmf.physical_device_name
-FROM msdb.dbo.backupset bs
-LEFT JOIN msdb.dbo.backupmediafamily bmf ON bmf.media_set_id = bs.media_set_id
-ORDER BY bs.backup_start_date DESC`
-
-const AG_SQL = `SELECT ag.name AS ag_name, ar.replica_server_name,
-  rs.role_desc, rs.operational_state_desc, rs.synchronization_health_desc, rs.connected_state_desc
-FROM sys.availability_groups ag
-JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
-JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = ar.replica_id
-ORDER BY ag.name, ar.replica_server_name`
-
 export function MssqlBackupPanel({ connectionId }: Props) {
   const [tab, setTab] = useState<'backup' | 'ag'>('backup')
-  const backup = useQuery(connectionId, BACKUP_SQL)
+  const strategy = selectMssqlToolsStrategy('sqlServer')!
+  const backup = useQuery(connectionId, strategy.backupSql)
   const [agRes, setAgRes] = useState<QResult>({ columns: [], rows: [] })
   const [agLoading, setAgLoading] = useState(false)
   const [agError, setAgError] = useState('')
   const loadAg = async () => {
     setAgLoading(true); setAgError('')
-    try { setAgRes(await runQ(connectionId, AG_SQL)) }
+    try { setAgRes(await runQ(connectionId, strategy.availabilityGroupsSql)) }
     catch (e) { setAgError(friendlyDbError(e)); setAgRes({ columns: [], rows: [] }) }
     finally { setAgLoading(false) }
   }

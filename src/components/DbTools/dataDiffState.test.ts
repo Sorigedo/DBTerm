@@ -1,6 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDiffRequestOwner, diffCell, equalDiffCells, comparisonSampleSummary, isBinaryDiffType, diffEncodingLabel } from './dataDiffState.ts'
+import { createDiffRequestOwner, diffCell, equalDiffCells, comparisonSampleSummary, isBinaryDiffType, diffEncodingLabel, supportsDataDiff } from './dataDiffState.ts'
+
+test('data comparison entry preserves its baseline support matrix', () => {
+  for (const type of ['mysql', 'mariadb', 'tidb', 'oceanBase', 'postgres', 'kingBase', 'openGauss', 'sqlite']) {
+    assert.equal(supportsDataDiff(type), true, `${type} should expose the entry`)
+  }
+  for (const type of ['sqlServer', 'oracle', 'clickHouse', 'duckdb', 'redis', 'mongodb', 'local', 'ssh']) {
+    assert.equal(supportsDataDiff(type), false, `${type} must stay outside the baseline data-diff entry`)
+  }
+})
+
+test('data comparison source and target selectors preserve their narrower MySQL-family matrix', async () => {
+  const { supportsDataDiffSelector } = await import('./dataDiffState.ts')
+  for (const type of ['mysql', 'mariadb', 'tidb', 'oceanBase']) {
+    assert.equal(supportsDataDiffSelector(type), true, `${type} should remain selectable`)
+  }
+  for (const type of ['postgres', 'kingBase', 'openGauss', 'sqlite', 'sqlServer', 'oracle', 'clickHouse', 'duckdb', 'redis', 'mongodb', 'local', 'ssh']) {
+    assert.equal(supportsDataDiffSelector(type), false, `${type} must stay outside the source/target selector`)
+  }
+})
 
 test('SET bitmap and ENUM internal index have explicit distinct Chinese labels', () => {
   assert.equal(diffEncodingLabel('set-bitmask'), 'SET 位图')
@@ -8,6 +27,13 @@ test('SET bitmap and ENUM internal index have explicit distinct Chinese labels',
   assert.equal(diffEncodingLabel(undefined), null)
   assert.equal(diffEncodingLabel(''), null)
 })
+
+  test('SQLite storage-class markers decode without altering text payloads', async () => {
+    const { decodeSqliteDiffValue } = await import('./dataDiffState.ts')
+    assert.deepEqual(decodeSqliteDiffValue('text:text:abc'), { kind: 'text', value: 'text:abc' })
+    assert.deepEqual(decodeSqliteDiffValue('integer:-3'), { kind: 'number', value: '-3' })
+    assert.deepEqual(decodeSqliteDiffValue('blob:00FF'), { kind: 'binary', value: '00FF' })
+  })
 
 test('backend type disambiguates binary hex from literal hex-looking text', () => {
   for (const type of ['binary', 'varbinary', 'blob', 'bit', 'geometry', 'point']) assert.equal(isBinaryDiffType(type), true)

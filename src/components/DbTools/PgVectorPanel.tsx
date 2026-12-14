@@ -2,8 +2,11 @@ import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Boxes, Loader2, Play } from 'lucide-react'
 import SearchableSelect from './SearchableSelect'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
@@ -24,14 +27,8 @@ interface QueryResult {
   executionTimeMs: number
 }
 
-// pgvector 距离算子
-const OPS = [
-  { value: '<->', label: 'L2 距离（欧氏）' },
-  { value: '<=>', label: '余弦距离' },
-  { value: '<#>', label: '负内积' },
-]
-
-export default function PgVectorPanel({ connectionId, onClose, embedded }: Props) {
+export default function PgVectorPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [cols, setCols] = useState<VectorColumn[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -50,7 +47,7 @@ export default function PgVectorPanel({ connectionId, onClose, embedded }: Props
     setLoading(true)
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      const res = await invoke<VectorColumn[]>('pg_vector_info', { id: connectionId })
+      const res = await invoke<VectorColumn[]>(strategy.panels.vector.infoIpc.command, strategy.panels.vector.infoIpc.args(connectionId))
       setCols(res)
       setError('')
     } catch (e) {
@@ -71,24 +68,18 @@ export default function PgVectorPanel({ connectionId, onClose, embedded }: Props
   const runQuery = async () => {
     const col = cols[selIdx]
     if (!col) { setQueryErr('请选择向量列'); return }
-    // 校验查询向量：必须是逗号分隔的有限数字（同时防注入）
-    const parts = vecText.split(',').map(s => s.trim()).filter(s => s.length > 0)
-    if (parts.length === 0) { setQueryErr('请输入查询向量（逗号分隔的数字）'); return }
-    const nums = parts.map(Number)
-    if (nums.some(n => !Number.isFinite(n))) { setQueryErr('查询向量含非法数字'); return }
-    if (col.dimensions && nums.length !== col.dimensions) {
-      setQueryErr(`向量维度不匹配：该列为 ${col.dimensions} 维，输入了 ${nums.length} 维`); return
-    }
-    const k = Math.max(1, Math.min(1000, topK || 10))
-    const vec = `[${nums.join(',')}]`
-    // schema/table/column 来自 pg_vector_info（可信）；向量值已校验为纯数字
-    const q = `"${col.columnName}" ${op} '${vec}'`
-    const sql = `SELECT *, ${q} AS _distance FROM "${col.schemaName}"."${col.tableName}" ORDER BY ${q} LIMIT ${k}`
+    const built = strategy.panels.vector.buildQuery({
+      schema: col.schemaName, table: col.tableName, column: col.columnName,
+      vectorText: vecText, dimensions: col.dimensions, operator: op, topK,
+    })
+    if ('error' in built) { setQueryErr(built.error); return }
+    const sql = built.sql
     setUsedSql(sql)
     setQuerying(true); setQueryErr('')
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      const res = await invoke<QueryResult>('execute_query', { id: connectionId, sql })
+      const request = strategy.panels.vector.queryIpc(connectionId, sql)
+      const res = await invoke<QueryResult>(request.command, request.args)
       setResult(res)
     } catch (e) {
       setQueryErr(String(e)); setResult(null)
@@ -137,7 +128,7 @@ export default function PgVectorPanel({ connectionId, onClose, embedded }: Props
                   <SearchableSelect
                     value={op}
                     onChange={setOp}
-                    items={OPS.map(o => ({ value: o.value, label: `${o.value} ${o.label}` }))}
+                    items={strategy.panels.vector.operators.map(o => ({ value: o.value, label: `${o.value} ${o.label}` }))}
                     mono={false}
                     width={220}
                   />

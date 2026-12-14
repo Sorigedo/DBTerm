@@ -2,11 +2,26 @@ use super::*;
 
 #[test]
 fn migration_mysql_preflight_is_limited_to_mysql_family_pairs() {
-    assert!(migration_preflight_is_mysql_pair(&ConnType::Mysql, &ConnType::Mariadb));
-    assert!(migration_preflight_is_mysql_pair(&ConnType::Tidb, &ConnType::OceanBase));
-    assert!(!migration_preflight_is_mysql_pair(&ConnType::Postgres, &ConnType::Mysql));
-    assert!(!migration_preflight_is_mysql_pair(&ConnType::Sqlite, &ConnType::Postgres));
-    assert!(!migration_preflight_is_mysql_pair(&ConnType::SqlServer, &ConnType::Oracle));
+    assert!(migration_preflight_is_mysql_pair(
+        &ConnType::Mysql,
+        &ConnType::Mariadb
+    ));
+    assert!(migration_preflight_is_mysql_pair(
+        &ConnType::Tidb,
+        &ConnType::OceanBase
+    ));
+    assert!(!migration_preflight_is_mysql_pair(
+        &ConnType::Postgres,
+        &ConnType::Mysql
+    ));
+    assert!(!migration_preflight_is_mysql_pair(
+        &ConnType::Sqlite,
+        &ConnType::Postgres
+    ));
+    assert!(!migration_preflight_is_mysql_pair(
+        &ConnType::SqlServer,
+        &ConnType::Oracle
+    ));
 }
 
 #[tokio::test]
@@ -15,24 +30,85 @@ async fn mysql_migration_target_allows_same_names_only_on_distinct_instances() {
     use sqlx::Connection;
     let port = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap();
     let second_port = std::env::var("DBTERM_TEST_MYSQL_SECOND_PORT").unwrap();
-    let mut source = sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{port}/mysql")).await.unwrap();
-    let mut alias = sqlx::MySqlConnection::connect(&format!("mysql://root@localhost:{port}/mysql")).await.unwrap();
-    let mut distinct = sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{second_port}/mysql")).await.unwrap();
-    let result = mysql_validate_migration_target(&mut source, &mut distinct, "business", "daily", "business", "daily").await;
-    assert!(result.is_ok(), "same names on distinct servers must migrate: {result:?}");
-    let error = mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "business", "daily").await.unwrap_err();
-    assert!(error.contains("源表"), "aliases must not allow overwriting the source: {error}");
-    assert!(mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "archive", "daily").await.is_ok());
-    assert!(mysql_validate_migration_target(&mut source, &mut alias, "business", "daily", "business", "daily_copy").await.is_ok());
+    let mut source =
+        sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{port}/mysql"))
+            .await
+            .unwrap();
+    let mut alias = sqlx::MySqlConnection::connect(&format!("mysql://root@localhost:{port}/mysql"))
+        .await
+        .unwrap();
+    let mut distinct =
+        sqlx::MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{second_port}/mysql"))
+            .await
+            .unwrap();
+    let result = mysql_validate_migration_target(
+        &mut source,
+        &mut distinct,
+        "business",
+        "daily",
+        "business",
+        "daily",
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "same names on distinct servers must migrate: {result:?}"
+    );
+    let error = mysql_validate_migration_target(
+        &mut source,
+        &mut alias,
+        "business",
+        "daily",
+        "business",
+        "daily",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("源表"),
+        "aliases must not allow overwriting the source: {error}"
+    );
+    assert!(mysql_validate_migration_target(
+        &mut source,
+        &mut alias,
+        "business",
+        "daily",
+        "archive",
+        "daily"
+    )
+    .await
+    .is_ok());
+    assert!(mysql_validate_migration_target(
+        &mut source,
+        &mut alias,
+        "business",
+        "daily",
+        "business",
+        "daily_copy"
+    )
+    .await
+    .is_ok());
     // Repeated checks must release their probe locks and keep both sessions usable.
-    assert!(mysql_validate_migration_target(&mut source, &mut distinct, "business", "daily", "business", "daily").await.is_ok());
+    assert!(mysql_validate_migration_target(
+        &mut source,
+        &mut distinct,
+        "business",
+        "daily",
+        "business",
+        "daily"
+    )
+    .await
+    .is_ok());
     let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_TYPE='USER LEVEL LOCK' AND OBJECT_NAME LIKE 'dbterm:mig:%'").fetch_one(&mut source).await.unwrap();
     assert_eq!(locks, 0);
 }
 #[tokio::test]
 #[ignore = "requires explicitly disposable local PostgreSQL DBTERM_TEST_PG_PORT"]
 async fn postgres_failed_restore_reports_and_preserves_backup_when_target_cannot_be_dropped() {
-    let port: u16 = std::env::var("DBTERM_TEST_PG_PORT").unwrap().parse().unwrap();
+    let port: u16 = std::env::var("DBTERM_TEST_PG_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let config: ConnConfig = serde_json::from_value(serde_json::json!({
         "id":"pg-restore-acceptance","name":"disposable","type":"postgres","host":"127.0.0.1",
         "port":port,"username":"postgres","database":"postgres","useSsl":false,"createdAt":0,"updatedAt":0
@@ -41,57 +117,168 @@ async fn postgres_failed_restore_reports_and_preserves_backup_when_target_cannot
     let schema = format!("dbterm_restore_{}", uuid::Uuid::new_v4().simple());
     let backup = format!("{}.{}", q_dq(&schema), q_dq("__mig_bak_fixture"));
     let target = format!("{}.{}", q_dq(&schema), q_dq("target"));
-    sqlx::query(&format!("CREATE SCHEMA {}", q_dq(&schema))).execute(&mut conn).await.unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {}", q_dq(&schema)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let fk_target = format!("{}.{}", q_dq(&schema), q_dq("fk_target"));
-    sqlx::query(&format!("CREATE TABLE {fk_target}(id int primary key)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {fk_target} VALUES(11)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {}.fk_dependent(id int references {fk_target}(id))", q_dq(&schema))).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {}.fk_dependent VALUES(11)", q_dq(&schema))).execute(&mut conn).await.unwrap();
+    sqlx::query(&format!("CREATE TABLE {fk_target}(id int primary key)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {fk_target} VALUES(11)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE TABLE {}.fk_dependent(id int references {fk_target}(id))",
+        q_dq(&schema)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO {}.fk_dependent VALUES(11)",
+        q_dq(&schema)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     let columns = vec!["id".to_string()];
     let types = vec!["integer".to_string()];
-    let error = match open_stream_dst(&config, None, &schema, "fk_target", "replace", true, false, false, false,
-        &columns, &types, false, "", &ConnType::Postgres, "source", None, None).await {
+    let error = match open_stream_dst(
+        &config,
+        None,
+        &schema,
+        "fk_target",
+        "replace",
+        true,
+        false,
+        false,
+        false,
+        &columns,
+        &types,
+        false,
+        "",
+        &ConnType::Postgres,
+        "source",
+        None,
+        None,
+    )
+    .await
+    {
         Err(error) => error,
         Ok(_) => panic!("replacement must reject a target referenced by a foreign key"),
     };
     assert!(error.contains("外键引用"), "{error}");
-    let fk_value: i32 = sqlx::query_scalar(&format!("SELECT id FROM {fk_target}")).fetch_one(&mut conn).await.unwrap();
-    assert_eq!(fk_value, 11, "foreign-key protected target must remain unchanged");
-    sqlx::query(&format!("CREATE TABLE {backup}(id int primary key)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {backup} VALUES(7)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {target}(id int primary key)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {target} VALUES(9)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {}.dependent(id int references {target}(id))", q_dq(&schema)))
-        .execute(&mut conn).await.unwrap();
+    let fk_value: i32 = sqlx::query_scalar(&format!("SELECT id FROM {fk_target}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        fk_value, 11,
+        "foreign-key protected target must remain unchanged"
+    );
+    sqlx::query(&format!("CREATE TABLE {backup}(id int primary key)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {backup} VALUES(7)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE TABLE {target}(id int primary key)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {target} VALUES(9)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "CREATE TABLE {}.dependent(id int references {target}(id))",
+        q_dq(&schema)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
 
-    let error = pg_restore_backup(&mut conn, Some(&backup), &target, "target", None).await.unwrap_err();
-    assert!(error.contains("恢复") && error.contains(&backup), "recovery failure must identify retained backup: {error}");
-    let backup_id: i32 = sqlx::query_scalar(&format!("SELECT id FROM {backup}")).fetch_one(&mut conn).await.unwrap();
-    let target_id: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}")).fetch_one(&mut conn).await.unwrap();
-    assert_eq!((backup_id, target_id), (7, 9), "failed recovery must preserve both old backup and blocking target");
-    sqlx::query(&format!("DROP TABLE {}.dependent, {target}", q_dq(&schema))).execute(&mut conn).await.unwrap();
-    pg_restore_backup(&mut conn, Some(&backup), &target, "target", None).await.unwrap();
-    let restored: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}")).fetch_one(&mut conn).await.unwrap();
-    assert_eq!(restored, 7, "recovery succeeds after conflicting table is removed");
-    sqlx::query(&format!("CREATE TABLE {}.new_target(id int)", q_dq(&schema))).execute(&mut conn).await.unwrap();
+    let error = pg_restore_backup(&mut conn, Some(&backup), &target, "target", None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("恢复") && error.contains(&backup),
+        "recovery failure must identify retained backup: {error}"
+    );
+    let backup_id: i32 = sqlx::query_scalar(&format!("SELECT id FROM {backup}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let target_id: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        (backup_id, target_id),
+        (7, 9),
+        "failed recovery must preserve both old backup and blocking target"
+    );
+    sqlx::query(&format!("DROP TABLE {}.dependent, {target}", q_dq(&schema)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    pg_restore_backup(&mut conn, Some(&backup), &target, "target", None)
+        .await
+        .unwrap();
+    let restored: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored, 7,
+        "recovery succeeds after conflicting table is removed"
+    );
+    sqlx::query(&format!(
+        "CREATE TABLE {}.new_target(id int)",
+        q_dq(&schema)
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
     let new_target = format!("{}.{}", q_dq(&schema), q_dq("new_target"));
     let new_oid = pg_relation_oid(&mut conn, &new_target).await.unwrap();
-    pg_restore_backup(&mut conn, None, &new_target, "new_target", new_oid).await.unwrap();
-    assert!(pg_relation_oid(&mut conn, &new_target).await.unwrap().is_none(), "failed first migration removes only its own new target");
-    sqlx::query(&format!("DROP SCHEMA {} CASCADE", q_dq(&schema))).execute(&mut conn).await.unwrap();
+    pg_restore_backup(&mut conn, None, &new_target, "new_target", new_oid)
+        .await
+        .unwrap();
+    assert!(
+        pg_relation_oid(&mut conn, &new_target)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed first migration removes only its own new target"
+    );
+    sqlx::query(&format!("DROP SCHEMA {} CASCADE", q_dq(&schema)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
 }
 
 #[test]
 fn postgres_commit_error_is_not_treated_as_confirmed_rollback_for_table_recovery() {
     assert!(pg_commit_outcome_unknown("提交事务失败: connection lost"));
-    assert!(pg_commit_outcome_unknown("提交事务失败: server closed the connection"));
+    assert!(pg_commit_outcome_unknown(
+        "提交事务失败: server closed the connection"
+    ));
     assert!(!pg_commit_outcome_unknown("读取源数据失败: timeout"));
 }
 
 #[tokio::test]
 #[ignore = "requires explicitly disposable local PostgreSQL DBTERM_TEST_PG_PORT"]
 async fn postgres_restore_transaction_rolls_back_target_drop_if_backup_rename_fails() {
-    let port: u16 = std::env::var("DBTERM_TEST_PG_PORT").unwrap().parse().unwrap();
+    let port: u16 = std::env::var("DBTERM_TEST_PG_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let config: ConnConfig = serde_json::from_value(serde_json::json!({
         "id":"pg-restore-transaction","name":"disposable","type":"postgres","host":"127.0.0.1",
         "port":port,"username":"postgres","database":"postgres","useSsl":false,"createdAt":0,"updatedAt":0
@@ -100,23 +287,70 @@ async fn postgres_restore_transaction_rolls_back_target_drop_if_backup_rename_fa
     let schema = format!("dbterm_restore_tx_{}", uuid::Uuid::new_v4().simple());
     let backup = format!("{}.{}", q_dq(&schema), q_dq("backup"));
     let target = format!("{}.{}", q_dq(&schema), q_dq("target"));
-    sqlx::query(&format!("CREATE SCHEMA {}", q_dq(&schema))).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {backup}(id int primary key)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("CREATE TABLE {target}(id int primary key)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {backup} VALUES(7)")).execute(&mut conn).await.unwrap();
-    sqlx::query(&format!("INSERT INTO {target} VALUES(9)")).execute(&mut conn).await.unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {}", q_dq(&schema)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE TABLE {backup}(id int primary key)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE TABLE {target}(id int primary key)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {backup} VALUES(7)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO {target} VALUES(9)"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let target_oid = pg_relation_oid(&mut conn, &target).await.unwrap();
     let missing_backup = format!("{}.{}", q_dq(&schema), q_dq("missing_backup"));
-    let error = pg_restore_backup(&mut conn, Some(&missing_backup), &target, "target", target_oid).await.unwrap_err();
-    assert!(error.contains("正式表恢复失败") && error.contains(&missing_backup), "must reach ALTER after successful DROP: {error}");
-    assert_eq!(pg_relation_oid(&mut conn, &target).await.unwrap(), target_oid, "failed backup rename must rollback target drop with original identity");
-    let value: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}")).fetch_one(&mut conn).await.unwrap();
+    let error = pg_restore_backup(
+        &mut conn,
+        Some(&missing_backup),
+        &target,
+        "target",
+        target_oid,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.contains("正式表恢复失败") && error.contains(&missing_backup),
+        "must reach ALTER after successful DROP: {error}"
+    );
+    assert_eq!(
+        pg_relation_oid(&mut conn, &target).await.unwrap(),
+        target_oid,
+        "failed backup rename must rollback target drop with original identity"
+    );
+    let value: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(value, 9, "rollback must restore target contents");
-    assert!(pg_relation_oid(&mut conn, &backup).await.unwrap().is_some(), "failed backup restore must keep backup");
-    pg_restore_backup(&mut conn, Some(&backup), &target, "target", target_oid).await.unwrap();
-    let restored: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}")).fetch_one(&mut conn).await.unwrap();
-    assert_eq!(restored, 7, "same connection must remain usable for successful recovery");
-    sqlx::query(&format!("DROP SCHEMA {} CASCADE", q_dq(&schema))).execute(&mut conn).await.unwrap();
+    assert!(
+        pg_relation_oid(&mut conn, &backup).await.unwrap().is_some(),
+        "failed backup restore must keep backup"
+    );
+    pg_restore_backup(&mut conn, Some(&backup), &target, "target", target_oid)
+        .await
+        .unwrap();
+    let restored: i32 = sqlx::query_scalar(&format!("SELECT id FROM {target}"))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored, 7,
+        "same connection must remain usable for successful recovery"
+    );
+    sqlx::query(&format!("DROP SCHEMA {} CASCADE", q_dq(&schema)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -225,13 +459,40 @@ async fn mysql_stream_preserves_set_bitmasks_even_when_text_labels_collide() {
 }
 #[test]
 fn active_stream_uses_scalar_projection_and_rechecks_unsupported_types_before_target_setup() {
-    let source = include_str!("db_extra.rs");
-    let start = source.find("// ── 0. 大表流式直传").unwrap();
-    let end = source[start..].find("ConnType::Postgres |").unwrap() + start;
-    let active = &source[start..end];
-    assert!(active.contains("mysql_migration_projection(&col_names, &col_types)?"));
+    let workflow = include_str!("db_migration/workflow.rs");
+    let mysql = include_str!("db_migration/strategies/mysql.rs");
+
+    let source_open = workflow
+        .find("super::strategies::mysql::open_stream_source(")
+        .unwrap();
+    let destination_setup = workflow[source_open..]
+        .find("open_stream_dst(")
+        .map(|offset| source_open + offset)
+        .unwrap();
+    let stream_projection = workflow[destination_setup..]
+        .find("super::strategies::mysql::stream_select_sql(")
+        .map(|offset| destination_setup + offset)
+        .unwrap();
+    assert!(source_open < destination_setup);
+    assert!(destination_setup < stream_projection);
+
+    let source_strategy_start = mysql
+        .find("pub(in crate::commands::db_extra) async fn open_stream_source(")
+        .unwrap();
+    let source_strategy_end = mysql[source_strategy_start..]
+        .find("pub(in crate::commands::db_extra) async fn migrate_mirror_shadow(")
+        .map(|offset| source_strategy_start + offset)
+        .unwrap();
+    let source_strategy = &mysql[source_strategy_start..source_strategy_end];
     assert!(
-        active.find("unsupported_transfer_type").unwrap() < active.find("open_stream_dst").unwrap()
+        source_strategy
+            .find("mysql_migration_column_safety")
+            .unwrap()
+            < source_strategy.find("unsupported_transfer_type").unwrap()
+    );
+    assert!(
+        source_strategy.find("unsupported_transfer_type").unwrap()
+            < source_strategy.find("let metadata").unwrap()
     );
     for typ in ["float", "double", "binary", "varbinary", "blob", "bit"] {
         assert!(super::super::mysql_migration_safety::unsupported_transfer_type(typ, ""));
@@ -349,18 +610,24 @@ async fn mysql_stream_zero_date_strict_failure_preserves_existing_target() {
         .unwrap();
 }
 
-
 #[tokio::test]
 #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
 async fn mysql_migration_metadata_decodes_all_text_and_preserves_safety_checks() {
-    let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
+    let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let config: ConnConfig = serde_json::from_value(serde_json::json!({
         "id":"migration-metadata-test", "name":"disposable", "type":"mysql", "host":"127.0.0.1",
         "port":port, "username":"root", "useSsl":false, "createdAt":0, "updatedAt":0
-    })).unwrap();
+    }))
+    .unwrap();
     let (mut conn, _) = mysql_connect(&config, None).await.unwrap();
     let db = format!("dbterm_metadata_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE {}", q_mysql(&db))).execute(&mut conn).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {}", q_mysql(&db)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let result = async {
         sqlx::Executor::execute(&mut conn, sqlx::raw_sql(&format!("USE {}", q_mysql(&db)))).await.unwrap();
         sqlx::query(include_str!("fixtures/mc_pos_settlement_company.sql")).execute(&mut conn).await.unwrap();
@@ -375,6 +642,9 @@ async fn mysql_migration_metadata_decodes_all_text_and_preserves_safety_checks()
         assert!(super::super::mysql_migration_safety::unsupported_transfer_type(&columns[2].1, &columns[2].2));
         Ok::<(), String>(())
     }.await;
-    sqlx::query(&format!("DROP DATABASE {}", q_mysql(&db))).execute(&mut conn).await.unwrap();
+    sqlx::query(&format!("DROP DATABASE {}", q_mysql(&db)))
+        .execute(&mut conn)
+        .await
+        .unwrap();
     result.unwrap();
 }

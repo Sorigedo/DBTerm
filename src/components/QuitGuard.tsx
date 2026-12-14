@@ -44,12 +44,6 @@ export default function QuitGuard() {
       // 程序坞 / Cmd+Q / 菜单退出
       const un1 = await listen('app:quit-requested', () => { void tryQuit() })
       disposers.push(un1)
-      // 窗口关闭按钮
-      const un2 = await getCurrentWindow().onCloseRequested(async (e) => {
-        e.preventDefault()
-        void tryQuit()
-      })
-      disposers.push(un2)
     })()
 
     return () => { disposers.forEach(d => d()) }

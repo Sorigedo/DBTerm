@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Server, Database, Activity, AlertTriangle, Layers, Zap } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectOceanBasePanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -50,7 +53,8 @@ interface TopSql {
   sqlText: string
 }
 
-export default function OceanBasePanel({ connectionId, onClose, embedded }: Props) {
+export default function OceanBasePanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectOceanBasePanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'zone' | 'tenant' | 'compact' | 'topsql'>('zone')
@@ -74,106 +78,42 @@ export default function OceanBasePanel({ connectionId, onClose, embedded }: Prop
   }
 
   const loadZone = async () => {
+    if (!strategy) return
     try {
-      const verRes = await q(`SELECT ob_version()`)
+      const verRes = await q(strategy.versionSql)
       setObVersion(String(verRes.rows[0]?.[0] ?? ''))
     } catch {
-      try { const v2 = await q(`SELECT version()`); setObVersion(String(v2.rows[0]?.[0] ?? '').slice(0, 30)) } catch { /* ignore */ }
+      try { const v2 = await q(strategy.fallbackVersionSql); setObVersion(String(v2.rows[0]?.[0] ?? '').slice(0, 30)) } catch { /* ignore */ }
     }
 
     // 容量列（cpu_capacity_max / mem_capacity）在 GV$OB_SERVERS，DBA_OB_SERVERS 无此列，需 JOIN
-    const res = await q(`SELECT s.svr_ip, s.svr_port, s.zone, s.status,
-        DATE_FORMAT(s.start_service_time, '%Y-%m-%d %H:%i') AS start_svc,
-        g.cpu_capacity_max AS cpu_cap,
-        g.mem_capacity AS mem_cap
-      FROM oceanbase.DBA_OB_SERVERS s
-      LEFT JOIN oceanbase.GV$OB_SERVERS g
-        ON g.svr_ip = s.svr_ip AND g.svr_port = s.svr_port
-      ORDER BY s.zone, s.svr_ip`)
-    setServers(res.rows.map(r => ({
-      svrIp:         String(r[0] ?? ''),
-      svrPort:       parseInt(String(r[1] ?? '0'), 10),
-      zone:          String(r[2] ?? ''),
-      status:        String(r[3] ?? ''),
-      startServiceTime: String(r[4] ?? ''),
-      cpuCapacity:   String(r[5] ?? ''),
-      memCapacity:   String(r[6] ?? ''),
-    })))
+    const res = await q(strategy.zoneSql)
+    setServers(strategy.mapServers(res.rows))
   }
 
   const loadTenant = async () => {
-    const res = await q(`SELECT t.tenant_id, t.tenant_name, t.tenant_type, t.primary_zone, t.status,
-        u.max_cpu AS cpu_used,
-        u.memory_size AS mem_used
-      FROM oceanbase.DBA_OB_TENANTS t
-      LEFT JOIN (
-        SELECT tenant_id, SUM(max_cpu) AS max_cpu, SUM(memory_size) AS memory_size
-        FROM oceanbase.DBA_OB_UNITS GROUP BY tenant_id
-      ) u ON u.tenant_id = t.tenant_id
-      ORDER BY t.tenant_id`)
-    setTenants(res.rows.map(r => ({
-      tenantId:   parseInt(String(r[0] ?? '0'), 10),
-      tenantName: String(r[1] ?? ''),
-      tenantType: String(r[2] ?? ''),
-      primaryZone: String(r[3] ?? ''),
-      status:     String(r[4] ?? ''),
-      cpuUsed:    String(r[5] ?? '—'),
-      memUsed:    String(r[6] ?? '—'),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.tenantSql)
+    setTenants(strategy.mapTenants(res.rows))
   }
 
   const loadCompaction = async () => {
-    const res = await q(`SELECT
-        frozen_scn, last_scn,
-        is_error, is_suspended,
-        DATE_FORMAT(start_time, '%Y-%m-%d %H:%i:%s') AS start_time,
-        DATE_FORMAT(last_finish_time, '%Y-%m-%d %H:%i:%s') AS finish_time,
-        status
-      FROM oceanbase.DBA_OB_MAJOR_COMPACTION
-      LIMIT 1`)
-    if (res.rows.length > 0) {
-      const r = res.rows[0]
-      setCompaction({
-        frozen_scn:   String(r[0] ?? ''),
-        last_scn:     String(r[1] ?? ''),
-        is_error:     String(r[2] ?? 'NO'),
-        is_suspended: String(r[3] ?? 'NO'),
-        start_time:   String(r[4] ?? ''),
-        finish_time:  String(r[5] ?? '—'),
-        status:       String(r[6] ?? ''),
-      })
-    }
+    if (!strategy) return
+    const res = await q(strategy.compactionSql)
+    const result = strategy.mapCompaction(res.rows[0])
+    if (result) setCompaction(result)
   }
 
   const loadTopSql = async () => {
-    const res = await q(`SELECT
-        SQL_ID,
-        round(sum(ELAPSED_TIME)/1000) || 'ms' AS total_elapsed,
-        COUNT(*) AS executions,
-        round(avg(ELAPSED_TIME)/1000) || 'ms' AS avg_elapsed,
-        sum(ROW_CACHE_HIT) AS scan_rows,
-        USER_NAME, DB_NAME,
-        left(QUERY_SQL, 100) AS sql_text
-      FROM oceanbase.GV$OB_SQL_AUDIT
-      WHERE REQUEST_TIME > UNIX_TIMESTAMP(DATE_SUB(NOW(), INTERVAL 30 MINUTE)) * 1000000
-      GROUP BY SQL_ID, USER_NAME, DB_NAME, QUERY_SQL
-      ORDER BY sum(ELAPSED_TIME) DESC
-      LIMIT 20`)
-    setTopSqls(res.rows.map(r => ({
-      sqlId:      String(r[0] ?? ''),
-      elapsed:    String(r[1] ?? ''),
-      executions: String(r[2] ?? ''),
-      avgElapsed: String(r[3] ?? ''),
-      scanRows:   String(r[4] ?? ''),
-      userName:   String(r[5] ?? ''),
-      dbName:     String(r[6] ?? ''),
-      sqlText:    String(r[7] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.topSqlSql)
+    setTopSqls(strategy.mapTopSql(res.rows))
   }
 
   const load = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持 OceanBase 运维面板')
       if (tab === 'zone')    await loadZone()
       if (tab === 'tenant')  await loadTenant()
       if (tab === 'compact') await loadCompaction()

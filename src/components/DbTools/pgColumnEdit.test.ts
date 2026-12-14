@@ -87,13 +87,14 @@ test('Kingbase and openGauss enable sequence-backed autoincrement without assumi
     const sql=build({connType,schema:'sales',table:'items',cols:[col({autoIncrement:true,nullable:false})],origCols:[],currentDdl:'',comment:'',origComment:''})
     assert.equal(sql.length,1)
     const block=sql[0]
-    assert.match(block,/LOCK TABLE "sales"\."items" IN ACCESS EXCLUSIVE MODE/)
+    assert.doesNotMatch(block,/LOCK TABLE/)
     assert.match(block,/CREATE SEQUENCE %I\.%I/)
     assert.match(block,/SET DEFAULT nextval\(%L::regclass\)/)
     assert.match(block,/OWNED BY %I\.%I\.%I/)
     assert.match(block,/UPDATE %I\.%I SET %I=nextval\(%L::regclass\) WHERE %I IS NULL/)
     assert.ok(block.indexOf('ADD COLUMN "value" INTEGER')<block.indexOf('MAX("value")'))
-    assert.ok(block.indexOf('MAX("value")')<block.indexOf('CREATE SEQUENCE'))
+    assert.ok(block.indexOf('ADD COLUMN "value" INTEGER')<block.indexOf('SET DEFAULT nextval'))
+    assert.ok(block.indexOf('SET DEFAULT nextval')<block.indexOf('MAX("value")'))
   }
 })
 test('existing compatible serial default counts as autoincrement and remains through rename/type edits', () => {
@@ -111,16 +112,17 @@ test('removing a sequence-backed autoincrement removes only default, preserving 
   assert.ok(sql.some(s=>/ALTER COLUMN "value" DROP DEFAULT/.test(s)))
   assert.ok(!sql.some(s=>/DROP SEQUENCE|ALTER SEQUENCE/.test(s)))
 })
-test('compatible existing columns sequence setup locks around MAX, replaces old defaults, and uses renamed scope', () => {
+test('compatible existing columns sequence setup uses DDL locking before MAX and replaces old defaults', () => {
   for(const connType of ['kingBase','openGauss']) {
     const before=col({defaultType:'zero'})
     const sql=run(before,{...before,name:'new_name',baseType:'BIGINT',nullable:false,autoIncrement:true,primaryKey:true},{connType})
     assert.match(sql[0],/RENAME COLUMN "value" TO "new_name"/)
     const block=sql[1]
-    assert.match(block,/LOCK TABLE "sales"\."items" IN ACCESS EXCLUSIVE MODE/)
-    assert.ok(block.indexOf('LOCK TABLE')<block.indexOf('MAX("new_name")'))
+    assert.doesNotMatch(block,/LOCK TABLE/)
     assert.match(block,/ALTER COLUMN "new_name" DROP DEFAULT/)
     assert.match(block,/ALTER COLUMN "new_name" TYPE BIGINT/)
+    assert.ok(block.indexOf('ALTER COLUMN "new_name" TYPE BIGINT')<block.indexOf('SET DEFAULT nextval'))
+    assert.ok(block.indexOf('SET DEFAULT nextval')<block.indexOf('MAX("new_name")'))
     assert.match(block,/MAX\("new_name"\)::numeric,0\)\+1,1\)::bigint/)
     assert.match(block,/EXCEPTION WHEN duplicate_table/)
     assert.match(block,/n\.nspname='sales' AND r\.relname=seq_name/)
@@ -134,7 +136,7 @@ test('removing PK does not remove serial auto increment', () => {
 test('sequence scopes remain quoted for unusual names and DO delimiters cannot be injected', () => {
   const sql=build({connType:'openGauss',schema:"s'$dbterm_seq$",table:'表"名',cols:[col({name:'列"名',autoIncrement:true,nullable:false})],origCols:[],currentDdl:'',comment:'',origComment:''})[0]
   assert.ok(sql.startsWith('DO $dbterm_seq_$'))
-  assert.match(sql,/LOCK TABLE "s'\$dbterm_seq\$"\."表""名"/)
+  assert.doesNotMatch(sql,/LOCK TABLE/)
   assert.match(sql,/SET DEFAULT nextval\(%L::regclass\)/)
   assert.match(sql,/seq_name := 'dbterm_seq_[a-f0-9]+' \|\| '_' \|\| candidate::text/)
 })

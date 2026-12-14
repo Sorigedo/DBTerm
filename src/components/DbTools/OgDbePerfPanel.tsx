@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Activity, AlertTriangle, Zap, Database, BarChart2 } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectOgDbePerfPanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -33,7 +36,8 @@ interface MemContext {
   usedPct: string
 }
 
-export default function OgDbePerfPanel({ connectionId, onClose, embedded }: Props) {
+export default function OgDbePerfPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectOgDbePerfPanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'topsql' | 'waits' | 'memory' | 'instance'>('topsql')
@@ -57,74 +61,28 @@ export default function OgDbePerfPanel({ connectionId, onClose, embedded }: Prop
   }
 
   const loadTopSql = async () => {
+    if (!strategy) return
     // dbe_perf.statement 是 openGauss 的 TopSQL 视图（类似 pg_stat_statements 但更详细）
-    const res = await q(`SELECT
-        unique_sql_id::text AS sql_id,
-        n_calls AS calls,
-        n_tuples_returned AS rows,
-        round(total_elapse_time / 1000) || 'ms' AS total_elapsed,
-        CASE WHEN n_calls > 0 THEN round(total_elapse_time / n_calls / 1000) || 'ms' ELSE '0ms' END AS avg_elapsed,
-        left(query, 100) AS sql_text,
-        user_name
-      FROM dbe_perf.statement
-      ORDER BY total_elapse_time DESC
-      LIMIT 30`)
-    setTopSqls(res.rows.map(r => ({
-      sqlId:       String(r[0] ?? ''),
-      calls:       parseInt(String(r[1] ?? '0'), 10),
-      rows:        parseInt(String(r[2] ?? '0'), 10),
-      totalElapsed: String(r[3] ?? ''),
-      avgElapsed:  String(r[4] ?? ''),
-      sqlText:     String(r[5] ?? ''),
-      userName:    String(r[6] ?? ''),
-    })))
+    const res = await q(strategy.topSqlSql)
+    setTopSqls(strategy.mapTopSql(res.rows))
   }
 
   const loadWaitEvents = async () => {
-    const res = await q(`SELECT
-        wait_status,
-        count(*) AS wait_count,
-        node_name,
-        thread_name
-      FROM dbe_perf.wait_events
-      GROUP BY wait_status, node_name, thread_name
-      ORDER BY wait_count DESC
-      LIMIT 30`)
-    setWaitEvents(res.rows.map(r => ({
-      waitStatus: String(r[0] ?? ''),
-      waitCount:  parseInt(String(r[1] ?? '0'), 10),
-      nodeName:   String(r[2] ?? ''),
-      threadName: String(r[3] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.waitsSql)
+    setWaitEvents(strategy.mapWaits(res.rows))
   }
 
   const loadMemory = async () => {
-    const res = await q(`SELECT
-        context_name,
-        pg_size_pretty(total_size) AS total_size,
-        pg_size_pretty(free_size)  AS free_size,
-        CASE WHEN total_size > 0
-          THEN round((total_size - free_size)::numeric * 100 / total_size, 1)::text || '%'
-          ELSE '—' END AS used_pct
-      FROM dbe_perf.memory_node_detail
-      ORDER BY total_size DESC
-      LIMIT 20`)
-    setMemContexts(res.rows.map(r => ({
-      ctxName:   String(r[0] ?? ''),
-      totalSize: String(r[1] ?? ''),
-      freeSize:  String(r[2] ?? ''),
-      usedPct:   String(r[3] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.memorySql)
+    setMemContexts(strategy.mapMemory(res.rows))
   }
 
   const loadInstance = async () => {
-    const res = await q(`SELECT
-        stat_name, value
-      FROM dbe_perf.instance_time
-      ORDER BY stat_name`)
-    const stats: Record<string, string> = {}
-    for (const row of res.rows) stats[String(row[0] ?? '')] = String(row[1] ?? '')
-    setInstanceStats(stats)
+    if (!strategy) return
+    const res = await q(strategy.instanceSql)
+    setInstanceStats(strategy.mapInstance(res.rows))
   }
 
   const load = async () => {
@@ -132,7 +90,8 @@ export default function OgDbePerfPanel({ connectionId, onClose, embedded }: Prop
     try {
       // 检测 dbe_perf schema 可用性
       try {
-        await q(`SELECT 1 FROM dbe_perf.statement LIMIT 0`)
+        if (!strategy) throw new Error('当前连接类型不支持 openGauss dbe_perf 面板')
+        await q(strategy.availabilitySql)
         setDbePerfAvail(true)
       } catch {
         setDbePerfAvail(false)

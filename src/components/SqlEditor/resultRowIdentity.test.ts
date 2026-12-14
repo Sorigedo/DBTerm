@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { projectResultRows, rowRangeSourceIndices, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices, isResultViewSettled } from './resultRowIdentity.ts'
+import { projectResultRows, rowRangeSourceIndices, projectResultView, narrowResultCandidates, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices, isResultViewSettled } from './resultRowIdentity.ts'
 
 test('deferred result matching is blocked until filter and sort state catches up', () => {
   assert.equal(isResultViewSettled('new', 'old', 1, 0, 2, 2, false, true), false)
@@ -28,6 +28,29 @@ test('compact result projection preserves duplicate positions, filters, sort and
   assert.deepEqual(viewRangeSourceIndices(view, 2, 3), [3, 1, 2])
   assert.deepEqual(viewRangeSourceIndices(view, 0, 3), [])
   assert.equal(rows[0][0], '9007199254740993')
+})
+
+test('longer case-insensitive filters can reuse prior matching source indices', () => {
+  const rows = [['Alpha'], ['alphabet'], ['beta'], ['ALPINE']]
+  const first = projectResultView(rows, row => row[0].toLowerCase().includes('alp'))
+  const candidates = narrowResultCandidates(first.sourceIndices, ' alp ', 'ALPH', 0, 0)
+  let inspected = 0
+  const next = projectResultView(rows, row => {
+    inspected++
+    return row[0].toLowerCase().includes('alph')
+  }, undefined, candidates)
+
+  assert.deepEqual(first.sourceIndices, [0, 1, 3])
+  assert.deepEqual(next.rows, [rows[0], rows[1]])
+  assert.deepEqual(next.sourceIndices, [0, 1])
+  assert.equal(inspected, 3)
+})
+
+test('filter narrowing falls back to a full scan when query scope changes', () => {
+  const previous = projectResultView([['a'], ['b']], row => row[0].includes('a'))
+  assert.equal(narrowResultCandidates(previous.sourceIndices, 'a', '', 0, 0), undefined)
+  assert.equal(narrowResultCandidates(previous.sourceIndices, 'a', 'ab', 0, 1), undefined)
+  assert.equal(narrowResultCandidates(previous.sourceIndices, 'a', 'ab', 0, 0, false), undefined)
 })
 
 test('compact projections match original row identities for all filter and sort combinations', () => {

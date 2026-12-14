@@ -1,3 +1,17 @@
+const DATA_DIFF_ENTRY_CONN_TYPES = new Set([
+  'mysql', 'mariadb', 'tidb', 'oceanBase', 'postgres', 'kingBase', 'openGauss', 'sqlite',
+])
+
+const DATA_DIFF_SELECTOR_CONN_TYPES = new Set(['mysql', 'mariadb', 'tidb', 'oceanBase'])
+
+export function supportsDataDiff(connType: string): boolean {
+  return DATA_DIFF_ENTRY_CONN_TYPES.has(connType)
+}
+
+export function supportsDataDiffSelector(connType: string): boolean {
+  return DATA_DIFF_SELECTOR_CONN_TYPES.has(connType)
+}
+
 export function createDiffRequestOwner() {
   let epoch = 0
   let active: number | null = null
@@ -40,6 +54,17 @@ export function diffEncodingLabel(encoding: string | undefined): string | null {
   if (encoding === 'set-bitmask') return 'SET 位图'
   if (encoding === 'enum-index') return 'ENUM 序号'
   return null
+}
+
+export function decodeSqliteDiffValue(value: string): { kind: 'text' | 'number' | 'binary'; value: string } {
+  const separator = value.indexOf(':')
+  if (separator < 0) return { kind: 'text', value }
+  const storageClass = value.slice(0, separator)
+  const content = value.slice(separator + 1)
+  if (storageClass === 'blob') return { kind: 'binary', value: content }
+  if (storageClass === 'integer' || storageClass === 'real') return { kind: 'number', value: content }
+  if (storageClass === 'text') return { kind: 'text', value: content }
+  return { kind: 'text', value }
 }
 
 export function comparisonSampleSummary(total: number, retained: number, capped: boolean): string {

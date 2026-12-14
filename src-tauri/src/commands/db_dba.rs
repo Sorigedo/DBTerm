@@ -9,13 +9,18 @@ use std::collections::HashMap;
 use tauri::State;
 use sqlx::{Row, Column};
 use crate::{
-    models::{ConnConfig, ConnType, QueryResult},
+    models::{ConnConfig, QueryResult},
     storage::StorageState,
 };
+#[cfg(test)]
+use crate::models::ConnType;
 use crate::commands::query::{mysql_connect, pg_connect};
 use super::sqlserver::{SsPool, dispatch_ss_query};
 use super::duckdb::{DuckPool, dispatch_duck_query};
 use super::driver::DriverRegistry;
+
+#[path = "db_dba/strategy.rs"]
+mod strategy;
 
 #[derive(serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -83,11 +88,9 @@ async fn sqlite_exec(config: &ConnConfig, sql: &str) -> Result<DbaResult, String
     Ok(DbaResult { columns, rows: out })
 }
 
-fn is_mysql_fam(ct: &ConnType) -> bool { matches!(ct, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase) }
-fn is_pg_fam(ct: &ConnType) -> bool { matches!(ct, ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss) }
-
 // ── MySQL / PG SQL ───────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn mysql_sql(ct: &ConnType, kind: &str) -> Option<String> {
     let s = match kind {
         "sessions" => "SELECT CAST(ID AS CHAR) AS `会话ID`, USER AS `用户`, HOST AS `来源`, IFNULL(DB,'') AS `数据库`, COMMAND AS `命令`, CAST(TIME AS CHAR) AS `时长(s)`, IFNULL(STATE,'') AS `状态`, IFNULL(LEFT(INFO,300),'') AS `SQL` FROM information_schema.PROCESSLIST ORDER BY TIME DESC",
@@ -104,6 +107,7 @@ fn mysql_sql(ct: &ConnType, kind: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+#[cfg(test)]
 fn pg_sql(kind: &str) -> Option<String> {
     let s = match kind {
         "sessions" => "SELECT pid::text AS \"会话PID\", usename AS \"用户\", COALESCE(application_name,'') AS \"应用\", COALESCE(client_addr::text,'') AS \"来源\", state AS \"状态\", COALESCE(wait_event_type,'') AS \"等待类型\", COALESCE(left(query,300),'') AS \"SQL\", COALESCE(date_trunc('second', now()-query_start)::text,'') AS \"持续\" FROM pg_stat_activity WHERE backend_type='client backend' ORDER BY query_start NULLS LAST",
@@ -118,6 +122,7 @@ fn pg_sql(kind: &str) -> Option<String> {
 
 // ── ClickHouse SQL ───────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn ch_sql(kind: &str) -> Option<String> {
     let s = match kind {
         "sessions" => "SELECT query_id AS `查询ID`, user AS `用户`, query_kind AS `类型`, formatReadableTimeDelta(elapsed) AS `已运行`, toString(read_rows) AS `读行`, formatReadableSize(memory_usage) AS `内存`, substring(query,1,300) AS `SQL` FROM system.processes ORDER BY elapsed DESC",
@@ -132,6 +137,7 @@ fn ch_sql(kind: &str) -> Option<String> {
 
 // ── SQL Server SQL ───────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn ss_sql(kind: &str) -> Option<String> {
     let s = match kind {
         "sessions" => "SELECT s.session_id AS [会话ID], s.login_name AS [登录名], ISNULL(s.host_name,'') AS [主机], ISNULL(s.program_name,'') AS [程序], s.status AS [状态], ISNULL(r.command,'') AS [命令], ISNULL(SUBSTRING(t.text,1,300),'') AS [SQL] FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests r ON r.session_id=s.session_id OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE s.is_user_process=1 ORDER BY s.session_id",
@@ -146,6 +152,7 @@ fn ss_sql(kind: &str) -> Option<String> {
 
 // ── SQLite / DuckDB ──────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn sqlite_sql(kind: &str) -> Option<String> {
     let s = match kind {
         "metrics" => "SELECT '页数' AS 指标, CAST((SELECT page_count FROM pragma_page_count()) AS TEXT) AS 值 \
@@ -163,6 +170,7 @@ fn sqlite_sql(kind: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+#[cfg(test)]
 fn duck_sql(kind: &str) -> Option<String> {
     let s = match kind {
         "metrics" => "SELECT database_name AS 库, CAST(database_size AS VARCHAR) AS 大小, CAST(memory_usage AS VARCHAR) AS 内存占用, CAST(memory_limit AS VARCHAR) AS 内存上限, CAST(wal_size AS VARCHAR) AS WAL, CAST(block_size AS VARCHAR) AS 块大小 FROM pragma_database_size()",
@@ -189,34 +197,60 @@ pub async fn db_dba_query(
     let ct = config.conn_type.clone();
     let pwd = password.as_deref();
 
-    if is_mysql_fam(&ct) {
-        let sql = mysql_sql(&ct, &kind).ok_or_else(|| "不支持的查询类型".to_string())?;
-        return mysql_exec(&config, pwd, &sql).await.map_err(|e| friendly_err(&kind, &e));
-    }
-    if is_pg_fam(&ct) {
-        let sql = pg_sql(&kind).ok_or_else(|| "不支持的查询类型".to_string())?;
-        return pg_exec(&config, pwd, &sql).await.map_err(|e| friendly_err(&kind, &e));
-    }
-    match ct {
-        ConnType::ClickHouse => {
-            let sql = ch_sql(&kind).ok_or_else(|| "不支持的查询类型".to_string())?;
-            super::clickhouse::query(&config, pwd, &sql).await.map(from_qr).map_err(|e| friendly_err(&kind, &e))
+    match strategy::engine_for(&ct) {
+        strategy::DbaEngine::Mysql => {
+            let sql = strategy::query_sql(&ct, &kind)
+                .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+            mysql_exec(&config, pwd, &sql)
+                .await
+                .map_err(|e| friendly_err(&kind, &e))
         }
-        ConnType::SqlServer => {
-            let sql = ss_sql(&kind).ok_or_else(|| "不支持的查询类型".to_string())?;
-            dispatch_ss_query(&id, &config, &sql, &ss_pool).await.map(from_qr).map_err(|e| friendly_err(&kind, &e))
+        strategy::DbaEngine::Postgres => {
+            let sql = strategy::query_sql(&ct, &kind)
+                .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+            pg_exec(&config, pwd, &sql)
+                .await
+                .map_err(|e| friendly_err(&kind, &e))
         }
-        ConnType::Sqlite => match kind.as_str() {
-            "sessions" | "locks" => Ok(note("SQLite 为嵌入式数据库，无会话 / 锁概念")),
-            "topsql" => Ok(note("SQLite 不提供查询统计")),
-            _ => { let sql = sqlite_sql(&kind).ok_or_else(|| "不支持的查询类型".to_string())?; sqlite_exec(&config, &sql).await }
-        },
-        ConnType::Duckdb => match kind.as_str() {
-            "sessions" | "locks" => Ok(note("DuckDB 为嵌入式数据库，无会话 / 锁概念")),
-            "topsql" => Ok(note("DuckDB 不提供查询统计")),
-            _ => { let sql = duck_sql(&kind).ok_or_else(|| "不支持的查询类型".to_string())?; dispatch_duck_query(&id, &config, &sql, &duck_pool, &registry).await.map(from_qr) }
-        },
-        _ => Err("该数据库类型的 DBA 面板暂未支持".into()),
+        strategy::DbaEngine::ClickHouse => {
+            let sql = strategy::query_sql(&ct, &kind)
+                .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+            super::clickhouse::query(&config, pwd, &sql)
+                .await
+                .map(from_qr)
+                .map_err(|e| friendly_err(&kind, &e))
+        }
+        strategy::DbaEngine::SqlServer => {
+            let sql = strategy::query_sql(&ct, &kind)
+                .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+            dispatch_ss_query(&id, &config, &sql, &ss_pool)
+                .await
+                .map(from_qr)
+                .map_err(|e| friendly_err(&kind, &e))
+        }
+        strategy::DbaEngine::Sqlite => {
+            if let Some(message) = strategy::embedded_query_note(&ct, &kind) {
+                return Ok(note(message));
+            }
+            {
+                let sql = strategy::query_sql(&ct, &kind)
+                    .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+                sqlite_exec(&config, &sql).await
+            }
+        }
+        strategy::DbaEngine::Duckdb => {
+            if let Some(message) = strategy::embedded_query_note(&ct, &kind) {
+                return Ok(note(message));
+            }
+            {
+                let sql = strategy::query_sql(&ct, &kind)
+                    .ok_or_else(|| strategy::unsupported_query_kind_error().to_string())?;
+                dispatch_duck_query(&id, &config, &sql, &duck_pool, &registry)
+                    .await
+                    .map(from_qr)
+            }
+        }
+        strategy::DbaEngine::Unsupported => Err(strategy::unsupported_panel_error().into()),
     }
 }
 
@@ -260,17 +294,21 @@ pub async fn db_dba_health(
     let ct = config.conn_type.clone();
     let pwd = password.as_deref();
     let columns = vec!["类别".to_string(), "检查项".to_string(), "状态".to_string(), "详情".to_string()];
+    if !strategy::health_supported(&ct) {
+        return Err(strategy::unsupported_panel_error().into());
+    }
 
-    if is_mysql_fam(&ct) {
+    if strategy::engine_for(&ct) == strategy::DbaEngine::Mysql {
         let (mut conn, _t) = mysql_connect(&config, pwd).await?;
         let mut m: HashMap<String, f64> = HashMap::new();
         let mut sm: HashMap<String, String> = HashMap::new();
-        for r in &sqlx::query("SHOW GLOBAL STATUS").fetch_all(&mut conn).await.map_err(|e| e.to_string())? {
+        let status_sql = strategy::mysql_health_status_sql(&ct).expect("MySQL health strategy exists");
+        for r in &sqlx::query(status_sql[0]).fetch_all(&mut conn).await.map_err(|e| e.to_string())? {
             let k = mysql_cell(r, 0).unwrap_or_default(); let v = mysql_cell(r, 1).unwrap_or_default();
             if let Ok(n) = v.parse::<f64>() { m.insert(k.clone(), n); }
             sm.insert(k, v);
         }
-        for r in &sqlx::query("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','version')").fetch_all(&mut conn).await.map_err(|e| e.to_string())? {
+        for r in &sqlx::query(status_sql[1]).fetch_all(&mut conn).await.map_err(|e| e.to_string())? {
             sm.insert(mysql_cell(r, 0).unwrap_or_default(), mysql_cell(r, 1).unwrap_or_default());
         }
         let g = |k: &str| m.get(k).copied().unwrap_or(0.0);
@@ -291,42 +329,30 @@ pub async fn db_dba_health(
         push("锁", "等待表锁(Table_locks_waited)", if g("Table_locks_waited") > 0.0 { "提示" } else { "正常" }, format!("{:.0}", g("Table_locks_waited")));
         return Ok(DbaResult { columns, rows });
     }
-    if is_pg_fam(&ct) {
-        let sql = "SELECT '实例' AS c, '版本' AS i, '信息' AS s, current_setting('server_version') AS d \
-            UNION ALL SELECT '实例','运行时长','信息', date_trunc('second', now()-pg_postmaster_start_time())::text \
-            UNION ALL SELECT '连接','连接使用率', CASE WHEN (SELECT count(*) FROM pg_stat_activity)::float/NULLIF(current_setting('max_connections')::float,0) >= 0.85 THEN '警告' ELSE '正常' END, (SELECT count(*) FROM pg_stat_activity)::text||' / '||current_setting('max_connections') \
-            UNION ALL SELECT '性能','缓存命中率', CASE WHEN COALESCE((SELECT round(sum(blks_hit)*100.0/nullif(sum(blks_hit)+sum(blks_read),0),2) FROM pg_stat_database),100) < 99 THEN '警告' ELSE '正常' END, COALESCE((SELECT round(sum(blks_hit)*100.0/nullif(sum(blks_hit)+sum(blks_read),0),2) FROM pg_stat_database),100)::text||'%' \
-            UNION ALL SELECT '性能','累计死锁', CASE WHEN COALESCE((SELECT sum(deadlocks) FROM pg_stat_database),0) > 0 THEN '警告' ELSE '正常' END, COALESCE((SELECT sum(deadlocks) FROM pg_stat_database),0)::text \
-            UNION ALL SELECT '事务','空闲事务(idle in transaction)', CASE WHEN (SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction') > 0 THEN '提示' ELSE '正常' END, (SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction')::text \
-            UNION ALL SELECT '锁','未授予锁(阻塞)', CASE WHEN (SELECT count(*) FROM pg_locks WHERE NOT granted) > 0 THEN '警告' ELSE '正常' END, (SELECT count(*) FROM pg_locks WHERE NOT granted)::text";
+    if strategy::engine_for(&ct) == strategy::DbaEngine::Postgres {
+        let sql = strategy::health_sql(&ct).expect("PostgreSQL health SQL exists");
         return pg_exec(&config, pwd, sql).await.map_err(|e| format!("健康检查失败: {e}"));
     }
-    match ct {
-        ConnType::ClickHouse => {
-            let sql = "SELECT '实例' AS `类别`,'版本' AS `检查项`,'信息' AS `状态`, version() AS `详情` \
-                UNION ALL SELECT '实例','运行时长','信息', formatReadableTimeDelta(uptime()) \
-                UNION ALL SELECT '负载','当前查询', if((SELECT count() FROM system.processes)>50,'提示','正常'), toString((SELECT count() FROM system.processes)) \
-                UNION ALL SELECT '副本','只读副本', if((SELECT value FROM system.metrics WHERE metric='ReadonlyReplica')>0,'警告','正常'), toString((SELECT value FROM system.metrics WHERE metric='ReadonlyReplica')) \
-                UNION ALL SELECT '内存','内存追踪','信息', formatReadableSize((SELECT value FROM system.metrics WHERE metric='MemoryTracking'))";
+    match strategy::engine_for(&ct) {
+        strategy::DbaEngine::ClickHouse => {
+            let sql = strategy::health_sql(&ct).expect("ClickHouse health SQL exists");
             return super::clickhouse::query(&config, pwd, sql).await.map(from_qr).map_err(|e| format!("健康检查失败: {e}"));
         }
-        ConnType::SqlServer => {
-            let sql = "SELECT [类别],[检查项],[状态],[详情] FROM (\
-                SELECT 1 o,'实例' [类别],'版本' [检查项],'信息' [状态], CAST(SERVERPROPERTY('ProductVersion') AS varchar(50)) [详情] \
-                UNION ALL SELECT 2,'连接','用户连接数','信息', CAST((SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process=1) AS varchar(20)) \
-                UNION ALL SELECT 3,'锁','阻塞请求', CASE WHEN (SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id<>0)>0 THEN '警告' ELSE '正常' END, CAST((SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id<>0) AS varchar(20)) \
-                ) x ORDER BY o";
+        strategy::DbaEngine::SqlServer => {
+            let sql = strategy::health_sql(&ct).expect("SQL Server health SQL exists");
             return dispatch_ss_query(&id, &config, sql, &ss_pool).await.map(from_qr).map_err(|e| format!("健康检查失败: {e}"));
         }
-        ConnType::Sqlite => {
-            let sql = sqlite_sql("health").unwrap();
+        strategy::DbaEngine::Sqlite => {
+            let sql = strategy::health_sql(&ct).expect("SQLite health SQL exists");
             return sqlite_exec(&config, &sql).await.map_err(|e| format!("健康检查失败: {e}"));
         }
-        ConnType::Duckdb => {
-            let sql = duck_sql("health").unwrap();
+        strategy::DbaEngine::Duckdb => {
+            let sql = strategy::health_sql(&ct).expect("DuckDB health SQL exists");
             return dispatch_duck_query(&id, &config, &sql, &duck_pool, &registry).await.map(from_qr).map_err(|e| format!("健康检查失败: {e}"));
         }
-        _ => Err("该数据库类型的 DBA 面板暂未支持".into()),
+        strategy::DbaEngine::Mysql => unreachable!("MySQL health returned above"),
+        strategy::DbaEngine::Postgres => unreachable!("PostgreSQL health returned above"),
+        strategy::DbaEngine::Unsupported => unreachable!("unsupported health type returned above"),
     }
 }
 
@@ -349,39 +375,164 @@ pub async fn db_dba_kill_session(
     let (config, password) = load_conn(&id, &storage).await?;
     let ct = config.conn_type.clone();
     let pwd = password.as_deref();
+    let engine = strategy::engine_for(&ct);
     let numeric = !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_digit());
+    if !strategy::kill_supported(&ct) {
+        return Err(strategy::unsupported_kill_error().into());
+    }
+    if strategy::numeric_session_id_required(&ct) && !numeric {
+        return Err(strategy::invalid_session_id_error().into());
+    }
 
-    if is_mysql_fam(&ct) {
-        if !numeric { return Err("无效的会话 ID".into()); }
-        let (mut conn, _t) = mysql_connect(&config, pwd).await?;
-        sqlx::query(&format!("KILL {session_id}")).execute(&mut conn).await.map_err(|e| e.to_string())?;
-        return Ok(format!("已终止会话 {session_id}"));
-    }
-    if is_pg_fam(&ct) {
-        if !numeric { return Err("无效的会话 ID".into()); }
-        let (mut conn, _t) = pg_connect(&config, pwd).await?;
-        sqlx::query(&format!("SELECT pg_terminate_backend({session_id})")).fetch_all(&mut conn).await.map_err(|e| e.to_string())?;
-        return Ok(format!("已终止会话 {session_id}"));
-    }
-    match ct {
-        ConnType::SqlServer => {
-            if !numeric { return Err("无效的会话 ID".into()); }
-            dispatch_ss_query(&id, &config, &format!("KILL {session_id}"), &ss_pool).await?;
+    match engine {
+        strategy::DbaEngine::Mysql => {
+            let (mut conn, _t) = mysql_connect(&config, pwd).await?;
+            let sql = strategy::kill_sql(&ct, &session_id).expect("MySQL kill strategy exists");
+            sqlx::query(&sql).execute(&mut conn).await.map_err(|e| e.to_string())?;
             Ok(format!("已终止会话 {session_id}"))
         }
-        ConnType::ClickHouse => {
-            // query_id 为字符串，转义单引号
-            let qid = session_id.replace('\'', "''");
-            super::clickhouse::query(&config, pwd, &format!("KILL QUERY WHERE query_id='{qid}'")).await?;
+        strategy::DbaEngine::Postgres => {
+            let (mut conn, _t) = pg_connect(&config, pwd).await?;
+            let sql = strategy::kill_sql(&ct, &session_id).expect("PostgreSQL kill strategy exists");
+            sqlx::query(&sql).fetch_all(&mut conn).await.map_err(|e| e.to_string())?;
+            Ok(format!("已终止会话 {session_id}"))
+        }
+        strategy::DbaEngine::SqlServer => {
+            let sql = strategy::kill_sql(&ct, &session_id).expect("SQL Server kill strategy exists");
+            dispatch_ss_query(&id, &config, &sql, &ss_pool).await?;
+            Ok(format!("已终止会话 {session_id}"))
+        }
+        strategy::DbaEngine::ClickHouse => {
+            super::clickhouse::query(&config, pwd, &strategy::clickhouse_kill_sql(&session_id)).await?;
             Ok("已发送终止查询请求".into())
         }
-        _ => Err("该数据库类型不支持终止会话".into()),
+        _ => unreachable!("unsupported kill type returned above"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_types_route_to_their_dba_strategy() {
+        use super::strategy::{DbaEngine, mysql_family, postgres_family};
+
+        assert_eq!(mysql_family(&ConnType::Mysql), Some(DbaEngine::Mysql));
+        assert_eq!(mysql_family(&ConnType::Mariadb), Some(DbaEngine::Mysql));
+        assert_eq!(mysql_family(&ConnType::Tidb), Some(DbaEngine::Mysql));
+        assert_eq!(mysql_family(&ConnType::OceanBase), Some(DbaEngine::Mysql));
+        assert_eq!(postgres_family(&ConnType::Postgres), Some(DbaEngine::Postgres));
+        assert_eq!(postgres_family(&ConnType::KingBase), Some(DbaEngine::Postgres));
+        assert_eq!(postgres_family(&ConnType::OpenGauss), Some(DbaEngine::Postgres));
+        assert_eq!(strategy::engine_for(&ConnType::ClickHouse), DbaEngine::ClickHouse);
+        assert_eq!(strategy::engine_for(&ConnType::SqlServer), DbaEngine::SqlServer);
+        assert_eq!(strategy::engine_for(&ConnType::Sqlite), DbaEngine::Sqlite);
+        assert_eq!(strategy::engine_for(&ConnType::Duckdb), DbaEngine::Duckdb);
+        assert_eq!(strategy::engine_for(&ConnType::Redis), DbaEngine::Unsupported);
+        assert_eq!(strategy::engine_for(&ConnType::Mongodb), DbaEngine::Unsupported);
+        assert_eq!(strategy::engine_for(&ConnType::Oracle), DbaEngine::Unsupported);
+    }
+
+    #[test]
+    fn extracted_query_sql_matches_the_existing_dba_sql_baseline() {
+    let kinds = ["sessions", "metrics", "space", "topsql", "locks", "health", "unknown"];
+        let mysql_types = [ConnType::Mysql, ConnType::Mariadb, ConnType::Tidb, ConnType::OceanBase];
+        let pg_types = [ConnType::Postgres, ConnType::KingBase, ConnType::OpenGauss];
+        for conn_type in mysql_types {
+            for kind in kinds {
+                assert_eq!(strategy::query_sql(&conn_type, kind), mysql_sql(&conn_type, kind), "{conn_type:?} {kind}");
+            }
+        }
+        for conn_type in pg_types {
+            for kind in kinds {
+                assert_eq!(strategy::query_sql(&conn_type, kind), pg_sql(kind), "{conn_type:?} {kind}");
+            }
+        }
+        for kind in kinds {
+            assert_eq!(strategy::query_sql(&ConnType::ClickHouse, kind), ch_sql(kind), "ClickHouse {kind}");
+            assert_eq!(strategy::query_sql(&ConnType::SqlServer, kind), ss_sql(kind), "SQL Server {kind}");
+            assert_eq!(strategy::query_sql(&ConnType::Sqlite, kind), sqlite_sql(kind), "SQLite {kind}");
+            assert_eq!(strategy::query_sql(&ConnType::Duckdb, kind), duck_sql(kind), "DuckDB {kind}");
+        }
+        for conn_type in [ConnType::Redis, ConnType::Mongodb, ConnType::Oracle, ConnType::Local, ConnType::Ssh] {
+            for kind in kinds {
+                assert_eq!(strategy::query_sql(&conn_type, kind), None, "{conn_type:?} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn query_error_and_embedded_engine_notes_match_the_existing_baseline() {
+        let permission_cases = [
+            ("sessions", "当前账号权限不足：查看全部会话需 PROCESS 权限（MySQL）或相应监控权限。低权限账号通常只能看到自己的连接。"),
+            ("space", "当前账号权限不足：空间统计需对 information_schema 的访问权限。"),
+            ("topsql", "当前账号权限不足：Top SQL 需要 performance_schema（MySQL）/ pg_stat_statements（PG）的 SELECT 权限。"),
+            ("locks", "当前账号权限不足：锁与阻塞分析需要 performance_schema / information_schema 锁视图的 SELECT 权限。"),
+            ("metrics", "当前账号权限不足：实例指标需要 SHOW STATUS / 监控视图权限。"),
+            ("health", "当前账号权限不足，无法读取该指标，请改用更高权限的账号。"),
+        ];
+        for (kind, expected) in permission_cases {
+            assert_eq!(friendly_err(kind, "permission denied"), expected);
+        }
+        assert_eq!(
+            friendly_err("topsql", "pg_stat_statements does not exist"),
+            "Top SQL 需开启统计组件：MySQL/MariaDB 启用 performance_schema；PostgreSQL 安装 pg_stat_statements；ClickHouse 启用 query_log。"
+        );
+        assert_eq!(
+            friendly_err("locks", "view does not exist"),
+            "当前实例不支持该锁视图（或无阻塞）。"
+        );
+        assert_eq!(
+            note("SQLite 为嵌入式数据库，无会话 / 锁概念").rows[0][0].as_deref(),
+            Some("SQLite 为嵌入式数据库，无会话 / 锁概念")
+        );
+        assert_eq!(
+            note("DuckDB 不提供查询统计").rows[0][0].as_deref(),
+            Some("DuckDB 不提供查询统计")
+        );
+    }
+
+    #[test]
+    fn health_sql_and_status_queries_match_the_existing_baseline() {
+        assert_eq!(
+            strategy::mysql_health_status_sql(&ConnType::Mysql),
+            Some([
+                "SHOW GLOBAL STATUS",
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','version')",
+            ])
+        );
+        assert_eq!(
+            strategy::health_sql(&ConnType::Postgres),
+            Some("SELECT '实例' AS c, '版本' AS i, '信息' AS s, current_setting('server_version') AS d \
+                UNION ALL SELECT '实例','运行时长','信息', date_trunc('second', now()-pg_postmaster_start_time())::text \
+                UNION ALL SELECT '连接','连接使用率', CASE WHEN (SELECT count(*) FROM pg_stat_activity)::float/NULLIF(current_setting('max_connections')::float,0) >= 0.85 THEN '警告' ELSE '正常' END, (SELECT count(*) FROM pg_stat_activity)::text||' / '||current_setting('max_connections') \
+                UNION ALL SELECT '性能','缓存命中率', CASE WHEN COALESCE((SELECT round(sum(blks_hit)*100.0/nullif(sum(blks_hit)+sum(blks_read),0),2) FROM pg_stat_database),100) < 99 THEN '警告' ELSE '正常' END, COALESCE((SELECT round(sum(blks_hit)*100.0/nullif(sum(blks_hit)+sum(blks_read),0),2) FROM pg_stat_database),100)::text||'%' \
+                UNION ALL SELECT '性能','累计死锁', CASE WHEN COALESCE((SELECT sum(deadlocks) FROM pg_stat_database),0) > 0 THEN '警告' ELSE '正常' END, COALESCE((SELECT sum(deadlocks) FROM pg_stat_database),0)::text \
+                UNION ALL SELECT '事务','空闲事务(idle in transaction)', CASE WHEN (SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction') > 0 THEN '提示' ELSE '正常' END, (SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction')::text \
+                UNION ALL SELECT '锁','未授予锁(阻塞)', CASE WHEN (SELECT count(*) FROM pg_locks WHERE NOT granted) > 0 THEN '警告' ELSE '正常' END, (SELECT count(*) FROM pg_locks WHERE NOT granted)::text")
+        );
+        assert_eq!(
+            strategy::health_sql(&ConnType::ClickHouse),
+            Some("SELECT '实例' AS `类别`,'版本' AS `检查项`,'信息' AS `状态`, version() AS `详情` \
+                UNION ALL SELECT '实例','运行时长','信息', formatReadableTimeDelta(uptime()) \
+                UNION ALL SELECT '负载','当前查询', if((SELECT count() FROM system.processes)>50,'提示','正常'), toString((SELECT count() FROM system.processes)) \
+                UNION ALL SELECT '副本','只读副本', if((SELECT value FROM system.metrics WHERE metric='ReadonlyReplica')>0,'警告','正常'), toString((SELECT value FROM system.metrics WHERE metric='ReadonlyReplica')) \
+                UNION ALL SELECT '内存','内存追踪','信息', formatReadableSize((SELECT value FROM system.metrics WHERE metric='MemoryTracking'))")
+        );
+        assert_eq!(
+            strategy::health_sql(&ConnType::SqlServer),
+            Some("SELECT [类别],[检查项],[状态],[详情] FROM (\
+                SELECT 1 o,'实例' [类别],'版本' [检查项],'信息' [状态], CAST(SERVERPROPERTY('ProductVersion') AS varchar(50)) [详情] \
+                UNION ALL SELECT 2,'连接','用户连接数','信息', CAST((SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process=1) AS varchar(20)) \
+                UNION ALL SELECT 3,'锁','阻塞请求', CASE WHEN (SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id<>0)>0 THEN '警告' ELSE '正常' END, CAST((SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id<>0) AS varchar(20)) \
+                ) x ORDER BY o")
+        );
+        assert_eq!(strategy::health_sql(&ConnType::Sqlite), sqlite_sql("health").as_deref());
+        assert_eq!(strategy::health_sql(&ConnType::Duckdb), duck_sql("health").as_deref());
+        assert_eq!(strategy::health_sql(&ConnType::Mysql), None);
+        assert_eq!(strategy::health_sql(&ConnType::Redis), None);
+    }
 
     #[test]
     fn test_from_qr() {

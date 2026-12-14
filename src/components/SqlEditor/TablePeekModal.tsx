@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { FileCode2, X, Copy, Loader2, TableProperties } from 'lucide-react'
 import type { ConnType } from '../../types'
 import { tableRef } from '../../utils/sqlDialect'
+import { selectTablePeekStrategy } from './tablePeekStrategy'
 import SqlCodeView from '../common/SqlCodeView'
 import './table-peek-cell.css'
 
@@ -56,15 +57,6 @@ function PeekCellDialog({ cell, onClose }: { cell: PeekCell; onClose: () => void
       </div>
     </div>, document.body
   )
-}
-
-// 标识符引用：按方言选择引用符
-function quoteIdent(connType: ConnType, ident: string): string {
-  if (connType === 'sqlServer') return '[' + ident.replace(/]/g, ']]') + ']'
-  if (['postgres', 'kingBase', 'openGauss', 'sqlite', 'duckdb', 'oracle'].includes(connType)) {
-    return '"' + ident.replace(/"/g, '""') + '"'
-  }
-  return '`' + ident.replace(/`/g, '``') + '`'
 }
 
 export default function TablePeekModal({ connectionId, connType, schema, table, onClose }: Props) {
@@ -169,14 +161,7 @@ export default function TablePeekModal({ connectionId, connType, schema, table, 
       const pk = cols.filter(c => c.key === 'PRI').map(c => c.name)
       // 用共享 tableRef：SQL Server 走三段式 [库]..[对象]，避免两段式被当成「当前库的 schema」
       const tref = tableRef(connType, schema, table)
-      const orderBy = pk.length
-        ? ` ORDER BY ${pk.map(c => `${quoteIdent(connType, c)} DESC`).join(', ')}`
-        : ''
-      const sql = connType === 'sqlServer'
-        ? `SELECT TOP ${RECENT_LIMIT} * FROM ${tref}${orderBy}`
-        : connType === 'oracle'
-          ? `SELECT * FROM ${tref}${orderBy} FETCH FIRST ${RECENT_LIMIT} ROWS ONLY`
-          : `SELECT * FROM ${tref}${orderBy} LIMIT ${RECENT_LIMIT}`
+      const sql = selectTablePeekStrategy(connType).buildRecentRowsSql(tref, pk, RECENT_LIMIT)
       const res = await invoke<QueryResult>('execute_query', { id: connectionId, sql, database: schema || undefined })
       setDataResult(res)
     } catch (e) {

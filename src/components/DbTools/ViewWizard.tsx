@@ -4,8 +4,8 @@ import { X, Eye } from 'lucide-react'
 import type { ConnType } from '../../types'
 import { useAppStore } from '../../stores/appStore'
 import { useObjectDraftStore } from '../../stores/objectDraftStore'
-import { buildNewViewDdl } from '../../utils/objectEditor'
 import { wid } from '../../utils/windowTag'
+import { buildViewWizardDdl } from './viewWizardStrategy'
 
 interface Props {
   connectionId: string
@@ -30,8 +30,7 @@ export default function ViewWizard({ connectionId, connType, schema, onClose }: 
   async function finish() {
     const n = name.trim() || 'new_view'
     // 不带库限定：目标库由设计页的 schema 下拉 + execute_query 的 database 参数决定
-    // 与「编辑视图」走同一套格式化（buildNewViewDdl），保证新建与保存后再打开样式一致
-    const ddl = await buildNewViewDdl(connType, n)
+    const ddl = await buildViewWizardDdl(connType, n)
     objSeq += 1
     const tabId = wid(`${connectionId}-objedit-${objSeq}`)
     setDraft(tabId, { schema, objType: 'view', name: n, ddl, mode: 'create' })

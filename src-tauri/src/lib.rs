@@ -1181,6 +1181,15 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.minimize();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             // 连接管理
             commands::db::list_connections,
@@ -1367,6 +1376,16 @@ pub fn run() {
             // 流式导出
             commands::db_export::db_stream_export,
             commands::db_export::write_export_bytes,
+            commands::db_export::begin_cached_text_export,
+            commands::db_export::append_cached_text_export,
+            commands::db_export::finish_cached_text_export,
+            commands::db_export::abort_cached_text_export,
+            commands::db_export::begin_cached_xlsx_export,
+            commands::db_export::begin_cached_xlsx_multi_export,
+            commands::db_export::append_cached_xlsx_sheet,
+            commands::db_export::append_cached_xlsx_export,
+            commands::db_export::finish_cached_xlsx_export,
+            commands::db_export::abort_cached_xlsx_export,
             commands::db_export::db_create_export_workspace,
             commands::db_export::db_cleanup_export_workspace,
             commands::db_export::db_pack_export_archive,

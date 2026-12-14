@@ -3,17 +3,18 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { createPortal } from 'react-dom'
 import { X, Clock, Copy, AlertTriangle, Play } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectTimeravelStrategy, type TravelMode } from './timeravelStrategy'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   defaultSchema?: string
   defaultTable?:  string
   onRunSql: (sql: string) => void
   onClose:  () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
-
-type TravelMode = 'AS_OF' | 'BETWEEN' | 'FROM_TO' | 'ALL'
 
 const MODE_LABELS: Record<TravelMode, string> = {
   AS_OF:    'AS OF（某时刻快照）',
@@ -33,7 +34,7 @@ function dayAgoStr() {
 
 const SEL = { padding: '6px 10px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--surface)', fontSize: 12, color: 'var(--text)', cursor: 'pointer', width: '100%' } as const
 
-export default function TimeravelPanel({ connectionId, defaultSchema, defaultTable, onRunSql, onClose, embedded }: Props) {
+export default function TimeravelPanel({ connectionId, connType, defaultSchema, defaultTable, onRunSql, onClose, embedded }: Props) {
   const [schema, setSchema] = useState(defaultSchema ?? '')
   const [table, setTable]   = useState(defaultTable ?? '')
   const [mode, setMode]     = useState<TravelMode>('AS_OF')
@@ -76,24 +77,9 @@ export default function TimeravelPanel({ connectionId, defaultSchema, defaultTab
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose, embedded])
 
-  const tableRef = schema ? `\`${schema}\`.\`${table}\`` : `\`${table}\``
-
-  const buildSql = () => {
-    if (!table.trim()) return '-- 请先填写表名'
-    const wherePart = whereClause.trim() ? ` WHERE ${whereClause.trim()}` : ''
-    switch (mode) {
-      case 'AS_OF':
-        return `SELECT ${cols}\nFROM ${tableRef} FOR SYSTEM_TIME AS OF TIMESTAMP '${asOf}'${wherePart};`
-      case 'BETWEEN':
-        return `SELECT ${cols}\nFROM ${tableRef} FOR SYSTEM_TIME BETWEEN TIMESTAMP '${fromTs}' AND TIMESTAMP '${toTs}'${wherePart};`
-      case 'FROM_TO':
-        return `SELECT ${cols}\nFROM ${tableRef} FOR SYSTEM_TIME FROM TIMESTAMP '${fromTs}' TO TIMESTAMP '${toTs}'${wherePart};`
-      case 'ALL':
-        return `SELECT ${cols}\nFROM ${tableRef} FOR SYSTEM_TIME ALL${wherePart};`
-    }
-  }
-
-  const sql = buildSql()
+  const strategy = selectTimeravelStrategy(connType)
+  const sql = strategy.buildPreview({ schema, table, mode, columns: cols, whereClause, asOf, fromTs, toTs })
+  const deleteHistorySql = strategy.buildDeleteHistory(schema, table, deleteBeforeTs)
 
   const copySql = () => {
     navigator.clipboard.writeText(sql).then(() => {
@@ -118,8 +104,7 @@ export default function TimeravelPanel({ connectionId, defaultSchema, defaultTab
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       type R = { columns: string[]; rows: (string | null)[][] }
-      const deleteSql = `DELETE HISTORY FROM ${tableRef} BEFORE SYSTEM_TIME TIMESTAMP '${deleteBeforeTs}'`
-      await invoke<R>('execute_query', { id: connectionId, sql: deleteSql })
+      await invoke<R>('execute_query', { id: connectionId, sql: deleteHistorySql })
       setDeleteMsg(`✓ 历史数据清除成功（${deleteBeforeTs} 之前的历史记录已删除）`)
       setDeleteConfirmText('')
       setShowDeleteHistory(false)
@@ -283,7 +268,7 @@ export default function TimeravelPanel({ connectionId, defaultSchema, defaultTab
                 </label>
 
                 <div style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid rgba(220,38,38,0.3)', background: 'rgba(220,38,38,0.03)', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)' }}>
-                  {`DELETE HISTORY FROM ${tableRef} BEFORE SYSTEM_TIME TIMESTAMP '${deleteBeforeTs}'`}
+                  {deleteHistorySql}
                 </div>
 
                 <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

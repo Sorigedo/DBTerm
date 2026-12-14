@@ -3,10 +3,12 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Settings, BarChart2, AlertTriangle, Check } from 'lucide-react'
-import { qid, sqlStr } from '../../utils/sqlDialect'
+import type { ConnType } from '../../types'
+import { selectOptimizerStrategy } from './optimizerStrategy'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   schema: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
@@ -29,7 +31,7 @@ interface HistRow {
   updated: string
 }
 
-export default function OptimizerPanel({ connectionId, schema, onClose, embedded }: Props) {
+export default function OptimizerPanel({ connectionId, connType, schema, onClose, embedded }: Props) {
   const [tab, setTab] = useState<TabKey>('switch')
   const [loading, setLoading] = useState(false)
   const [msg, setMsg] = useState('')
@@ -44,7 +46,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
   const [histTable, setHistTable] = useState('')
   const [analyzeRunning, setAnalyzeRunning] = useState(false)
   const [tableList, setTableList] = useState<string[]>([])
-  const q = (s: string) => qid('mariadb', s)
+  const strategy = selectOptimizerStrategy(connType)
   useEffect(() => {
     if (!schema) return
     invoke<{ name: string; isView: boolean }[]>('list_tables', { id: connectionId, schema })
@@ -66,7 +68,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: "SELECT @@optimizer_switch",
+        sql: strategy.switchesQuery(),
       })
       const raw = res.rows[0]?.[0] ?? ''
       const items: SwitchItem[] = raw.split(',').map(s => {
@@ -88,13 +90,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SELECT db_name, table_name, column_name, \
-                     nulls_ratio, avg_length, \
-                     avg_frequency, hist_type \
-              FROM mysql.column_stats \
-              WHERE db_name = ${sqlStr(schema)} \
-              ORDER BY table_name, column_name \
-              LIMIT 200`,
+        sql: strategy.histogramQuery(schema),
       })
       setHistRows(res.rows.map(r => ({
         table:   String(r[1] ?? ''),
@@ -124,9 +120,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
     const changed = switches.filter(s => s.changed)
     if (changed.length === 0) return
     const newVal = switches.map(s => `${s.key}=${s.enabled ? 'on' : 'off'}`).join(',')
-    const sql = persist
-      ? `SET GLOBAL optimizer_switch='${newVal}'`
-      : `SET SESSION optimizer_switch='${newVal}'`
+    const sql = strategy.applySwitchSql(newVal, persist)
     const confirmMsg = persist
       ? `确认持久化（GLOBAL）修改优化器开关？\n\n将修改: ${changed.map(s => `${s.key}=${s.enabled ? 'on' : 'off'}`).join(', ')}\n\n此操作影响所有新连接！`
       : `确认修改当前会话优化器开关？\n\n将修改: ${changed.map(s => `${s.key}=${s.enabled ? 'on' : 'off'}`).join(', ')}`
@@ -145,7 +139,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
 
   const doAnalyze = async () => {
     if (!histTable.trim()) { setMsg('请先输入表名'); return }
-    const target = `${q(schema)}.${q(histTable.trim())}`
+    const target = strategy.analyzeTarget(schema, histTable.trim())
     if (!window.confirm(`确认执行 ANALYZE TABLE ${target} PERSISTENT FOR ALL？\n\n此操作将扫描全表并更新直方图统计信息，可能对大表有一定性能影响。`)) return
     setAnalyzeRunning(true); setMsg('')
     try {
@@ -153,7 +147,7 @@ export default function OptimizerPanel({ connectionId, schema, onClose, embedded
       type R = { columns: string[]; rows: (string | null)[][] }
       await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `ANALYZE TABLE ${target} PERSISTENT FOR ALL`,
+        sql: strategy.analyzeSql(target),
       })
       setMsg(`✓ ${histTable} 直方图统计更新完成`)
       loadHistogram()

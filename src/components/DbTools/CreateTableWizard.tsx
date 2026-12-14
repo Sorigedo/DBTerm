@@ -6,55 +6,33 @@ import SearchableSelect from './SearchableSelect'
 import ColumnCommentEditor from './ColumnCommentEditor'
 import type { ConnType } from '../../types'
 import {
-  qid, tableRef, sqlStr, dialectFamily, isMysqlFamily,
-  supportsUnsigned, supportsTableOptions, supportsInlineComment, supportsCommentOn,
-  autoIncrementColumn,
+  qid, dialectFamily, isMysqlFamily,
 } from '../../utils/sqlDialect'
-import { buildIndexAlterStatements, buildMysqlTableOptionClauses, shouldFetchMysqlCollations, validateMysqlExistingIndexEdits } from './createTableSql'
+import { shouldFetchMysqlCollations } from './createTableSql'
 import { validateExistingTableTarget } from './createTableEditSafety'
 import { mysqlColumnDefinition, mysqlColumnDefinitionDetails } from './mysqlColumnDefinitionDetails'
-import { editMysqlColumnDefinition, mysqlColumnPositionClause, sameMysqlColumnType } from './mysqlColumnEdit'
+import { sameMysqlColumnType } from './mysqlColumnEdit'
 import { normalizeMysqlDdlForDisplay } from '../../utils/mysqlDdlDisplay'
 import { mysqlDdlIndexDefinition, mysqlDdlIndexOrder } from './mysqlDdlIndexOrder'
-import { buildSqlServerColumnAlter, hydrateSqlServerColumns, hydrateSqlServerTableComment, sqlServerPrimaryKeyName } from './sqlServerColumnEdit'
-import { buildForeignKeyAlterStatements, buildForeignKeyMetadataQuery, parseForeignKeyRows, parseMysqlForeignKeys, type ForeignKeySpec } from './tableForeignKeyEdit'
-import { buildMysqlTriggerEdits, mysqlTriggerMetadataQuery, parseMysqlTriggerRows, type TriggerSpec, type StructureStatement } from './tableTriggerEdit'
+import { hydrateSqlServerColumns, hydrateSqlServerTableComment, sqlServerPrimaryKeyName } from './sqlServerColumnEdit'
+import { buildForeignKeyMetadataQuery, parseForeignKeyRows, parseMysqlForeignKeys, type ForeignKeySpec } from './tableForeignKeyEdit'
+import { mysqlTriggerMetadataQuery, parseMysqlTriggerRows, type TriggerSpec, type StructureStatement } from './tableTriggerEdit'
 import { moveIndex } from './createTableSql'
 import { parseIndexKeyParts } from './indexKeyParts'
 import { nativeDdlIndexDefinition } from './nativeDdlIndexEdit'
-import { buildPgColumnAlter, buildPgColumnMetadataQuery, parsePgColumnMetadata, hydratePgColumns } from './pgColumnEdit'
+import { buildPgColumnMetadataQuery, parsePgColumnMetadata, hydratePgColumns } from './pgColumnEdit'
+import { selectCreateTableWizardStrategy, NUMERIC_TYPES, type CreateTableWizardColumn, type CreateTableWizardIndex, type CreateTableWizardDefaultType } from './CreateTableWizardStrategy'
 
 // ── 数据模型 ─────────────────────────────────────────────────────────────────
 
-type DefaultType = 'none' | 'null' | 'empty' | 'timestamp' | 'timestamp_update' | 'zero' | 'custom'
+type DefaultType = CreateTableWizardDefaultType
 type IndexMethod = 'BTREE' | 'HASH' | 'FULLTEXT' | 'SPATIAL' | 'DEFAULT'
 type FKAction    = 'NO ACTION' | 'RESTRICT' | 'CASCADE' | 'SET NULL' | 'SET DEFAULT'
 type TriggerTiming = 'BEFORE' | 'AFTER'
 type TriggerEvent  = 'INSERT' | 'UPDATE' | 'DELETE'
 
-interface NewCol {
-  _id: string
-  name: string
-  baseType: string
-  length: string
-  unsigned: boolean
-  nullable: boolean
-  primaryKey: boolean
-  autoIncrement: boolean
-  defaultType: DefaultType
-  defaultValue: string
-  comment: string
-  collation: string
-}
-
-export interface NewIndex {
-  keyParts?: string[]
-  _id: string
-  name: string
-  columns: string       // 逗号分隔字段名
-  unique: boolean
-  method: IndexMethod
-}
+type NewCol = CreateTableWizardColumn
+export type NewIndex = CreateTableWizardIndex
 
 interface DictIndex {
   name: string
@@ -134,10 +112,6 @@ function typesFor(connType: ConnType): string[] {
 }
 
 // 数值类型（用于 UNSIGNED / 自增 / 默认 0 判断）——覆盖 MySQL 与 PG/DuckDB 类型名
-const NUMERIC_TYPES  = new Set([
-  'INT', 'INTEGER', 'BIGINT', 'TINYINT', 'SMALLINT', 'MEDIUMINT', 'HUGEINT',
-  'DECIMAL', 'NUMERIC', 'FLOAT', 'DOUBLE', 'DOUBLE PRECISION', 'REAL', 'BIT', 'MONEY',
-])
 const DATETIME_TYPES = new Set([
   'DATETIME', 'TIMESTAMP', 'TIMESTAMPTZ',
   'DATETIME2', 'SMALLDATETIME', 'DATETIMEOFFSET',   // sqlServer
@@ -159,22 +133,6 @@ const MYSQL_CHARSETS_FALLBACK = [
   'koi8r', 'koi8u', 'latin2', 'latin5', 'latin7', 'macce', 'macroman',
   'sjis', 'swe7', 'tis620', 'ucs2', 'ujis', 'utf16', 'utf16le', 'utf32',
 ]
-const CHARSET_PRIORITY = ['utf8mb4', 'utf8mb3', 'utf8', 'gbk', 'gb18030', 'gb2312', 'big5', 'latin1', 'ascii', 'binary']
-
-function sortCharsets(names: string[]): string[] {
-  const head = CHARSET_PRIORITY.filter(c => names.includes(c))
-  const rest = names.filter(c => !CHARSET_PRIORITY.includes(c)).sort()
-  return [...head, ...rest]
-}
-
-function normalizePositiveInt(raw: string): string | null {
-  const v = raw.trim()
-  if (!/^\d+$/.test(v)) return null
-  const n = Number(v)
-  if (!Number.isSafeInteger(n) || n < 1) return null
-  return String(n)
-}
-
 // ── 工具函数 ─────────────────────────────────────────────────────────────────
 
 function uid() { return `c-${Date.now()}-${Math.random().toString(36).slice(2)}` }
@@ -187,43 +145,11 @@ function newCol(over?: Partial<NewCol>): NewCol {
   }
 }
 
-// 解析 MySQL COLUMN_TYPE（如 "varchar(255)" / "bigint(20) unsigned" / "decimal(10,2)"）
+// 解析非 MySQL table_columns 返回的类型文本。
 function parseColumnType(raw: string): { baseType: string; length: string; unsigned: boolean } {
   const match = raw.match(/^(\w+)(?:\((.*)\))?(.*)$/)
   if (!match) return { baseType: raw.toUpperCase(), length: '', unsigned: false }
   return { baseType: match[1].toUpperCase(), length: match[2] ?? '', unsigned: /\bunsigned\b/i.test(match[3]) }
-}
-
-// 将 information_schema.COLUMNS（全部 CAST AS CHAR）的一行映射为 NewCol
-// 列序：name, type, nullable, key, default, extra, comment, collation
-function rowToCol(r: (string | null)[]): NewCol {
-  const name    = String(r[0] ?? '')
-  const type    = String(r[1] ?? '')
-  const nullable = String(r[2] ?? '').toUpperCase() === 'YES'
-  const key     = String(r[3] ?? '')
-  const def     = r[4]
-  const extra   = String(r[5] ?? '').toLowerCase()
-  const comment = String(r[6] ?? '')
-  const collation = String(r[7] ?? '')
-  const { baseType, length, unsigned } = parseColumnType(type)
-  const onUpdate = extra.includes('on update current_timestamp')
-  let defaultType: DefaultType = 'none'
-  let defaultValue = ''
-  if (def === null || def === undefined) {
-    defaultType = onUpdate ? 'timestamp_update' : (nullable ? 'null' : 'none')
-  } else if (/^current_timestamp/i.test(String(def))) {
-    defaultType = onUpdate ? 'timestamp_update' : 'timestamp'
-  } else if (String(def) === '') {
-    defaultType = 'empty'
-  } else {
-    defaultType = 'custom'; defaultValue = String(def)
-  }
-  return newCol({
-    name, baseType, length, unsigned, nullable,
-    primaryKey: key === 'PRI',
-    autoIncrement: extra.includes('auto_increment'),
-    defaultType, defaultValue, comment, collation,
-  })
 }
 
 function newFK(): NewFK {
@@ -264,292 +190,6 @@ function dictIndexToNewIndex(idx: DictIndex): NewIndex {
   }
 }
 
-// ── SQL 生成 ─────────────────────────────────────────────────────────────────
-
-function colType(c: NewCol, ct: ConnType): string {
-  let t = c.baseType
-  if (c.length.trim()) t += `(${c.length.trim()})`
-  if (c.unsigned && NUMERIC_TYPES.has(c.baseType) && supportsUnsigned(ct)) t += ' UNSIGNED'
-  return t
-}
-
-// 列定义（不含前导缩进）。注意：PG/DuckDB 不支持内联 COMMENT，注释由 buildSql 单独生成 COMMENT ON。
-// 返回值含 inlinePk 标记：SQLite 自增列必须写成 INTEGER PRIMARY KEY AUTOINCREMENT，故由列定义自带主键。
-function columnDef(c: NewCol, ct: ConnType): string {
-  const fam = dialectFamily(ct)
-  let typeSql = colType(c, ct)
-  let trailingAuto = ''
-  let inlinePk = false
-  if (c.autoIncrement && NUMERIC_TYPES.has(c.baseType)) {
-    const ai = autoIncrementColumn(ct, c.baseType)
-    typeSql = ai.typeSql            // SERIAL/BIGSERIAL/INTEGER 不带长度
-    trailingAuto = ai.trailing
-    inlinePk = ai.inlinePk
-  }
-  let def = `${qid(ct, c.name.trim())} ${typeSql}`
-  if (fam === 'mysql' && c.collation) def += ` COLLATE ${c.collation}`
-  if (inlinePk) {                    // sqlite: INTEGER PRIMARY KEY AUTOINCREMENT，不再叠加其它修饰
-    return `${def} PRIMARY KEY AUTOINCREMENT`
-  }
-  if (!c.nullable || c.primaryKey) def += ' NOT NULL'
-  if (trailingAuto) def += ` ${trailingAuto}`
-  if (c.defaultType === 'null')                  def += ' DEFAULT NULL'
-  else if (c.defaultType === 'empty')            def += " DEFAULT ''"
-  else if (c.defaultType === 'timestamp')        def += ' DEFAULT CURRENT_TIMESTAMP'
-  else if (c.defaultType === 'timestamp_update') def += fam === 'mysql'
-    ? ' DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'
-    : ' DEFAULT CURRENT_TIMESTAMP'   // 非 MySQL 无 ON UPDATE 子句
-  else if (c.defaultType === 'zero')             def += ' DEFAULT 0'
-  else if (c.defaultType === 'custom' && c.defaultValue.trim()) {
-    const v   = c.defaultValue.trim()
-    const raw = /^(CURRENT_TIMESTAMP|NULL|TRUE|FALSE)$/i.test(v) || /^-?\d+(\.\d+)?$/.test(v)
-    def += ` DEFAULT ${raw ? v : sqlStr(v)}`
-  }
-  if (c.comment && supportsInlineComment(ct)) def += ` COMMENT ${sqlStr(c.comment)}`
-  return def
-}
-
-/** PG/DuckDB 的列/表注释独立语句（建表后追加） */
-function commentStatements(ct: ConnType, tref: string, tableComment: string, cols: NewCol[]): string[] {
-  if (!supportsCommentOn(ct)) return []
-  const out: string[] = []
-  if (tableComment) out.push(`COMMENT ON TABLE ${tref} IS ${sqlStr(tableComment)};`)
-  for (const c of cols) {
-    if (c.name.trim() && c.comment) out.push(`COMMENT ON COLUMN ${tref}.${qid(ct, c.name.trim())} IS ${sqlStr(c.comment)};`)
-  }
-  return out
-}
-
-// 修改表结构：对比原始列快照生成 ALTER 语句（按方言）
-export function buildAlterSql(opts: {
-  connType: ConnType
-  schema: string; table: string; comment: string; ssSchema?: string
-  engine: string; charset: string; collation: string; rowFormat: string; autoIncStart: string
-  cols: NewCol[]; origCols: NewCol[]; indexes: NewIndex[]; origIndexes: NewIndex[]
-  origEngine: string; origCharset: string; origCollation: string; origRowFormat: string; origAutoIncStart: string; origComment: string
-  tableOptionsLoaded: boolean; currentDdl: string
-}): string {
-  const {
-    connType: ct, schema, table, comment, engine, charset, collation, rowFormat, autoIncStart, ssSchema,
-    cols, origCols, indexes, origIndexes, origEngine, origCharset, origCollation, origRowFormat, origAutoIncStart, origComment,
-    tableOptionsLoaded, currentDdl,
-  } = opts
-  const fam = dialectFamily(ct)
-  const canUseRowFormat = supportsRowFormat(ct)
-  const valid = cols.filter(c => c.name.trim())
-  if (valid.length === 0) return '-- 至少保留一个字段'
-  const tref = tableRef(ct, schema, table, ssSchema)
-  const origById = new Map(origCols.map(o => [o._id, o]))
-  const curIds   = new Set(valid.map(c => c._id))
-
-  if (ct === 'sqlServer') {
-    try {
-      const statements = buildSqlServerColumnAlter({schema, ssSchema, table, cols, origCols, currentDdl, comment, origComment})
-      const indexStatements = buildIndexAlterStatements(ct, schema, table, indexes, origIndexes, ssSchema, currentDdl)
-      statements.unshift(...indexStatements.filter(sql => sql.startsWith('DROP INDEX')))
-      statements.push(...indexStatements.filter(sql => !sql.startsWith('DROP INDEX')))
-      return statements.length ? statements.join('\n') : '-- 结构未发生变化'
-    } catch (error) { return '-- ' + (error instanceof Error ? error.message : String(error)) }
-  }
-
-  if (fam === 'postgres') {
-    try {
-      const statements = buildPgColumnAlter({connType:ct,schema,table,cols,origCols,currentDdl,comment,origComment})
-      const indexStatements = buildIndexAlterStatements(ct,schema,table,indexes,origIndexes,ssSchema,currentDdl)
-      statements.unshift(...indexStatements.filter(sql => sql.startsWith('DROP INDEX')))
-      statements.push(...indexStatements.filter(sql => !sql.startsWith('DROP INDEX')))
-      return statements.length ? statements.join('\n') : '-- 结构未发生变化'
-    } catch (error) {return '-- ' + (error instanceof Error ? error.message : String(error))}
-  }
-
-  if (fam === 'mysql') {
-    // —— MySQL/MariaDB：单条 ALTER + 多子句 ——
-    const indexEdit = validateMysqlExistingIndexEdits(indexes, origIndexes, currentDdl)
-    if (indexEdit) return '-- ' + indexEdit
-    const clauses: string[] = []
-    if (cols.some(c => !c.name.trim())) return '-- 字段名不能为空，请填写名称或使用删除按钮'
-    if (new Set(valid.map(c => c.name.trim().toLowerCase())).size !== valid.length) return '-- 字段名不能重复'
-    const oldPrimary = origCols.filter(c => c.primaryKey).map(c => c._id)
-    const newPrimary = valid.filter(c => c.primaryKey).map(c => c._id)
-    const primaryChanged = oldPrimary.length !== newPrimary.length || oldPrimary.some(id => !newPrimary.includes(id))
-    if (primaryChanged && oldPrimary.length) clauses.push('  DROP PRIMARY KEY')
-    for (const o of origCols) if (!curIds.has(o._id)) clauses.push('  DROP COLUMN ' + qid(ct, o.name.trim()))
-    const order = origCols.filter(c => curIds.has(c._id)).map(c => c._id)
-    try {
-      for (const [position, c] of valid.entries()) {
-        const orig = origById.get(c._id)
-        const at = order.indexOf(c._id)
-        const moved = at !== position
-        const suffix = moved ? mysqlColumnPositionClause(position, valid[position - 1]?.name.trim() ?? '') : ''
-        const fields: (keyof NewCol)[] = ['baseType', 'length', 'unsigned', 'nullable', 'primaryKey', 'autoIncrement', 'defaultType', 'defaultValue', 'comment', 'collation']
-        if (!orig) clauses.push('  ADD COLUMN ' + columnDef(c, ct) + suffix)
-        else {
-          const changed = fields.some(field => orig[field] !== c[field])
-          if (changed || moved) {
-            const definition = mysqlColumnDefinition(currentDdl, orig.name)
-            if (!definition) return '-- 无法从原始 DDL 安全读取字段 ' + orig.name
-            const nextDefinition = editMysqlColumnDefinition(definition, orig, c)
-            clauses.push('  ' + (orig.name !== c.name ? 'CHANGE COLUMN ' + qid(ct, orig.name) + ' ' : 'MODIFY COLUMN ') + nextDefinition + suffix)
-          } else if (orig.name !== c.name) clauses.push('  RENAME COLUMN ' + qid(ct, orig.name) + ' TO ' + qid(ct, c.name.trim()))
-        }
-        if (moved) {
-          if (at >= 0) order.splice(at, 1)
-          order.splice(position, 0, c._id)
-        }
-      }
-    } catch (error) { return '-- ' + (error instanceof Error ? error.message : String(error)) }
-    if (primaryChanged && newPrimary.length) clauses.push('  ADD PRIMARY KEY (' + valid.filter(c => c.primaryKey).map(c => qid(ct, c.name.trim())).join(', ') + ')')
-    if (tableOptionsLoaded) {
-      clauses.push(...buildMysqlTableOptionClauses({
-        loaded: true,
-        engine, charset, collation,
-        originalEngine: origEngine,
-        originalCharset: origCharset,
-        originalCollation: origCollation,
-      }))
-      if (canUseRowFormat && rowFormat && rowFormat !== origRowFormat) clauses.push(`  ROW_FORMAT=${rowFormat}`)
-      const hasAutoInc = valid.some(c => c.autoIncrement)
-      if (hasAutoInc && autoIncStart.trim()) {
-        const nextAutoInc = normalizePositiveInt(autoIncStart)
-        if (!nextAutoInc) return '-- 自动递增值必须是大于等于 1 的整数'
-        if (nextAutoInc !== origAutoIncStart) clauses.push(`  AUTO_INCREMENT=${nextAutoInc}`)
-      }
-      if (comment !== origComment) clauses.push(`  COMMENT=${sqlStr(comment)}`)
-    }
-    try {
-      const indexStatements = buildIndexAlterStatements(ct, schema, table, indexes, origIndexes, ssSchema, currentDdl)
-      clauses.unshift(...indexStatements.filter(sql => /^\s*DROP INDEX/.test(sql)))
-      clauses.push(...indexStatements.filter(sql => !/^\s*DROP INDEX/.test(sql)))
-    } catch (error) {
-      return '-- ' + (error instanceof Error ? error.message : String(error))
-    }
-    if (clauses.length === 0) return '-- 结构未发生变化'
-    return `ALTER TABLE ${tref}\n${clauses.join(',\n')};`
-  }
-
-  // —— PG 系 / DuckDB / SQLite：每个变更一条独立语句 ——
-  const stmts: string[] = []
-  for (const o of origCols) if (!curIds.has(o._id)) stmts.push(`ALTER TABLE ${tref} DROP COLUMN ${qid(ct, o.name.trim())};`)
-  for (const c of valid) {
-    const orig = origById.get(c._id)
-    if (!orig) { stmts.push(`ALTER TABLE ${tref} ADD COLUMN ${columnDef(c, ct)};`); continue }
-    if (orig.name.trim() !== c.name.trim()) {
-      stmts.push(`ALTER TABLE ${tref} RENAME COLUMN ${qid(ct, orig.name.trim())} TO ${qid(ct, c.name.trim())};`)
-    }
-    if (colType(orig, ct) !== colType(c, ct)) {
-      if (fam === 'sqlite') stmts.push(`-- SQLite 不支持修改列「${c.name.trim()}」类型，请删除后重建该列或重建表`)
-      else stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${qid(ct, c.name.trim())} TYPE ${colType(c, ct)};`)
-    }
-    if (fam !== 'sqlite' && orig.nullable !== c.nullable && !c.primaryKey) {
-      stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${qid(ct, c.name.trim())} ${c.nullable ? 'DROP NOT NULL' : 'SET NOT NULL'};`)
-    }
-    if (supportsCommentOn(ct) && (orig.comment || '') !== (c.comment || '')) {
-      stmts.push(`COMMENT ON COLUMN ${tref}.${qid(ct, c.name.trim())} IS ${c.comment ? sqlStr(c.comment) : 'NULL'};`)
-    }
-  }
-  stmts.push(...buildIndexAlterStatements(ct, schema, table, indexes, origIndexes, ssSchema, currentDdl))
-  if (supportsCommentOn(ct) && comment !== origComment) {
-    stmts.push(`COMMENT ON TABLE ${tref} IS ${comment ? sqlStr(comment) : 'NULL'};`)
-  }
-  if (stmts.length === 0) return '-- 结构未发生变化'
-  return stmts.join('\n')
-}
-
-function buildSql(opts: {
-  connType: ConnType
-  schema: string; table: string; comment: string
-  engine: string; charset: string; collation: string
-  rowFormat: string; autoIncStart: string
-  cols: NewCol[]; indexes: NewIndex[]; fkeys: NewFK[]; triggers: NewTrigger[]
-}): string {
-  const { connType: ct, schema, table, comment, engine, charset, collation, rowFormat, autoIncStart, cols, indexes, fkeys, triggers } = opts
-  const fam = dialectFamily(ct)
-  const canUseRowFormat = supportsRowFormat(ct)
-  const q = (s: string) => qid(ct, s)
-  const valid = cols.filter(c => c.name.trim())
-  if (!table.trim()) return `-- 请填写表名（当前数据库：${schema}）`
-  if (valid.length === 0) return '-- 请至少填写一个字段名'
-
-  const lines = valid.map(c => `  ${columnDef(c, ct)}`)
-
-  // 主键：SQLite 自增列已内联 PRIMARY KEY，排除以免重复
-  const pks = valid.filter(c => c.primaryKey && !(c.autoIncrement && fam === 'sqlite' && NUMERIC_TYPES.has(c.baseType)))
-  if (pks.length > 0) lines.push(`  PRIMARY KEY (${pks.map(c => q(c.name.trim())).join(', ')})`)
-
-  // 索引：MySQL 内联 KEY；其余方言改为建表后的 CREATE INDEX
-  const postIdx: string[] = []
-  const tref = tableRef(ct, schema, table.trim())
-  for (const idx of indexes) {
-    const idxCols = idx.columns.split(',').map(s => s.trim()).filter(Boolean)
-    if (idxCols.length === 0 && !idx.keyParts) continue
-    const keySql = idx.keyParts ? parseIndexKeyParts(idx.keyParts.join(', '), ct).join(', ') : idxCols.map(q).join(', ')
-    const idxName = idx.name.trim() || (idxCols.length ? `idx_${idxCols.join('_')}` : 'idx_expression')
-    if (fam === 'mysql') {
-      const baseKw  = idx.method === 'FULLTEXT' ? 'FULLTEXT INDEX'
-        : idx.method === 'SPATIAL' ? 'SPATIAL INDEX'
-        : idx.unique ? 'UNIQUE KEY' : 'KEY'
-      const using = idx.method === 'HASH' ? ' USING HASH' : ''
-      lines.push(`  ${baseKw} ${q(idxName)} (${keySql})${using}`)
-    } else {
-      // PG/SQLite/DuckDB：独立 CREATE INDEX；FULLTEXT/SPATIAL 退化为普通索引
-      const using = (fam === 'postgres' && idx.method === 'HASH') ? ' USING HASH' : ''
-      postIdx.push(`CREATE ${idx.unique ? 'UNIQUE ' : ''}INDEX ${q(idxName)} ON ${tref}${using} (${keySql});`)
-    }
-  }
-
-  for (const fk of fkeys) {
-    const localCols = fk.localCols.split(',').map(s => s.trim()).filter(Boolean)
-    const refCols   = fk.refCols.split(',').map(s => s.trim()).filter(Boolean)
-    if (!fk.refTable.trim() || localCols.length === 0 || refCols.length === 0) continue
-    const fkName = fk.name.trim() || `fk_${localCols.join('_')}`
-    lines.push(
-      `  CONSTRAINT ${q(fkName)} FOREIGN KEY (${localCols.map(q).join(', ')})` +
-      ` REFERENCES ${q(fk.refTable.trim())} (${refCols.map(q).join(', ')})` +
-      ` ON DELETE ${fk.onDelete} ON UPDATE ${fk.onUpdate}`
-    )
-  }
-
-  let sql = `CREATE TABLE ${tref} (\n${lines.join(',\n')}\n)`
-  if (supportsTableOptions(ct)) {       // ENGINE/CHARSET/ROW_FORMAT/AUTO_INCREMENT 仅 MySQL 系
-    sql += ` ENGINE=${engine} DEFAULT CHARSET=${charset}`
-    if (collation) sql += ` COLLATE=${collation}`
-    if (canUseRowFormat && rowFormat && rowFormat !== 'DEFAULT') sql += ` ROW_FORMAT=${rowFormat}`
-    const nextAutoInc = normalizePositiveInt(autoIncStart)
-    if (nextAutoInc && nextAutoInc !== '1') sql += ` AUTO_INCREMENT=${nextAutoInc}`
-    if (comment) sql += ` COMMENT=${sqlStr(comment)}`
-  }
-  sql += ';'
-
-  // 非 MySQL 的独立索引语句
-  for (const s of postIdx) sql += `\n${s}`
-
-  // PG/DuckDB 的表/列注释独立语句
-  for (const s of commentStatements(ct, tref, comment, valid)) sql += `\n${s}`
-
-  // 触发器：MySQL 直接生成；PG/SQLite 触发器需独立函数/语法不同，此处仅 MySQL 系支持
-  if (fam === 'mysql') {
-    for (const tr of triggers) {
-      if (!tr.name.trim() || !tr.body.trim()) continue
-      sql += `\n\nCREATE TRIGGER ${q(tr.name.trim())} ${tr.timing} ${tr.event}\nON ${tref} FOR EACH ROW\n${tr.body.trim()};`
-    }
-  }
-
-  return sql
-}
-
-/** Preview and submit consume the same objects; trigger bodies are never split. */
-export function buildStructureEditStatements(opts: Parameters<typeof buildAlterSql>[0] & {
-  fkeys: NewFK[]; origFkeys: NewFK[]; triggers: NewTrigger[]; origTriggers: NewTrigger[]
-}): StructureStatement[] {
-  const base = buildAlterSql(opts)
-  if (base.startsWith('--') && base !== '-- 结构未发生变化') throw new Error(base.slice(3))
-  const foreignKeys = buildForeignKeyAlterStatements(opts.connType, opts.schema, opts.table, opts.fkeys, opts.origFkeys, opts.ssSchema)
-  const triggers = isMysqlFamily(opts.connType) ? buildMysqlTriggerEdits(opts.schema, opts.table, opts.triggers, opts.origTriggers) : []
-  const drops = foreignKeys.filter(sql => /\bDROP (?:FOREIGN KEY|CONSTRAINT)\b/.test(sql))
-  const additions = foreignKeys.filter(sql => !drops.includes(sql))
-  return [...drops.map(sql => ({sql})), ...(base.startsWith('--') ? [] : [{sql:base}]), ...additions.map(sql => ({sql})), ...triggers]
-}
-
 // ── 组件 ─────────────────────────────────────────────────────────────────────
 
 type Tab = 'fields' | 'indexes' | 'fkeys' | 'triggers' | 'options' | 'sql'
@@ -560,6 +200,7 @@ export default function CreateTableWizard(props: Props) {
 
 function CreateTableWizardSession({ connectionId, connType, schema, editTable, ssSchema, onClose, onDone }: Props) {
   const isEdit = !!editTable
+  const wizardStrategy = selectCreateTableWizardStrategy(connType)
   const fam  = dialectFamily(connType)
   const isMy = isMysqlFamily(connType)         // ENGINE/CHARSET/SHOW/UNSIGNED 等 MySQL 专属 UI 的开关
   const canUseRowFormat = supportsRowFormat(connType)
@@ -628,22 +269,21 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
       try {
         const { invoke } = await import('@tauri-apps/api/core')
         type Rows = { rows: (string | null)[][] }
+        const metadata = wizardStrategy.metadata!
         try {
-          const cs = await invoke<Rows>('execute_query', { id: connectionId, sql: 'SHOW CHARACTER SET' })
-          const names = cs.rows.map(r => String(r[0] ?? '')).filter(Boolean)
-          if (!cancelled && names.length) setCharsets(sortCharsets(names))
+          const cs = await invoke<Rows>('execute_query', { id: connectionId, sql: metadata.charsetQuery })
+          const names = metadata.parseCharsetRows(cs.rows)
+          if (!cancelled && names.length) setCharsets(names)
         } catch { /* 用回退列表 */ }
         try {
-          const all = await invoke<Rows>('execute_query', { id: connectionId, sql: 'SHOW COLLATION' })
-          const names = [...new Set(all.rows.map(r => String(r[0] ?? '')).filter(Boolean))].sort()
+          const all = await invoke<Rows>('execute_query', { id: connectionId, sql: metadata.collationsQuery })
+          const names = metadata.parseCollationRows(all.rows).names
           if (!cancelled) setAllCollations(names)
         } catch { /* 字段排序规则选择不可用 */ }
         try {
-          const eg = await invoke<Rows>('execute_query', { id: connectionId, sql: 'SHOW ENGINES' })
-          const sup  = eg.rows.filter(r => r[1] === 'DEFAULT' || r[1] === 'YES')
-          const def  = sup.filter(r => r[1] === 'DEFAULT').map(r => String(r[0]))
-          const rest = sup.filter(r => r[1] !== 'DEFAULT').map(r => String(r[0])).sort()
-          if (!cancelled && (def.length || rest.length)) setEngines([...def, ...rest])
+          const eg = await invoke<Rows>('execute_query', { id: connectionId, sql: metadata.enginesQuery })
+          const names = metadata.parseEngineRows(eg.rows)
+          if (!cancelled && names.length) setEngines(names)
         } catch { /* 用回退列表 */ }
       } catch { /* tauri 不可用 */ }
     })()
@@ -664,13 +304,13 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
       try {
         const { invoke } = await import('@tauri-apps/api/core')
         type Rows = { rows: (string | null)[][] }
-        const esc = (s: string) => s.replace(/'/g, "''")
+        const mysqlMetadata = wizardStrategy.metadata
         const ddlRequest = invoke<string>('get_table_ddl', { id: connectionId, schema, table: editTable, ...(ssSchema ? { ssSchema } : {}) }).catch(() => null)
         const indexesRequest = isMy
           ? invoke<Rows>('execute_query', {
             id: connectionId,
-            sql: "SELECT CAST(INDEX_NAME AS CHAR), CASE WHEN COUNT(*) = COUNT(COLUMN_NAME) AND COUNT(SUB_PART) = 0 THEN CAST(GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS CHAR) ELSE '' END, CAST(NON_UNIQUE = 0 AS SIGNED), CAST(INDEX_TYPE AS CHAR) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA='" + esc(schema) + "' AND TABLE_NAME='" + esc(editTable) + "' GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE ORDER BY INDEX_NAME",
-          }).then(result => [{ indexes: result.rows.map(r => ({ name: String(r[0]), columns: String(r[1] ?? ''), unique: String(r[2]) === '1', indexType: String(r[3]) })) }]).catch(() => null)
+            sql: mysqlMetadata!.buildIndexQuery(schema, editTable),
+          }).then(result => [{ indexes: mysqlMetadata!.parseIndexRows(result.rows) }]).catch(() => null)
           : invoke<{ indexes: DictIndex[] }[]>('db_data_dictionary', {
             id: connectionId, schema, tables: [editTable], ...(ssSchema ? { ssSchema } : {}),
           }).catch(() => null)
@@ -705,17 +345,15 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
           // MySQL 系：information_schema 文本列为二进制字符集，全部 CAST AS CHAR 强制为字符串；并带 EXTRA/COMMENT
           const columnsRequest = invoke<Rows>('execute_query', {
             id: connectionId,
-            sql: `SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), `
-              + `CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR), CAST(COLUMN_COMMENT AS CHAR), CAST(COLLATION_NAME AS CHAR) `
-              + `FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='${esc(schema)}' AND TABLE_NAME='${esc(editTable)}' ORDER BY ORDINAL_POSITION`,
+            sql: mysqlMetadata!.buildColumnQuery(schema, editTable),
           })
           const optionsRequest = invoke<Rows>('execute_query', {
               id: connectionId,
-              sql: `SELECT ENGINE, TABLE_COLLATION, ROW_FORMAT, AUTO_INCREMENT, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA='${esc(schema)}' AND TABLE_NAME='${esc(editTable)}'`,
+              sql: mysqlMetadata!.buildTableOptionsQuery(schema, editTable),
             }).catch(() => null)
           const colRes = await columnsRequest
           if (cancelled) return
-          const loaded = colRes.rows.map(rowToCol)
+          const loaded = mysqlMetadata!.parseColumnRows(colRes.rows).map(column => newCol(column))
           loadedColsSnapshot = loaded
           setCols(loaded)
           setOrigCols(loaded.map(c => ({ ...c })))
@@ -724,13 +362,8 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
           void (async () => { try {
             const optRes = await optionsRequest
             if (!cancelled && optRes?.rows[0]) {
-              const [eng, coll, rowFmt, autoInc, cmt] = optRes.rows[0]
-              const engVal = String(eng ?? 'InnoDB')
-              const collVal = String(coll ?? '')
+              const { engine: engVal, collation: collVal, rowFormat: rowFmtVal, autoIncrement: autoIncVal, comment: cmtVal } = mysqlMetadata!.parseTableOptions(optRes.rows[0])
               const csVal  = collVal ? collVal.split('_')[0] : 'utf8mb4'
-              const rowFmtVal = String(rowFmt ?? 'DEFAULT').toUpperCase()
-              const autoIncVal = autoInc == null ? '' : String(autoInc)
-              const cmtVal = String(cmt ?? '')
               setEngine(engVal); setCharset(csVal); setCollation(collVal); setRowFormat(rowFmtVal); setAutoIncStart(autoIncVal); setComment(cmtVal)
               setOrigEngine(engVal); setOrigCharset(csVal); setOrigCollation(collVal); setOrigRowFormat(rowFmtVal); setOrigAutoIncStart(autoIncVal); setOrigComment(cmtVal)
               setTableOptionsLoaded(true)
@@ -833,13 +466,12 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
         type Rows = { rows: (string | null)[][] }
         const res = await invoke<Rows>('execute_query', {
           id: connectionId,
-          sql: `SHOW COLLATION WHERE Charset = '${charset.replace(/'/g, "''")}'`,
+          sql: wizardStrategy.metadata!.buildCollationQuery(charset),
         })
         if (cancelled) return
-        const list = res.rows.map(r => String(r[0] ?? '')).filter(Boolean).sort()
+        const { names: list, defaultName } = wizardStrategy.metadata!.parseCollationRows(res.rows)
         setCollations(list)
-        const def = res.rows.find(r => r[3] === 'Yes')
-        setCollation(prev => prev && list.includes(prev) ? prev : (def ? String(def[0]) : (list[0] ?? '')))
+        setCollation(prev => prev && list.includes(prev) ? prev : (defaultName || list[0] || ''))
       } catch { if (!cancelled) setCollations([]) }
     })()
     return () => { cancelled = true }
@@ -897,16 +529,16 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
   try {
     if (tableTargetError) throw new Error(tableTargetError)
     if (isEdit) {
-      statements = buildStructureEditStatements({
-        connType, schema, ssSchema, table, comment, engine, charset, collation, rowFormat, autoIncStart, cols, origCols, indexes, origIndexes,
+      statements = wizardStrategy.buildStructureEditStatements({
+        schema, ssSchema, table, comment, engine, charset, collation, rowFormat, autoIncStart, cols, origCols, indexes, origIndexes,
         origEngine, origCharset, origCollation, origRowFormat, origAutoIncStart, origComment, tableOptionsLoaded, currentDdl,
         fkeys, origFkeys, triggers, origTriggers,
       })
       sql = statements.length ? statements.map(statement => statement.sql).join('\n\n') : '-- 结构未发生变化'
     } else {
-      sql = buildSql({connType,schema,table,comment,engine,charset,collation,rowFormat,autoIncStart,cols,indexes,fkeys,triggers:[]})
-      if (!sql.startsWith('--')) statements = [{sql}, ...(isMy ? buildMysqlTriggerEdits(schema,table,triggers,[]) : [])]
-      if (statements.length) sql = statements.map(statement => statement.sql).join('\n\n')
+      const result = wizardStrategy.buildCreateStatements({schema,table,comment,engine,charset,collation,rowFormat,autoIncStart,cols,indexes,fkeys,triggers})
+      statements = result.statements
+      sql = result.sql
     }
   } catch (error) {sql = '-- ' + (error instanceof Error ? error.message : String(error))}
   const ready = !sql.startsWith('--') && !outcomeUnknown && (!isEdit ||
@@ -966,9 +598,9 @@ function CreateTableWizardSession({ connectionId, connType, schema, editTable, s
         if (failures.length) throw new Error('数据库执行已返回，但以下字段排序规则未达到预期：' + failures.map(c => c.name).join('、') + '。请重新打开核查，勿重复执行。')
         const result = await invoke<{ rows: (string | null)[][] }>('execute_query', {
           id: connectionId,
-          sql: 'SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR), CAST(COLUMN_COMMENT AS CHAR), CAST(COLLATION_NAME AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=' + sqlStr(schema) + ' AND TABLE_NAME=' + sqlStr(table) + ' ORDER BY ORDINAL_POSITION',
+          sql: wizardStrategy.metadata!.buildColumnQuery(schema, table),
         })
-        const actualCols = result.rows.map(rowToCol)
+        const actualCols = wizardStrategy.metadata!.parseColumnRows(result.rows).map(column => newCol(column))
         const expectedCols = cols.filter(c => c.name.trim())
         if (actualCols.length !== expectedCols.length || actualCols.some((c, i) => c.name !== expectedCols[i].name.trim())) {
           throw new Error('数据库执行已返回，但字段名称或顺序未达到预期。请重新打开核查，勿重复执行。')

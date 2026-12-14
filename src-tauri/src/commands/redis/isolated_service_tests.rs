@@ -1,6 +1,21 @@
 //! Explicit opt-in tests against a self-created loopback Redis. No saved connections.
 use super::*;
 
+#[test]
+fn redis_native_support_boundary_keeps_redis_identity_and_capabilities() {
+    let conn_type = crate::models::ConnType::Redis;
+    assert_eq!(serde_json::to_value(&conn_type).unwrap(), "redis");
+    assert_eq!(conn_type.default_port(), 6379);
+    assert_eq!(
+        super::super::version_to_caps(2, 7, 0) & super::super::CAP_SCAN,
+        0
+    );
+    assert_ne!(
+        super::super::version_to_caps(2, 8, 0) & super::super::CAP_SCAN,
+        0
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires disposable loopback DBTERM_TEST_REDIS_PORT; no saved connections"]
 async fn isolated_redis_real_connection_transfer_and_release() {

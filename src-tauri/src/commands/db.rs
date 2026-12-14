@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::{
     keychain,
-    models::{ConnConfig, ConnType, TestResult},
+    models::{ConnConfig, TestResult},
     storage::StorageState,
     tester,
     commands::driver::DriverRegistry,
@@ -134,13 +134,7 @@ pub async fn test_connection(
         _ if !config.id.is_empty() => keychain::get_password(&config.id).ok().flatten(),
         _ => None,
     };
-    if config.conn_type == ConnType::Duckdb {
-        return Ok(crate::commands::duckdb::test_connection(&config, &registry).await);
-    }
-    if config.conn_type == ConnType::Oracle {
-        return Ok(crate::commands::oracle::test_connection(&config, effective.as_deref(), &registry).await);
-    }
-    Ok(tester::test(&config, effective.as_deref()).await)
+    Ok(tester::test(&config, effective.as_deref(), &registry).await)
 }
 
 #[cfg(test)]

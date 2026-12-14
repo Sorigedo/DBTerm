@@ -38,15 +38,23 @@ pub(super) async fn mysql_delete_rows(
         .map_err(|e| format!("开启删除事务失败: {e}"))?;
     // 非事务表也允许删除；引擎信息只用于准确描述失败后的结果。
     sqlx::query(&format!("SELECT * FROM {target} LIMIT 0"))
-        .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
     let engine: Option<String> = sqlx::query_scalar(
         "SELECT CAST(ENGINE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
     ).bind(schema).bind(table).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-    let transactional = engine.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"));
+    let transactional = engine
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"));
     if transactional {
         super::super::query::mysql_require_atomic_table(&mut *tx, schema, table).await?;
     }
-    let rollback_status = if transactional { "整批已回滚" } else { "删除已停止" };
+    let rollback_status = if transactional {
+        "整批已回滚"
+    } else {
+        "删除已停止"
+    };
     let result: Result<u64, String> = async {
         // 整批读取一次列类型，避免按行、按列重复访问远程元数据。
         let column_types: Vec<(String, String)> = sqlx::query_as(
@@ -155,9 +163,13 @@ pub(super) async fn mysql_delete_rows(
         Ok(total)
     }.await;
     result.map_err(|error| {
-        if transactional { error } else {
-            format!("{}；当前表不支持事务回滚，可能已有部分数据被删除，请刷新核对，勿直接重试",
-                error)
+        if transactional {
+            error
+        } else {
+            format!(
+                "{}；当前表不支持事务回滚，可能已有部分数据被删除，请刷新核对，勿直接重试",
+                error
+            )
         }
     })
 }

@@ -19,12 +19,12 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { displayShortcutStr, SHORTCUT_DEFS } from '../../utils/shortcuts'
 import { useShortcuts } from '../../utils/useShortcuts'
 import { useWheelScroll } from '../../utils/wheelScroll'
-import { isMysqlFamily, supportsMyMaintenance, supportsOptimizeTable, checkTableSql, isSqlite, qid, tableRef as dialectTableRef, buildIndexSql } from '../../utils/sqlDialect'
-import { normalizeMysqlDdlForDisplay } from '../../utils/mysqlDdlDisplay'
+import { qid, tableRef as dialectTableRef } from '../../utils/sqlDialect'
 import { queueTableExport } from '../../utils/exportTasks'
 import { tableDataLiteral } from './tableDataSql'
 import { insertTableDrafts } from './tableDrafts'
 import { validateGridBudget, editableGridExtra, encodeGridText, parseGridText, planGridPaste, mergeGridEdits, groupGridEdits, type GridEdit, type GridValue, type GridSelection } from './tableClipboard'
+import { selectTableBrowserStrategy, type TableBrowserMetaResult } from './tableBrowserStrategy'
 
 interface Props {
   connectionId: string
@@ -55,10 +55,6 @@ const PAGE_SIZES = [50, 100, 200, 500] as const
 type PageSize = typeof PAGE_SIZES[number]
 const TB_DEFAULT_COL_WIDTH = 160
 const TB_MIN_COL_WIDTH = 56
-
-// 标识符引号 / 表引用一律走共享方言层 sqlDialect（qid / tableRef），
-// 禁止在组件内再写一份 backtick 实现（历史上漏 sqlServer/sqlite/duckdb 导致拼 SQL 崩）。
-function isOracle(connType: string) { return connType.toLowerCase() === 'oracle' }
 
 export default function TableBrowser({ connectionId, connType, schema, table, ssSchema, onClose, embedded, active = true }: Props) {
   const userShortcuts = useSettingsStore(s => s.shortcuts)
@@ -186,6 +182,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 
   const tableRef = dialectTableRef(connType, schema, table, ssSchema)
   const q = (n: string) => qid(connType, n)
+  const tableStrategy = selectTableBrowserStrategy(connType)
   // ClickHouse 为 OLAP，不支持常规行级 UPDATE/DELETE/INSERT（后端 db_insert_rows/db_delete_rows 对 CH 报错）
   // → 隐藏新增行/删除行/编辑单元格保存等写操作入口，仅保留只读浏览。
   const connExtra = (() => { try { return JSON.parse(envConn?.extraJson ?? '{}') } catch { return {} } })()
@@ -195,11 +192,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     const parts: string[] = []
     for (const [col, f] of Object.entries(filters)) {
       if (f.value.trim()) {
-        // MySQL 用 \% \_；Oracle/PG/SQLite 无内置默认转义字符，改用 ! 作 ESCAPE 字符
-        const esc = isMysqlFamily(connType)
-          ? `'%${f.value.replace(/'/g, "''").replace(/%/g, '\\%').replace(/_/g, '\\_')}%'`
-          : `'%${f.value.replace(/'/g, "''").replace(/%/g, '!%').replace(/_/g, '!_')}%' ESCAPE '!'`
-        parts.push(`${q(col)} LIKE ${esc}`)
+        parts.push(`${q(col)} LIKE ${tableStrategy.buildLikeValue(f.value)}`)
       }
     }
     if (appliedWhere.trim()) parts.push(`(${appliedWhere.trim()})`)
@@ -238,12 +231,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
       const where = buildWhereClause()
       const order = buildOrderClause()
       const offset = page * pageSize
-      // 分页语法按方言区分：Oracle/sqlServer 用 OFFSET…FETCH，其余用 LIMIT…OFFSET
-      const sql = isOracle(connType)
-        ? `SELECT * FROM ${tableRef} ${where} ${order} OFFSET ${offset} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
-        : connType === 'sqlServer'
-          ? `SELECT * FROM ${tableRef} ${where} ${order || 'ORDER BY (SELECT NULL)'} OFFSET ${offset} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
-          : `SELECT * FROM ${tableRef} ${where} ${order} LIMIT ${pageSize} OFFSET ${offset}`
+      const sql = tableStrategy.buildPageSql({ tableRef, where, order, offset, pageSize })
       const result = await invoke<QueryResult>('execute_query', { id: connectionId, sql })
       let cols = result.columns
       // 空表时后端无法从行推断列名 → 回退用 table_columns 获取列，保证表头始终可见
@@ -300,7 +288,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }, [connectionId, schema, table, ssSchema])
 
   // 列类型 / 主键信息（用于 Navicat 式双行表头：列名 + 类型）
-  // 拉取列元数据（类型 / 主键 / 注释），各方言走不同数据字典
+  // 拉取列元数据（类型 / 主键 / 注释），各方言走 TableBrowser adapter
   useEffect(() => {
     let alive = true
     setColMeta({})
@@ -308,173 +296,11 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     ;(async () => {
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-        const esc = (s: string) => s.replace(/'/g, "''")
-        type Rows = { rows: (string | null)[][] }
-        const isMy = ['mysql','mariadb','tidb','oceanBase'].includes(connType)
-        if (isMy) {
-          // MySQL 系：information_schema（CAST 避免二进制字符集乱码）
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_COMMENT AS CHAR), `
-              + `CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR) `
-              + `FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='${esc(schema)}' AND TABLE_NAME='${esc(table)}' ORDER BY ORDINAL_POSITION`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: String(r[3] ?? ''),
-              nullable: String(r[4] ?? ''), def: r[5], extra: String(r[6] ?? ''),
-            }
-          })
-          setColMeta(map)
-        } else if (isOracle(connType)) {
-          // Oracle：ALL_TAB_COLUMNS + ALL_CONSTRAINTS 检测主键
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT c.COLUMN_NAME, c.DATA_TYPE, `
-              + `CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 'PRI' ELSE '' END, `
-              + `tc.COMMENTS, c.NULLABLE, c.DATA_DEFAULT `
-              + `FROM ALL_TAB_COLUMNS c `
-              + `LEFT JOIN ALL_COL_COMMENTS tc ON tc.OWNER=c.OWNER AND tc.TABLE_NAME=c.TABLE_NAME AND tc.COLUMN_NAME=c.COLUMN_NAME `
-              + `LEFT JOIN (`
-              +   `SELECT cc.COLUMN_NAME FROM ALL_CONSTRAINTS con `
-              +   `JOIN ALL_CONS_COLUMNS cc ON cc.CONSTRAINT_NAME=con.CONSTRAINT_NAME AND cc.OWNER=con.OWNER `
-              +   `WHERE con.CONSTRAINT_TYPE='P' AND con.OWNER='${esc(schema)}' AND con.TABLE_NAME='${esc(table)}'`
-              + `) pk ON pk.COLUMN_NAME=c.COLUMN_NAME `
-              + `WHERE c.OWNER='${esc(schema)}' AND c.TABLE_NAME='${esc(table)}' ORDER BY c.COLUMN_ID`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: String(r[3] ?? ''),
-              nullable: String(r[4] ?? ''), def: r[5] ?? null, extra: '',
-            }
-          })
-          setColMeta(map)
-        } else if (['postgres', 'kingBase', 'openGauss'].includes(connType)) {
-          // PostgreSQL 系：information_schema + pg_description 注释
-          const schemaName = schema || 'public'
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT c.column_name, c.data_type, `
-              + `CASE WHEN kcu.column_name IS NOT NULL THEN 'PRI' ELSE '' END, `
-              + `pgd.description, c.is_nullable, c.column_default, c.is_generated, c.is_identity `
-              + `FROM information_schema.columns c `
-              + `LEFT JOIN information_schema.table_constraints tc `
-              +   `ON tc.table_schema=c.table_schema AND tc.table_name=c.table_name AND tc.constraint_type='PRIMARY KEY' `
-              + `LEFT JOIN information_schema.key_column_usage kcu `
-              +   `ON kcu.constraint_name=tc.constraint_name AND kcu.column_name=c.column_name AND kcu.table_schema=c.table_schema `
-              + `LEFT JOIN pg_catalog.pg_statio_all_tables st `
-              +   `ON st.schemaname=c.table_schema AND st.relname=c.table_name `
-              + `LEFT JOIN pg_catalog.pg_description pgd `
-              +   `ON pgd.objoid=st.relid AND pgd.objsubid=c.ordinal_position `
-              + `WHERE c.table_schema='${esc(schemaName)}' AND c.table_name='${esc(table)}' ORDER BY c.ordinal_position`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: String(r[3] ?? ''),
-              nullable: String(r[4] ?? ''), def: r[5] ?? null, extra: `${r[6] === 'ALWAYS' ? 'GENERATED' : ''} ${r[7] === 'YES' ? 'IDENTITY' : ''}`,
-            }
-          })
-          setColMeta(map)
-        } else if (connType === 'duckdb') {
-          const [catalogName, schemaName] = schema.includes('\x1f') ? schema.split('\x1f', 2) : ['', schema || 'main']
-          const catalogFilter = catalogName ? ` AND c.table_catalog='${esc(catalogName)}'` : ''
-          // DuckDB：information_schema（无 pg_description）
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT c.column_name, c.data_type, `
-              + `CASE WHEN kcu.column_name IS NOT NULL THEN 'PRI' ELSE '' END, `
-              + `'', c.is_nullable, c.column_default `
-              + `FROM information_schema.columns c `
-              + `LEFT JOIN information_schema.table_constraints tc `
-              +   `ON tc.table_catalog=c.table_catalog AND tc.table_schema=c.table_schema AND tc.table_name=c.table_name AND tc.constraint_type='PRIMARY KEY' `
-              + `LEFT JOIN information_schema.key_column_usage kcu `
-              +   `ON kcu.constraint_catalog=tc.constraint_catalog AND kcu.constraint_schema=tc.constraint_schema AND kcu.constraint_name=tc.constraint_name AND kcu.column_name=c.column_name AND kcu.table_catalog=c.table_catalog AND kcu.table_schema=c.table_schema `
-              + `WHERE c.table_schema='${esc(schemaName)}'${catalogFilter} AND c.table_name='${esc(table)}' ORDER BY c.ordinal_position`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: '',
-              nullable: String(r[4] ?? ''), def: r[5] ?? null, extra: '',
-            }
-          })
-          setColMeta(map)
-        } else if (connType === 'clickHouse') {
-          // ClickHouse：system.columns（is_in_primary_key 标识主键）
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT name, type, if(is_in_primary_key, 'PRI', ''), '', if(startsWith(type,'Nullable'),'YES','NO'), default_expression `
-              + `FROM system.columns WHERE database='${esc(schema)}' AND table='${esc(table)}' ORDER BY position`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: '',
-              nullable: String(r[4] ?? ''), def: r[5] ?? null, extra: '',
-            }
-          })
-          setColMeta(map)
-        } else if (connType === 'sqlServer') {
-          // SQL Server：INFORMATION_SCHEMA.COLUMNS + key_column_usage
-          const schemaName = ssSchema || 'dbo'
-          const db = schema ? `${q(schema)}.` : ''
-          const res = await invoke<Rows>('execute_query', {
-            id: connectionId,
-            sql: `SELECT c.COLUMN_NAME, c.DATA_TYPE, `
-              + `CASE WHEN kcu.COLUMN_NAME IS NOT NULL THEN 'PRI' ELSE '' END, `
-              + `CAST(ep.value AS NVARCHAR(MAX)), c.IS_NULLABLE, c.COLUMN_DEFAULT `
-              + `FROM ${db}INFORMATION_SCHEMA.COLUMNS c `
-              + `LEFT JOIN ${db}INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc `
-              +   `ON tc.TABLE_SCHEMA=c.TABLE_SCHEMA AND tc.TABLE_NAME=c.TABLE_NAME AND tc.CONSTRAINT_TYPE='PRIMARY KEY' `
-              + `LEFT JOIN ${db}INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu `
-              +   `ON kcu.CONSTRAINT_CATALOG=tc.CONSTRAINT_CATALOG AND kcu.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND kcu.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND kcu.TABLE_CATALOG=c.TABLE_CATALOG AND kcu.TABLE_SCHEMA=c.TABLE_SCHEMA AND kcu.TABLE_NAME=c.TABLE_NAME AND kcu.COLUMN_NAME=c.COLUMN_NAME `
-              + `LEFT JOIN ${db}sys.extended_properties ep `
-              +   `ON ep.major_id=OBJECT_ID(N'${esc(tableRef)}') AND ep.minor_id=c.ORDINAL_POSITION AND ep.name='MS_Description' `
-              + `WHERE c.TABLE_SCHEMA=N'${esc(schemaName)}' AND c.TABLE_NAME=N'${esc(table)}' ORDER BY c.ORDINAL_POSITION`,
-          })
-          if (!alive) return
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            map[String(r[0] ?? '')] = {
-              type: String(r[1] ?? ''), key: String(r[2] ?? ''), comment: String(r[3] ?? ''),
-              nullable: String(r[4] ?? ''), def: r[5] ?? null, extra: '',
-            }
-          })
-          setColMeta(map)
-        } else if (connType === 'sqlite') {
-          // SQLite：PRAGMA table_info 返回 cid,name,type,notnull,dflt_value,pk
-          // 用列名定位避免版本差异导致索引偏移
-          type QR2 = { columns: string[]; rows: (string | null)[][] }
-          const res = await invoke<QR2>('execute_query', {
-            id: connectionId,
-            sql: `PRAGMA table_xinfo("${table.replace(/"/g, '""')}")`,
-          })
-          if (!alive) return
-          const ci = (col: string) => res.columns.indexOf(col)
-          const nameI = ci('name'), typeI = ci('type'), nnI = ci('notnull'), defI = ci('dflt_value'), pkI = ci('pk'), hiddenI = ci('hidden')
-          const map: typeof colMeta = {}
-          res.rows.forEach(r => {
-            const pkVal = pkI >= 0 ? r[pkI] : null
-            const isPk = pkVal !== null && pkVal !== '0'
-            map[String(nameI >= 0 ? r[nameI] : '') ?? ''] = {
-              type:     String(typeI >= 0 ? r[typeI] : ''),
-              key:      isPk ? 'PRI' : '',
-              comment:  '',
-              nullable: nnI >= 0 && r[nnI] === '1' ? 'NO' : 'YES',
-              def:      defI >= 0 ? r[defI] : null,
-              extra:    hiddenI >= 0 && r[hiddenI] !== '0' ? 'GENERATED' : '',
-            }
-          })
-          setColMeta(map)
-        }
+        const sql = tableStrategy.buildColumnMetaSql({ connType, schema, table, ssSchema })
+        if (!sql) return
+        const res = await invoke<TableBrowserMetaResult>('execute_query', { id: connectionId, sql })
+        if (!alive) return
+        setColMeta(tableStrategy.mapColumnMeta(res))
       } catch { /* 忽略 */ }
     })()
     return () => { alive = false }
@@ -949,46 +775,13 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     setDetailLoading(true); setDetailError('')
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      const esc = (s: string) => s.replace(/'/g, "''")
-      const isMy = isMysqlFamily(connType)
-      const isPg = ['postgres', 'kingBase', 'openGauss'].includes(connType)
-      const schemaOrDef = connType === 'sqlServer' ? (ssSchema || 'dbo') : schema || (connType === 'duckdb' ? 'main' : 'public')
-      const tableUp = table.toUpperCase(), schemaUp = schema.toUpperCase()
 
       if (tab === 'ddl') {
         const ddl = await invoke<string>('get_table_ddl', { id: connectionId, schema, table, ...(ssSchema ? { ssSchema } : {}) })
-        setDetailDdl(isMy ? normalizeMysqlDdlForDisplay(ddl) : ddl)
+        setDetailDdl(tableStrategy.normalizeDdl(ddl))
       } else if (tab === 'cols') {
-        let sql: string
-        if (isMy) {
-          sql = `SHOW FULL COLUMNS FROM ${tableRef}`
-        } else if (isPg) {
-          sql = `SELECT c.column_name, c.data_type, c.character_maximum_length, c.is_nullable, c.column_default, pgd.description `
-            + `FROM information_schema.columns c `
-            + `LEFT JOIN pg_catalog.pg_statio_all_tables st ON st.schemaname=c.table_schema AND st.relname=c.table_name `
-            + `LEFT JOIN pg_catalog.pg_description pgd ON pgd.objoid=st.relid AND pgd.objsubid=c.ordinal_position `
-            + `WHERE c.table_schema='${esc(schemaOrDef)}' AND c.table_name='${esc(table)}' ORDER BY c.ordinal_position`
-        } else if (isOracle(connType)) {
-          sql = `SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE, DATA_DEFAULT, COLUMN_ID `
-            + `FROM ALL_TAB_COLUMNS `
-            + `WHERE OWNER='${esc(schemaUp)}' AND TABLE_NAME='${esc(tableUp)}' ORDER BY COLUMN_ID`
-        } else if (connType === 'sqlite') {
-          sql = `PRAGMA table_info("${table.replace(/"/g, '""')}")`
-        } else if (connType === 'duckdb') {
-          const [catalogName, duckSchemaName] = schema.includes('\x1f') ? schema.split('\x1f', 2) : ['', schemaOrDef]
-          const catalogFilter = catalogName ? ` AND table_catalog='${esc(catalogName)}'` : ''
-          sql = `SELECT column_name, data_type, character_maximum_length, is_nullable, column_default, ordinal_position `
-            + `FROM information_schema.columns `
-            + `WHERE table_schema='${esc(duckSchemaName)}'${catalogFilter} AND table_name='${esc(table)}' ORDER BY ordinal_position`
-        } else if (connType === 'clickHouse') {
-          sql = `SELECT name, type, position, if(is_in_primary_key,'YES','NO') AS pk, default_kind, default_expression, comment `
-            + `FROM system.columns WHERE database='${esc(schema)}' AND table='${esc(table)}' ORDER BY position`
-        } else if (connType === 'sqlServer') {
-          const db = schema ? `${q(schema)}.` : ''
-          sql = `SELECT c.COLUMN_NAME, c.DATA_TYPE, c.CHARACTER_MAXIMUM_LENGTH, c.IS_NULLABLE, c.COLUMN_DEFAULT `
-            + `FROM ${db}INFORMATION_SCHEMA.COLUMNS c `
-            + `WHERE c.TABLE_SCHEMA=N'${esc(schemaOrDef)}' AND c.TABLE_NAME=N'${esc(table)}' ORDER BY c.ORDINAL_POSITION`
-        } else {
+        const sql = tableStrategy.buildDetailColumnsSql({ connType, schema, table, ssSchema })
+        if (!sql) {
           setDetailError('该数据库类型暂不支持查看字段属性'); return
         }
         const res = await invoke<QueryResult>('execute_query', { id: connectionId, sql })
@@ -997,8 +790,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
         setDetailColNames(cols.filter((_, i) => !skip.has(i)))
         setDetailColRows(rows.map(r => r.filter((_, i) => !skip.has(i))))
       } else {
-        // 索引 SQL 统一走共享方言层 buildIndexSql（与 SchemaBrowser 一致，避免各写一份）
-        const sql = buildIndexSql(connType, schema, table, ssSchema)
+        const sql = tableStrategy.buildDetailIndexesSql({ connType, schema, table, ssSchema })
         if (!sql) { setDetailError('该数据库类型暂不支持查看索引'); return }
         const res = await invoke<QueryResult>('execute_query', { id: connectionId, sql })
         setDetailIdxNames(res.columns ?? []); setDetailIdxRows(res.rows ?? [])
@@ -1030,14 +822,13 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   const zhCol = (n: string) => detailZh[n] ?? n
   async function runMaint(kind: 'OPTIMIZE' | 'ANALYZE' | 'CHECK') {
     setTblMenuOpen(false)
-    if (!supportsMyMaintenance(connType)) {
+    const sql = tableStrategy.buildMaintenanceSql(kind, tableRef)
+    if (!sql) {
       toast.error('该数据库类型不支持此维护操作')
       return
     }
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      // TiDB 检查表须用 ADMIN CHECK TABLE
-      const sql = kind === 'CHECK' ? `${checkTableSql(connType, tableRef)};` : `${kind} TABLE ${tableRef};`
       const res = await invoke<QueryResult>('execute_query', { id: connectionId, sql })
       const msg = res.rows.map(r => r[3]).filter(Boolean).join('；')
       toast.success(`${kind} TABLE 完成${msg ? `：${msg}` : ''}`)
@@ -1049,8 +840,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     setTruncBusy(true)
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      // SQLite 无 TRUNCATE，用 DELETE 清空；其余库用 TRUNCATE
-      const clearSql = isSqlite(connType) ? `DELETE FROM ${tableRef};` : `TRUNCATE TABLE ${tableRef};`
+      const clearSql = tableStrategy.buildClearTableSql(tableRef)
       await invoke('execute_query', { id: connectionId, sql: clearSql })
       setTruncOpen(false); setTruncInput('')
       setPage(0); fetchCount(); fetchData()
@@ -1075,11 +865,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   function openQueryTab() {
     const tabId = openQueryTabAction(connectionId)
     if (schema) setPendingSchema(tabId, schema)
-    const selectSql = isOracle(connType)
-      ? `SELECT * FROM ${tableRef} FETCH FIRST 100 ROWS ONLY;`
-      : connType === 'sqlServer'
-        ? `SELECT TOP 100 * FROM ${tableRef};`
-        : `SELECT * FROM ${tableRef} LIMIT 100;`
+    const selectSql = tableStrategy.buildOpenQuerySql(tableRef)
     setPendingFill(tabId, selectSql)
   }
 
@@ -1453,10 +1239,10 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                   <button onClick={() => { copyText(table); toast.success('已复制表名'); setTblMenuOpen(false) }}>
                     <span className="btn-label"><Copy size={12} />复制表名</span>
                   </button>
-                  {isMysqlFamily(connType) && (
+                  {tableStrategy.maintenanceSupported && (
                     <>
                       <div className="tb-row-ctx__sep" />
-                      {supportsOptimizeTable(connType) && <button onClick={() => runMaint('OPTIMIZE')}><span className="btn-label"><Wand2 size={12} />优化表</span></button>}
+                      {tableStrategy.optimizeSupported && <button onClick={() => runMaint('OPTIMIZE')}><span className="btn-label"><Wand2 size={12} />优化表</span></button>}
                       <button onClick={() => runMaint('ANALYZE')}><span className="btn-label"><Gauge size={12} />分析表</span></button>
                       <button onClick={() => runMaint('CHECK')}><span className="btn-label"><ShieldCheck size={12} />检查表</span></button>
                     </>
@@ -1832,17 +1618,9 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
             {/* 当前查询 SQL（悬停看完整语句） */}
             {(() => {
               const w = buildWhereClause(), o = buildOrderClause(), off = page * pageSize
-              const fullOrder = o || (connType === 'sqlServer' ? 'ORDER BY (SELECT NULL)' : '')
-              const full = isOracle(connType)
-                ? `SELECT * FROM ${tableRef} ${w} ${o} OFFSET ${off} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
-                : connType === 'sqlServer'
-                  ? `SELECT * FROM ${tableRef} ${w} ${fullOrder} OFFSET ${off} ROWS FETCH NEXT ${pageSize} ROWS ONLY`
-                  : `SELECT * FROM ${tableRef} ${w} ${o} LIMIT ${pageSize} OFFSET ${off}`
-              const preview = isOracle(connType)
-                ? `SELECT * FROM ${tableRef} ${w} ${o} FETCH FIRST ${pageSize} ROWS ONLY`
-                : connType === 'sqlServer'
-                  ? `SELECT TOP ${pageSize} * FROM ${tableRef} ${w} ${o}`
-                  : `SELECT * FROM ${tableRef} ${w} ${o} LIMIT ${pageSize}`
+              const args = { tableRef, where: w, order: o, offset: off, pageSize }
+              const full = tableStrategy.buildPageSql(args)
+              const preview = tableStrategy.buildPreviewSql(args)
               return (
                 <span className="tb-footer__sql" data-tip={full.replace(/\s+/g, ' ')}>
                   {preview.replace(/\s+/g, ' ')}

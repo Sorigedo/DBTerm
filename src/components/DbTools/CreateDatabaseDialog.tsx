@@ -4,8 +4,8 @@ import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { toast } from '../../stores/toastStore'
 import SearchableSelect from './SearchableSelect'
-import { isMysqlFamily } from '../../utils/sqlDialect'
 import type { ConnType } from '../../types'
+import { selectSchemaTreeStrategy } from '../AssetPanel/schemaTreeStrategy'
 
 interface Props {
   connectionId: string
@@ -27,7 +27,8 @@ export default function CreateDatabaseDialog({ connectionId, connType, onClose, 
   const [collations, setCollations] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  const isMy = isMysqlFamily(connType)
+  const schemaTreeStrategy = selectSchemaTreeStrategy(connType)
+  const isMy = schemaTreeStrategy.supportsCollationQuery
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose() }
@@ -37,7 +38,8 @@ export default function CreateDatabaseDialog({ connectionId, connType, onClose, 
 
   // SHOW COLLATION 为 MySQL 系专属，非 MySQL 跳过
   useEffect(() => {
-    if (!isMy) return
+    const sql = schemaTreeStrategy.showCollationQuery(charset)
+    if (sql === null) return
     let cancelled = false
     ;(async () => {
       try {
@@ -45,7 +47,7 @@ export default function CreateDatabaseDialog({ connectionId, connType, onClose, 
         type Rows = { rows: (string | null)[][] }
         const res = await invoke<Rows>('execute_query', {
           id: connectionId,
-          sql: `SHOW COLLATION WHERE Charset = '${charset.replace(/'/g, "''")}'`,
+          sql,
         })
         if (cancelled) return
         const list = res.rows.map(r => String(r[0] ?? '')).filter(Boolean).sort()
@@ -55,7 +57,7 @@ export default function CreateDatabaseDialog({ connectionId, connType, onClose, 
       } catch { if (!cancelled) { setCollations([]); setCollation('') } }
     })()
     return () => { cancelled = true }
-  }, [connectionId, charset, isMy])
+  }, [connectionId, charset, connType])
 
   const create = async () => {
     const dbName = name.trim()

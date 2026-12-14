@@ -1,6 +1,7 @@
 ﻿import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Lock, RefreshCw, AlertTriangle, Zap, Info } from 'lucide-react'
+import { selectLockAnalysisStrategy } from './lockAnalysisStrategy'
 
 interface Props {
   connectionId: string
@@ -38,16 +39,15 @@ export default function LockAnalysisPanel({ connectionId, connType, onClose }: P
   const [metaLocks, setMetaLocks] = useState<MetaLockRow[]>([])
   const [metaLockErr, setMetaLockErr] = useState<'plugin_missing' | 'error' | null>(null)
 
-  const isPg = ['postgres', 'kingBase', 'openGauss'].includes(connType)
-  const isMaria = connType === 'mariadb'
+  const strategy = selectLockAnalysisStrategy(connType)
 
   const loadMetaLocks = async () => {
-    if (!isMaria) return
+    if (!strategy.metadataLock) return
     try {
       const { invoke } = await import('@tauri-apps/api/core')
       const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
         id: connectionId,
-        sql: `SELECT THREAD_ID, OBJECT_TYPE, OBJECT_SCHEMA, OBJECT_NAME, LOCK_TYPE, LOCK_DURATION FROM information_schema.METADATA_LOCK_INFO LIMIT 50`,
+        sql: strategy.metadataLock.sql,
       })
       setMetaLocks(res.rows.map(r => ({
         threadId:     String(r[0] ?? ''),
@@ -69,39 +69,8 @@ export default function LockAnalysisPanel({ connectionId, connType, onClose }: P
     setError('')
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      // PG5.3: 使用 pg_blocking_pids()（PG9.6+），比 pg_locks join 更准确
-      const sql = isPg
-        ? `SELECT \
-             a.pid AS waiting_pid, \
-             a.query AS waiting_sql, \
-             COALESCE(EXTRACT(EPOCH FROM (NOW() - a.query_start))::int, 0) AS waiting_secs, \
-             unnest(pg_blocking_pids(a.pid)) AS blocking_pid, \
-             b.query AS blocking_sql, \
-             COALESCE(EXTRACT(EPOCH FROM (NOW() - b.query_start))::int, 0) AS blocking_secs, \
-             COALESCE(l.locktype, 'unknown') AS lock_type, \
-             COALESCE(l.relation::regclass::text, '—') AS lock_table \
-           FROM pg_stat_activity a \
-           LEFT JOIN pg_stat_activity b ON b.pid = ANY(pg_blocking_pids(a.pid)) \
-           LEFT JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted \
-           WHERE cardinality(pg_blocking_pids(a.pid)) > 0 \
-             AND a.pid <> pg_backend_pid() \
-           LIMIT 50`
-        : `SELECT \
-             r.trx_mysql_thread_id AS waiting_pid, \
-             r.trx_query AS waiting_sql, \
-             TIMESTAMPDIFF(SECOND, r.trx_wait_started, NOW()) AS waiting_secs, \
-             b.trx_mysql_thread_id AS blocking_pid, \
-             b.trx_query AS blocking_sql, \
-             TIMESTAMPDIFF(SECOND, b.trx_started, NOW()) AS blocking_secs, \
-             lw.lock_type AS lock_type, \
-             lw.lock_table AS lock_table \
-           FROM information_schema.INNODB_TRX r \
-           JOIN information_schema.INNODB_LOCK_WAITS lw ON lw.requesting_trx_id = r.trx_id \
-           JOIN information_schema.INNODB_LOCKS lw2 ON lw2.lock_id = lw.blocking_lock_id \
-           JOIN information_schema.INNODB_TRX b ON b.trx_id = lw.blocking_trx_id \
-           LIMIT 50`
       const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
-        id: connectionId, sql,
+        id: connectionId, sql: strategy.primarySql,
       })
       const rows: LockRow[] = res.rows.map(r => ({
         waitingPid:   Number(r[0]) || 0,
@@ -156,7 +125,7 @@ export default function LockAnalysisPanel({ connectionId, connType, onClose }: P
           <Lock size={15} color="var(--accent)" />
           <span style={{ fontWeight: 600, color: 'var(--text-bright)', fontSize: 14 }}>锁与阻塞分析</span>
           <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 2 }}>
-            {isPg ? '来源: pg_locks + pg_stat_activity' : isMaria ? '来源: INNODB_TRX + METADATA_LOCK_INFO' : '来源: INNODB_TRX / INNODB_LOCK_WAITS'}
+            {strategy.sourceLabel}
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
             <button onClick={() => { load(); loadMetaLocks() }} style={{ color: 'var(--text-muted)', lineHeight: 0, padding: 4 }}><RefreshCw size={14} /></button>
@@ -233,14 +202,14 @@ export default function LockAnalysisPanel({ connectionId, connType, onClose }: P
             </div>
           )}
         {/* MariaDB 元数据锁（metadata_lock_info 插件） */}
-        {isMaria && (
+        {strategy.metadataLock && (
           <div style={{ borderTop: '1px solid var(--border)', flexShrink: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 16px', background: 'var(--surface-2)' }}>
               <Info size={12} color="var(--accent)" />
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-bright)' }}>元数据锁（MDL）</span>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-bright)' }}>{strategy.metadataLock.title}</span>
               {metaLockErr === 'plugin_missing' && (
                 <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 4 }}>
-                  {'插件未启用 — 执行 INSTALL SONAME \'metadata_lock_info\' 后刷新'}
+                  {strategy.metadataLock.pluginMissing}
                 </span>
               )}
               {metaLockErr === 'error' && (

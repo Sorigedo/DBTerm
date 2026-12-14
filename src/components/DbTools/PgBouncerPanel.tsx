@@ -3,8 +3,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, AlertTriangle, Zap } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
@@ -67,7 +70,8 @@ interface ConfigRow {
   changeable: string
 }
 
-export default function PgBouncerPanel({ connectionId, onClose, embedded }: Props) {
+export default function PgBouncerPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [tab, setTab] = useState<Tab>('pools')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -95,7 +99,7 @@ export default function PgBouncerPanel({ connectionId, onClose, embedded }: Prop
 
   const detectBouncer = async (): Promise<boolean> => {
     try {
-      await q('SHOW POOLS')
+      await q(strategy.panels.bouncer.commands.pools)
       return true
     } catch {
       return false
@@ -105,101 +109,43 @@ export default function PgBouncerPanel({ connectionId, onClose, embedded }: Prop
   const loadPools = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q('SHOW POOLS')
-      setPools(res.rows.map(r => ({
-        database:   String(r[0] ?? ''),
-        user:       String(r[1] ?? ''),
-        clActive:   Number(r[2] ?? 0),
-        clWaiting:  Number(r[3] ?? 0),
-        svActive:   Number(r[4] ?? 0),
-        svIdle:     Number(r[5] ?? 0),
-        svUsed:     Number(r[6] ?? 0),
-        svTested:   Number(r[7] ?? 0),
-        svLogin:    Number(r[8] ?? 0),
-        maxwait:    Number(r[9] ?? 0),
-        poolMode:   String(r[10] ?? ''),
-      })))
-      if (res.rows.length > 0) setPoolMode(String(res.rows[0]?.[10] ?? ''))
+      const res = await q(strategy.panels.bouncer.commands.pools)
+      setPools(strategy.panels.bouncer.mapPools(res.rows))
+      if (res.rows.length > 0) setPoolMode(strategy.panels.bouncer.mapPoolMode(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadClients = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q('SHOW CLIENTS')
-      setClients(res.rows.map(r => ({
-        type:      String(r[0] ?? ''),
-        user:      String(r[1] ?? ''),
-        database:  String(r[2] ?? ''),
-        state:     String(r[3] ?? ''),
-        addr:      String(r[4] ?? ''),
-        port:      String(r[5] ?? ''),
-        localAddr: String(r[6] ?? ''),
-        localPort: String(r[7] ?? ''),
-        waitTime:  Number(r[8] ?? 0),
-        age:       Number(r[9] ?? 0),
-      })))
+      const res = await q(strategy.panels.bouncer.commands.clients)
+      setClients(strategy.panels.bouncer.mapClients(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadServers = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q('SHOW SERVERS')
-      setServers(res.rows.map(r => ({
-        type:      String(r[0] ?? ''),
-        user:      String(r[1] ?? ''),
-        database:  String(r[2] ?? ''),
-        state:     String(r[3] ?? ''),
-        addr:      String(r[4] ?? ''),
-        port:      String(r[5] ?? ''),
-        localAddr: String(r[6] ?? ''),
-        localPort: String(r[7] ?? ''),
-        linkPtr:   String(r[8] ?? ''),
-        age:       Number(r[9] ?? 0),
-      })))
+      const res = await q(strategy.panels.bouncer.commands.servers)
+      setServers(strategy.panels.bouncer.mapServers(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadStats = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q('SHOW STATS')
+      const res = await q(strategy.panels.bouncer.commands.stats)
       // SHOW STATS 列名/列序随 PgBouncer 版本变化（老版 total_requests/avg_req，
       // 新版 total_query_count/avg_query_count + total_xact_count 等），按列名取值更稳。
-      const idx = (...names: string[]) => {
-        for (const n of names) {
-          const i = res.columns.findIndex(c => c.toLowerCase() === n)
-          if (i >= 0) return i
-        }
-        return -1
-      }
-      const at = (r: (string | null)[], i: number) => i >= 0 ? Number(r[i] ?? 0) : 0
-      const iReq  = idx('total_query_count', 'total_requests')
-      const iRecv = idx('total_received')
-      const iSent = idx('total_sent')
-      const iQt   = idx('total_query_time')
-      const iAvg  = idx('avg_query_time', 'avg_req')
-      setStats(res.rows.map(r => ({
-        database:       String(r[0] ?? ''),
-        totalRequests:  at(r, iReq),
-        totalReceived:  at(r, iRecv),
-        totalSent:      at(r, iSent),
-        totalQueryTime: at(r, iQt),
-        avgReqTime:     at(r, iAvg),
-      })))
+      setStats(strategy.panels.bouncer.mapStats(res.columns, res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadConfig = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q('SHOW CONFIG')
-      setConfigs(res.rows.map(r => ({
-        key:        String(r[0] ?? ''),
-        value:      String(r[1] ?? ''),
-        changeable: String(r[2] ?? ''),
-      })))
+      const res = await q(strategy.panels.bouncer.commands.config)
+      setConfigs(strategy.panels.bouncer.mapConfig(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
@@ -255,7 +201,7 @@ export default function PgBouncerPanel({ connectionId, onClose, embedded }: Prop
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.5 }}>
               常用 PgBouncer 管理命令：<br />
-              <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '2px 6px', display: 'inline-block', marginTop: 4 }}>SHOW POOLS; SHOW CLIENTS; SHOW SERVERS; SHOW STATS; SHOW CONFIG;</code>
+              <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '2px 6px', display: 'inline-block', marginTop: 4 }}>{Object.values(strategy.panels.bouncer.commands).map(command => `${command};`).join(' ')}</code>
             </div>
           </div>
         ) : (

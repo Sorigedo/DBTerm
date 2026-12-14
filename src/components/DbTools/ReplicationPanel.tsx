@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, CheckCircle, AlertTriangle, XCircle, Activity } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
+import { selectReplicationPanelStrategy, type MariaGtid, type MariaSlaveChannel } from './replicationPanelStrategy'
 
 interface ReplicationStatus {
   isReplica: boolean
@@ -25,24 +26,6 @@ interface Props {
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
 
-interface MariaGtid {
-  slavePos:   string
-  binlogPos:  string
-  currentPos: string
-}
-
-interface MariaSlaveChannel {
-  connectionName: string
-  masterHost:     string
-  masterPort:     string
-  ioRunning:      string
-  sqlRunning:     string
-  lagSecs:        number | null
-  masterLogFile:  string
-  readMasterLogPos: string
-  lastError:      string
-}
-
 export default function ReplicationPanel({ connectionId, connType, onClose, embedded }: Props) {
   const [status, setStatus] = useState<ReplicationStatus | null>(null)
   const [loading, setLoading] = useState(false)
@@ -51,54 +34,32 @@ export default function ReplicationPanel({ connectionId, connType, onClose, embe
   const [mariaGtid, setMariaGtid] = useState<MariaGtid | null>(null)
   const [mariaChannels, setMariaChannels] = useState<MariaSlaveChannel[]>([])
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const isMaria = connType === 'mariadb'
+  const strategy = selectReplicationPanelStrategy(connType)
+  const isMaria = strategy.isMaria
 
   const loadMariaGtid = async () => {
-    if (!isMaria) return
+    if (!strategy.gtidSql) return
     try {
       const { invoke: inv } = await import('@tauri-apps/api/core')
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await inv<R>('execute_query', {
         id: connectionId,
-        sql: "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('gtid_slave_pos','gtid_binlog_pos','gtid_current_pos')",
+        sql: strategy.gtidSql,
       })
-      const m: Record<string, string> = {}
-      for (const row of res.rows) m[String(row[0] ?? '')] = String(row[1] ?? '')
-      setMariaGtid({
-        slavePos:   m['gtid_slave_pos']   ?? '',
-        binlogPos:  m['gtid_binlog_pos']  ?? '',
-        currentPos: m['gtid_current_pos'] ?? '',
-      })
+      setMariaGtid(strategy.mapGtid(res.rows))
     } catch { /* 非复制节点可能无此变量 */ }
   }
 
   const loadMariaChannels = async () => {
-    if (!isMaria) return
+    if (!strategy.channelsSql) return
     try {
       const { invoke: inv } = await import('@tauri-apps/api/core')
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await inv<R>('execute_query', {
         id: connectionId,
-        sql: 'SHOW ALL SLAVES STATUS',
+        sql: strategy.channelsSql,
       })
-      // 列名索引映射
-      const cols = res.columns.map(c => c.toUpperCase())
-      const idx = (name: string) => cols.indexOf(name)
-      const channels: MariaSlaveChannel[] = res.rows.map(r => {
-        const lag = r[idx('SECONDS_BEHIND_MASTER')]
-        return {
-          connectionName:   String(r[idx('CONNECTION_NAME')] ?? ''),
-          masterHost:       String(r[idx('MASTER_HOST')] ?? ''),
-          masterPort:       String(r[idx('MASTER_PORT')] ?? ''),
-          ioRunning:        String(r[idx('SLAVE_IO_RUNNING')] ?? ''),
-          sqlRunning:       String(r[idx('SLAVE_SQL_RUNNING')] ?? ''),
-          lagSecs:          lag !== null && lag !== undefined ? Number(lag) : null,
-          masterLogFile:    String(r[idx('MASTER_LOG_FILE')] ?? ''),
-          readMasterLogPos: String(r[idx('READ_MASTER_LOG_POS')] ?? ''),
-          lastError:        String(r[idx('LAST_ERROR')] ?? ''),
-        }
-      })
-      setMariaChannels(channels)
+      setMariaChannels(strategy.mapChannels(res.columns, res.rows))
     } catch { /* 单源复制或非复制节点，忽略 */ }
   }
 

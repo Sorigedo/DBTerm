@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, GitBranch, AlertTriangle, Trash2, CheckCircle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
@@ -63,7 +66,8 @@ interface WalInfo {
   value: string
 }
 
-export default function PgReplicationPanel({ connectionId, onClose, embedded }: Props) {
+export default function PgReplicationPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [tab, setTab] = useState<Tab>('physical')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -90,8 +94,8 @@ export default function PgReplicationPanel({ connectionId, onClose, embedded }: 
 
   const checkRole = async () => {
     try {
-      const res = await q('SELECT pg_is_in_recovery()')
-      setIsPrimary(res.rows[0]?.[0] === 'false' || res.rows[0]?.[0] === '0')
+      const res = await q(strategy.panels.replication.query('role'))
+      setIsPrimary(strategy.panels.replication.mapPrimary(res.rows[0]?.[0]))
     } catch { setIsPrimary(null) }
   }
 
@@ -99,93 +103,27 @@ export default function PgReplicationPanel({ connectionId, onClose, embedded }: 
     setLoading(true); setError('')
     try {
       await checkRole()
-      const res = await q(`SELECT pid, application_name,
-          client_addr::text,
-          state, sent_lsn::text, write_lsn::text, flush_lsn::text, replay_lsn::text,
-          COALESCE(EXTRACT(milliseconds FROM write_lag), 0)::bigint,
-          COALESCE(EXTRACT(milliseconds FROM flush_lag), 0)::bigint,
-          COALESCE(EXTRACT(milliseconds FROM replay_lag), 0)::bigint,
-          sync_state
-        FROM pg_stat_replication
-        ORDER BY application_name`)
-      setReplicas(res.rows.map(r => ({
-        pid:          Number(r[0] ?? 0),
-        appName:      String(r[1] ?? ''),
-        clientAddr:   String(r[2] ?? ''),
-        state:        String(r[3] ?? ''),
-        sentLsn:      String(r[4] ?? ''),
-        writeLsn:     String(r[5] ?? ''),
-        flushLsn:     String(r[6] ?? ''),
-        replayLsn:    String(r[7] ?? ''),
-        writeLagMs:   Number(r[8] ?? 0),
-        flushLagMs:   Number(r[9] ?? 0),
-        replayLagMs:  Number(r[10] ?? 0),
-        syncState:    String(r[11] ?? ''),
-      })))
+      const res = await q(strategy.panels.replication.query('physical'))
+      setReplicas(strategy.panels.replication.mapPhysical(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadSlots = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT slot_name, plugin, slot_type,
-          database, active, restart_lsn::text,
-          COALESCE(confirmed_flush_lsn::text, ''),
-          COALESCE(wal_status, 'unknown'),
-          COALESCE(safe_wal_size::bigint / 1024 / 1024, NULL)::bigint
-        FROM pg_replication_slots
-        ORDER BY active DESC, slot_name`)
-      setSlots(res.rows.map(r => ({
-        slotName:          String(r[0] ?? ''),
-        plugin:            String(r[1] ?? ''),
-        slotType:          String(r[2] ?? ''),
-        database:          r[3] ? String(r[3]) : null,
-        active:            r[4] === 'true' || r[4] === '1' || r[4] === 't',
-        restartLsn:        String(r[5] ?? ''),
-        confirmedFlushLsn: String(r[6] ?? ''),
-        walStatus:         String(r[7] ?? 'unknown'),
-        safeWalSizeMb:     r[8] !== null ? Number(r[8]) : null,
-      })))
+      const res = await q(strategy.panels.replication.query('slots'))
+      setSlots(strategy.panels.replication.mapSlots(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadLogical = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT s.subname,
-          s.subconninfo,
-          COALESCE(s.subslotname, ''),
-          array_to_string(s.subpublications, ', '),
-          s.subenabled,
-          COALESCE(ss.worker_count, 0)::bigint,
-          COALESCE(ss.received_lsn::text, ''),
-          COALESCE(ss.latest_end_lsn::text, ''),
-          COALESCE(ss.latest_end_time::text, '')
-        FROM pg_subscription s
-        LEFT JOIN (
-          SELECT subid,
-            count(*) AS worker_count,
-            max(received_lsn) AS received_lsn,
-            max(latest_end_lsn) AS latest_end_lsn,
-            max(latest_end_time) AS latest_end_time
-          FROM pg_stat_subscription
-          GROUP BY subid
-        ) ss ON ss.subid = s.oid
-        ORDER BY s.subname`)
-      setSubs(res.rows.map(r => ({
-        subname:       String(r[0] ?? ''),
-        connectionInfo: String(r[1] ?? ''),
-        slotName:      String(r[2] ?? ''),
-        publications:  String(r[3] ?? ''),
-        enabled:       r[4] === 'true' || r[4] === '1' || r[4] === 't',
-        workerCount:   Number(r[5] ?? 0),
-        receivedLsn:   String(r[6] ?? ''),
-        latestEndLsn:  String(r[7] ?? ''),
-        latestEndTime: String(r[8] ?? ''),
-      })))
+      const res = await q(strategy.panels.replication.query('logical'))
+      setSubs(strategy.panels.replication.mapSubscriptions(res.rows))
     } catch (e) {
       const msg = String(e)
-      if (msg.includes("doesn't exist") || msg.includes('does not exist')) {
+      if (strategy.panels.replication.mapSubscriptionsError(e) === 'ignore') {
         setSubs([])
       } else {
         setError(msg)
@@ -196,29 +134,15 @@ export default function PgReplicationPanel({ connectionId, onClose, embedded }: 
   const loadWal = async () => {
     setLoading(true); setError('')
     try {
-      const currentLsn = isPrimary ? 'pg_current_wal_lsn()' : 'pg_last_wal_receive_lsn()'
-      const res = await q(`SELECT 'current_wal_lsn', ${currentLsn}::text
-        UNION ALL SELECT 'wal_segment_size', (pg_walfile_name_offset(${currentLsn})).offset::text
-        UNION ALL SELECT 'archiver_archived_count', archived_count::text
-        FROM pg_stat_archiver
-        UNION ALL SELECT 'archiver_failed_count', failed_count::text
-        FROM pg_stat_archiver
-        UNION ALL SELECT 'last_archived_wal', last_archived_wal::text
-        FROM pg_stat_archiver
-        UNION ALL SELECT 'last_failed_wal', COALESCE(last_failed_wal, '—')::text
-        FROM pg_stat_archiver
-        UNION ALL SELECT 'checkpoint_write_time', ROUND(checkpoint_write_time / 1000.0, 1)::text || 's'
-        FROM pg_stat_bgwriter
-        UNION ALL SELECT 'buffers_checkpoint', buffers_checkpoint::text
-        FROM pg_stat_bgwriter`)
-      setWalInfo(res.rows.map(r => ({ name: String(r[0] ?? ''), value: String(r[1] ?? '') })))
+      const res = await q(strategy.panels.replication.walQuery(isPrimary))
+      setWalInfo(strategy.panels.replication.mapWal(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const dropSlot = async (name: string) => {
     if (!window.confirm(`确认删除复制槽 "${name}"？\n\n⚠ 此操作不可逆。如有订阅依赖此槽，删除后订阅将无法恢复。`)) return
     try {
-      await q(`SELECT pg_drop_replication_slot('${name}')`)
+      await q(strategy.panels.replication.dropSlot(name))
       await loadSlots()
     } catch (e) { setError(String(e)) }
   }
@@ -226,23 +150,12 @@ export default function PgReplicationPanel({ connectionId, onClose, embedded }: 
   const loadSync = async () => {
     setLoading(true); setError('')
     try {
-      const settingsRes = await q(`SELECT name, setting FROM pg_settings
-        WHERE name IN ('synchronous_standby_names', 'synchronous_commit')
-        ORDER BY name`)
-      const settingsMap: Record<string, string> = {}
-      settingsRes.rows.forEach(r => { settingsMap[String(r[0] ?? '')] = String(r[1] ?? '') })
-      const syncStandbyNames = settingsMap['synchronous_standby_names'] ?? ''
-      const syncCommit = settingsMap['synchronous_commit'] ?? ''
+      const settingsRes = await q(strategy.panels.replication.query('syncSettings'))
+      const settings = strategy.panels.replication.mapSyncSettings(settingsRes.rows)
 
-      const repRes = await q(`SELECT application_name, sync_state FROM pg_stat_replication ORDER BY application_name`)
-      const connectedApps = repRes.rows.map(r => String(r[0] ?? ''))
-      const syncReplicas = repRes.rows.filter(r => r[1] === 'sync').map(r => String(r[0] ?? ''))
-
-      // Parse configured names: strip FIRST N / ANY N / QUORUM N prefixes and parens
-      const rawList = syncStandbyNames.replace(/^(FIRST|ANY|QUORUM)\s+\d+\s*\(/, '').replace(/\)$/, '').trim()
-      const configuredNames = rawList ? rawList.split(',').map(s => s.trim()).filter(Boolean) : []
-
-      setSyncInfo({ syncStandbyNames, syncCommit, configuredNames, connectedApps, syncReplicas })
+      const repRes = await q(strategy.panels.replication.query('syncReplicas'))
+      const replicas = strategy.panels.replication.mapSyncReplicas(repRes.rows)
+      setSyncInfo({ ...settings, ...replicas })
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 

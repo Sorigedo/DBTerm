@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Shield, AlertTriangle, Eye, Settings } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectKbAuditPanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -26,19 +29,8 @@ interface AuditLog {
   auditType: string
 }
 
-const AUDIT_KEYS = [
-  { key: 'pgaudit.log', desc: '记录的语句类型（read/write/function/role/ddl/misc/all）' },
-  { key: 'pgaudit.log_catalog', desc: '是否记录系统表访问' },
-  { key: 'pgaudit.log_client', desc: '是否同时输出到客户端' },
-  { key: 'pgaudit.log_level', desc: '日志级别（log/warning/notice）' },
-  { key: 'pgaudit.log_parameter', desc: '是否记录绑定参数' },
-  { key: 'pgaudit.log_relation', desc: '是否为 SELECT/DML 每个对象单独输出' },
-  { key: 'pgaudit.log_rows', desc: '是否记录影响行数' },
-  { key: 'pgaudit.log_statement_once', desc: '子语句是否只输出一次主语句' },
-  { key: 'pgaudit.role', desc: '用于对象级审计的主角色' },
-]
-
-export default function KbAuditPanel({ connectionId, onClose, embedded }: Props) {
+export default function KbAuditPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectKbAuditPanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'config' | 'logs' | 'guide'>('config')
@@ -63,14 +55,15 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
   const loadConfig = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持金仓审计面板')
       // 检测 pgaudit 扩展（金仓内置）
-      const extRes = await q(`SELECT installed_version FROM pg_available_extensions WHERE name = 'pgaudit'`)
+      const extRes = await q(strategy.extensionSql)
       const installed = (extRes.rows[0]?.[0] ?? null) !== null
 
       // 检测是否在 shared_preload_libraries 中
       let inPreload = false
       try {
-        const preRes = await q(`SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries'`)
+        const preRes = await q(strategy.preloadSql)
         inPreload = (preRes.rows[0]?.[0] ?? '').includes('pgaudit')
       } catch { /* ignore */ }
 
@@ -78,9 +71,9 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
 
       // 读取 pgaudit 相关 GUC
       const configs: AuditConfig[] = []
-      for (const item of AUDIT_KEYS) {
+      for (const item of strategy.auditKeys) {
         try {
-          const res2 = await q(`SELECT setting FROM pg_settings WHERE name = '${item.key}'`)
+          const res2 = await q(strategy.configSql(item.key))
           const val = String(res2.rows[0]?.[0] ?? '（未配置）')
           configs.push({ key: item.key, value: val, desc: item.desc })
         } catch {
@@ -94,36 +87,17 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
   const loadLogs = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持金仓审计面板')
       // 尝试通过 pg_read_file 读取最近审计日志（需要超级用户权限）
       // 金仓通常将 pgaudit 日志写入 PostgreSQL 日志，通过 log_destination 配置
       // 尝试查询 pgaudit 日志视图（如有）
       try {
-        const res = await q(`SELECT
-            log_time::text,
-            user_name,
-            database_name,
-            command_tag,
-            object_type,
-            object_name,
-            LEFT(statement, 120) AS statement,
-            audit_type
-          FROM pgaudit.log_view
-          ORDER BY log_time DESC
-          LIMIT 100`)
-        setAuditLogs(res.rows.map(r => ({
-          logTime:    String(r[0] ?? ''),
-          userName:   String(r[1] ?? ''),
-          dbName:     String(r[2] ?? ''),
-          commandTag: String(r[3] ?? ''),
-          objectType: String(r[4] ?? ''),
-          objectName: String(r[5] ?? ''),
-          statement:  String(r[6] ?? ''),
-          auditType:  String(r[7] ?? ''),
-        })))
+        const res = await q(strategy.logsSql)
+        setAuditLogs(strategy.mapLogs(res.rows))
       } catch {
         // 无审计视图，给出提示
         setAuditLogs([])
-        setError('该实例未提供 pgaudit.log_view 视图。审计日志通常写入 PostgreSQL 日志文件，请联系 DBA 查看服务器日志。')
+        setError(strategy.missingLogViewMessage)
       }
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
@@ -144,6 +118,10 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
         l.statement.includes(logFilter)
       )
     : auditLogs
+
+  if (!strategy) {
+    return <div style={{ padding: 24, color: 'var(--text-muted)', fontSize: 12 }}>当前连接类型不支持金仓审计面板</div>
+  }
 
   const inner = (
     <>
@@ -225,7 +203,7 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
 
                 <div style={{ padding: '10px 14px', background: 'rgba(59,130,246,0.06)', border: '1px solid rgba(59,130,246,0.15)', borderRadius: 8, fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.7 }}>
                   <b>注意：</b>修改 pgaudit 配置需要超级用户权限（ALTER SYSTEM 或直接编辑 postgresql.conf），属于高风险操作。
-                  请通过 SQL 编辑器执行变更并<b>强制确认</b>，变更后需要 reload（<code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '0 4px' }}>SELECT pg_reload_conf();</code>）或重启。
+                  请通过 SQL 编辑器执行变更并<b>强制确认</b>，变更后需要 reload（<code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '0 4px' }}>{strategy.reloadSql}</code>）或重启。
                 </div>
               </div>
             )}
@@ -287,45 +265,7 @@ export default function KbAuditPanel({ connectionId, onClose, embedded }: Props)
                   以下为最小化启用步骤：
                 </div>
 
-                {[
-                  {
-                    title: '第一步：修改 postgresql.conf',
-                    code: `# postgresql.conf（需要超级用户或直接编辑文件）
-shared_preload_libraries = 'pgaudit'   # 加入已有列表，不要覆盖
-pgaudit.log = 'write, ddl'             # 建议先从 ddl/write 开始，all 日志量极大
-pgaudit.log_relation = on              # 记录每个对象
-pgaudit.log_parameter = off            # 正式环境谨慎，可能包含敏感参数`,
-                  },
-                  {
-                    title: '第二步：重启数据库并安装扩展',
-                    code: `-- 重启实例后：
-CREATE EXTENSION IF NOT EXISTS pgaudit;
-
--- 验证
-SELECT * FROM pg_available_extensions WHERE name = 'pgaudit';
-SHOW pgaudit.log;`,
-                  },
-                  {
-                    title: '第三步：配置三权分立角色（金仓推荐）',
-                    code: `-- 创建安全管理员和审计管理员
-CREATE ROLE security_admin LOGIN PASSWORD '***' CREATEROLE;
-CREATE ROLE audit_admin    LOGIN PASSWORD '***';
-
--- 将 pgaudit 角色分配给审计管理员（对象级审计）
-ALTER SYSTEM SET pgaudit.role = 'audit_admin';
-SELECT pg_reload_conf();
-
--- 审计管理员查询日志：通过日志文件或 pgaudit.log_view（如有）`,
-                  },
-                  {
-                    title: '查看审计日志',
-                    code: `-- 审计日志通常在 PostgreSQL 日志文件中（log_directory 配置路径）
--- 使用 pg_read_file 查看（需超级用户）：
-SELECT pg_read_file('log/postgresql.log', 0, 1000000);
-
--- 或配置 log_destination = 'csvlog' 后从 CSV 格式读取`,
-                  },
-                ].map(s => (
+                {strategy.guideSteps.map(s => (
                   <div key={s.title} style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
                     <div style={{ padding: '8px 14px', background: 'var(--surface-2)', fontWeight: 600, fontSize: 12, color: 'var(--text-bright)' }}>{s.title}</div>
                     <pre style={{ margin: 0, padding: '12px 14px', background: 'var(--bg)', fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--text)', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{s.code}</pre>

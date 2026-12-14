@@ -25,8 +25,7 @@ import DataDictPanel from '../DbTools/DataDictPanel'
 import SearchableSelect from '../DbTools/SearchableSelect'
 import type { ConnType } from '../../types'
 import {
-  qid, tableRef, dialectFamily, isMysqlFamily, sqlServerRename,
-  supportsShowStatements, supportsMyMaintenance, supportsOptimizeTable, checkTableSql, MIGRATABLE_DB_TYPES,
+  MIGRATABLE_DB_TYPES,
 } from '../../utils/sqlDialect'
 import { useAppStore } from '../../stores/appStore'
 import { copyText } from '../../utils/clipboard'
@@ -41,6 +40,7 @@ import { useSchemaVisibilityStore } from '../../stores/schemaVisibilityStore'
 import { useDbCapsStore } from '../../stores/dbCapsStore'
 import { useRedisStore } from '../../stores/redisStore'
 import { queueLocalTextExport } from '../../utils/exportTasks'
+import { selectSchemaTreeStrategy } from './schemaTreeStrategy'
 
 interface TableInfo   { name: string; isView: boolean }
 interface RoutineInfo { name: string; routineType: string }
@@ -224,6 +224,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
   const isDuck      = connType === 'duckdb'
   const isMaria     = connType === 'mariadb'
   const isSqlServer = connType === 'sqlServer'
+  const schemaTreeStrategy = selectSchemaTreeStrategy(connType)
   // 无「函数 / 存储过程」概念的库：ClickHouse（UDF 全局不按库列）、TiDB（不支持存过/函数）→ 隐藏这两个节点
   const hideRoutines = connType === 'clickHouse' || connType === 'tidb'
   // Redis / MongoDB：库节点不是 SQL 形态，不展开「表/视图/函数」，点击直接打开专属浏览器
@@ -322,7 +323,8 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
   // 新建数据库弹窗：charset 变化时拉取排序规则列表（SHOW COLLATION 仅 MySQL 系；其它库留空）
   useEffect(() => {
     if (!createDbOpen) return
-    if (!isMysqlFamily(connType)) { setCreateDbCollations([]); setCreateDbCollation(''); return }
+    const sql = schemaTreeStrategy.showCollationQuery(createDbCharset)
+    if (sql === null) { setCreateDbCollations([]); setCreateDbCollation(''); return }
     let cancelled = false
     ;(async () => {
       try {
@@ -330,7 +332,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
         type Rows = { rows: (string | null)[][] }
         const res = await invoke<Rows>('execute_query', {
           id: connectionId,
-          sql: `SHOW COLLATION WHERE Charset = '${createDbCharset.replace(/'/g, "''")}'`,
+          sql,
         })
         if (cancelled) return
         const list = res.rows.map(r => String(r[0] ?? '')).filter(Boolean).sort()
@@ -340,7 +342,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
       } catch { setCreateDbCollations([]); setCreateDbCollation('') }
     })()
     return () => { cancelled = true }
-  }, [connectionId, createDbOpen, createDbCharset])
+  }, [connectionId, connType, createDbOpen, createDbCharset])
 
   useEffect(() => {
     if (!catCtx) return
@@ -396,11 +398,6 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
     const tabId = openQueryTab(connectionId)
     if (schemaName) setPendingSchema(tabId, schemaName)
     setPendingFill(tabId, sql)
-  }
-
-  function queryPageObjectRef(name: string, ssSchema?: string) {
-    if (connType === 'sqlServer' && ssSchema) return `${qid(connType, ssSchema)}.${qid(connType, name)}`
-    return qid(connType, name)
   }
 
   // 打开一条保存的查询：新建查询页，回填 SQL 与所在 schema（不自动执行）
@@ -1491,13 +1488,10 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             <span className="ctx-item__shortcut">{ctxMenu.isView ? `${modLabel()}-双击` : '双击'}</span>
           </button>
           <button onMouseEnter={() => setSubOpen(null)} onClick={() => {
-            const ref = queryPageObjectRef(ctxMenu.table, ctxMenu.ssSchema)
-            openSchemaFill(connType === 'oracle'
-              ? `SELECT * FROM ${ref} FETCH FIRST 100 ROWS ONLY;`
-              : connType === 'sqlServer'
-                ? `SELECT TOP 100 * FROM ${ref};`
-                : `SELECT * FROM ${ref} LIMIT 100;`,
-              ctxMenu.schema)
+            openSchemaFill(
+              schemaTreeStrategy.tableQueryPreview(ctxMenu.table, ctxMenu.schema, ctxMenu.ssSchema),
+              ctxMenu.schema,
+            )
             closeMenu()
           }}>
             <Terminal size={12} strokeWidth={1.8} />查询此{ctxMenu.isView ? '视图' : '表'}
@@ -1558,7 +1552,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Pencil size={12} strokeWidth={1.8} />重命名…</span>
             {sc('dbObjRename') && <span className="ctx-item__shortcut">{sc('dbObjRename')}</span>}
           </button>
-          {!ctxMenu.isView && supportsMyMaintenance(connType) && (
+          {!ctxMenu.isView && schemaTreeStrategy.supportsTableMaintenance && (
             <>
               <div className="db-ctx-menu__sep" />
               {/* 维护 ▸ 子菜单（OPTIMIZE/ANALYZE/CHECK TABLE 仅 MySQL 系） */}
@@ -1596,10 +1590,10 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
           style={{ position: 'fixed', top: subOpen.top, left: subOpen.left }}
           onMouseEnter={keepSub} onMouseLeave={closeSub}>
           {subOpen.key === 'maint' && <>
-            {supportsOptimizeTable(connType) && (
+            {schemaTreeStrategy.supportsOptimizeTable && (
               <button onClick={() => {
                 openAction('优化表', `对表 ${ctxMenu.table} 执行 OPTIMIZE TABLE（重建表与索引，回收碎片空间）`,
-                  `OPTIMIZE TABLE ${tableRef(connType, ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)};`)
+                  schemaTreeStrategy.optimizeTableSql(ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)!)
                 closeMenu()
               }}>
                 <Wand2 size={12} strokeWidth={1.8} />优化表
@@ -1607,15 +1601,14 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             )}
             <button onClick={() => {
               openAction('分析表', `对表 ${ctxMenu.table} 执行 ANALYZE TABLE（重新统计索引分布，优化查询计划）`,
-                `ANALYZE TABLE ${tableRef(connType, ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)};`)
+                schemaTreeStrategy.analyzeTableSql(ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)!)
               closeMenu()
             }}>
               <Gauge size={12} strokeWidth={1.8} />分析表
             </button>
             <button onClick={() => {
-              const ref = tableRef(connType, ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)
               openAction('检查表', `对表 ${ctxMenu.table} 执行${connType === 'tidb' ? ' ADMIN CHECK TABLE' : ' CHECK TABLE'}（检查表与索引完整性）`,
-                `${checkTableSql(connType, ref)};`)
+                schemaTreeStrategy.checkTableSql(ctxMenu.schema, ctxMenu.table, ctxMenu.ssSchema)!)
               closeMenu()
             }}>
               <ShieldCheck size={12} strokeWidth={1.8} />检查表
@@ -1633,8 +1626,12 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Pencil size={12} strokeWidth={1.8} />编辑{routineCtx.kind === 'function' ? '函数' : '存储过程'}</span>
             <span className="ctx-item__shortcut">双击</span>
           </button>
-          {supportsShowStatements(connType) && (
-            <button onClick={() => { openSchemaFill(`SHOW CREATE ${routineCtx.kind === 'function' ? 'FUNCTION' : 'PROCEDURE'} ${qid(connType, routineCtx.name)};`, routineCtx.schema); setRoutineCtx(null) }}>
+          {schemaTreeStrategy.supportsRoutineDefinitionPreview && (
+            <button onClick={() => {
+              const sql = schemaTreeStrategy.routineDefinitionPreview(routineCtx.kind, routineCtx.name)
+              if (sql !== null) openSchemaFill(sql, routineCtx.schema)
+              setRoutineCtx(null)
+            }}>
               <Terminal size={12} strokeWidth={1.8} />在查询页查看定义
             </button>
           )}
@@ -1676,13 +1673,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
             </button>
           )}
           <button onClick={() => {
-            // MySQL 系用 USE 切库；PG 系用 SET search_path；SQLite/DuckDB 等无切库概念 → 仅带过 schema 上下文
-            const fam = dialectFamily(connType)
-            const useSql = fam === 'mysql'
-              ? `USE ${qid(connType, catCtx.schema)};`
-              : fam === 'postgres'
-                ? `SET search_path TO ${qid(connType, catCtx.schema)};`
-                : undefined
+            const useSql = schemaTreeStrategy.newQuerySessionSql(catCtx.schema)
             openSchemaQuery(useSql, catCtx.schema)
             setCatCtx(null)
           }}>
@@ -1799,7 +1790,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                   onKeyDown={e => { if (e.key === 'Enter' && createDbName.trim()) (document.getElementById('dbt-createdb-ok') as HTMLButtonElement)?.click() }} />
               </div>
               {/* 字符集 / 排序规则：仅 MySQL 系建库时可设置 */}
-              {isMysqlFamily(connType) && (<>
+              {schemaTreeStrategy.supportsCollationQuery && (<>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13, color: 'var(--text-muted)' }}>
                 字符集
                 <SearchableSelect value={createDbCharset} onChange={setCreateDbCharset}
@@ -1831,11 +1822,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                       const dbName = createDbName.trim()
                       try {
                         const { invoke } = await import('@tauri-apps/api/core')
-                        // MySQL 系：CREATE DATABASE … DEFAULT CHARACTER SET … COLLATE …
-                        // 其它（PG 等）：CREATE DATABASE "name"（不带 charset/collate 子句）
-                        const createSql = isMysqlFamily(connType)
-                          ? `CREATE DATABASE ${qid(connType, dbName)} DEFAULT CHARACTER SET ${createDbCharset}${createDbCollation ? ` COLLATE ${createDbCollation}` : ''}`
-                          : `CREATE DATABASE ${qid(connType, dbName)}`
+                        const createSql = schemaTreeStrategy.createDatabase(dbName, createDbCharset, createDbCollation)
                         await invoke('execute_query', { id: connectionId, sql: createSql })
                         setCreateDbOpen(false)
                         doLoadSchemas()
@@ -1884,14 +1871,12 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                       const oldName = renameTarget.table, newName = renameInput.trim()
                       try {
                         const { invoke } = await import('@tauri-apps/api/core')
-                        const fromRef = tableRef(connType, renameTarget.schema, renameTarget.table)
-                        const renameSql = isMysqlFamily(connType)
-                          ? `RENAME TABLE ${fromRef} TO ${tableRef(connType, renameTarget.schema, newName)}`
-                          : connType === 'oracle'
-                            ? `RENAME ${qid(connType, oldName)} TO ${qid(connType, newName)}`
-                            : connType === 'sqlServer'
-                              ? sqlServerRename(renameTarget.schema, oldName, newName, undefined, renameTarget.ssSchema)
-                              : `ALTER TABLE ${fromRef} RENAME TO ${qid(connType, newName)}`
+                        const renameSql = schemaTreeStrategy.renameTable({
+                          schema: renameTarget.schema,
+                          table: oldName,
+                          newName,
+                          ssSchema: renameTarget.ssSchema,
+                        })
                         await invoke('execute_query', { id: connectionId, sql: renameSql })
                         const s = renameTarget.schema
                         setRenameTarget(null)
@@ -1949,14 +1934,9 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                       const tname = tblDanger.table
                       try {
                         const { invoke } = await import('@tauri-apps/api/core')
-                        const ref = tableRef(connType, tblDanger.schema, tblDanger.table, tblDanger.ssSchema)
-                        // SQLite 无 TRUNCATE TABLE → 退化为 DELETE FROM（清空数据，保留结构）
-                        const truncSql = dialectFamily(connType) === 'sqlite'
-                          ? `DELETE FROM ${ref}`
-                          : `TRUNCATE TABLE ${ref}`
                         const sql = isTrunc
-                          ? truncSql
-                          : tblDanger.isView ? `DROP VIEW ${ref}` : `DROP TABLE ${ref}`
+                          ? schemaTreeStrategy.truncateTable(tblDanger.schema, tblDanger.table, tblDanger.ssSchema)
+                          : schemaTreeStrategy.dropTable(tblDanger.schema, tblDanger.table, tblDanger.isView, tblDanger.ssSchema)
                         await invoke('execute_query', { id: connectionId, sql })
                         const s = tblDanger.schema
                         setTblDanger(null); setTblDangerInput('')
@@ -2012,7 +1992,7 @@ export default function DbSchemaTree({ connectionId, connType, defaultSchema, ob
                       const dbName = dropDbTarget
                       try {
                         const { invoke } = await import('@tauri-apps/api/core')
-                        await invoke('execute_query', { id: connectionId, sql: `DROP DATABASE ${qid(connType, dropDbTarget)}` })
+                        await invoke('execute_query', { id: connectionId, sql: schemaTreeStrategy.dropDatabase(dropDbTarget) })
                         removeManualSchema(dropDbTarget)
                         setSchemas(s => s.filter(x => x !== dropDbTarget))
                         setDropDbTarget(null); setDropDbInput('')

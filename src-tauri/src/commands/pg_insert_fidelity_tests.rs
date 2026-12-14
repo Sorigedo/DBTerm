@@ -125,13 +125,46 @@ async fn pg_grid_insert_rejects_oversized_text_and_retains_domain_constraints() 
     assert_eq!(actual, vec![(1, "001".into(), 2)]);
 }
 #[tokio::test]
-#[ignore="requires disposable DBTERM_TEST_PG_PORT"]
-async fn pg_type_planning_locks_target_until_transaction_finishes(){
- use sqlx::Connection;
- let port:u16=std::env::var("DBTERM_TEST_PG_PORT").unwrap().parse().unwrap();let cfg:ConnConfig=serde_json::from_value(serde_json::json!({"id":"pg-type-lock","name":"test","type":"postgres","host":"127.0.0.1","port":port,"username":"postgres","database":"postgres","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
- let(mut writer,_)=pg_connect(&cfg,None).await.unwrap();let(mut ddl,_)=pg_connect(&cfg,None).await.unwrap();let schema=format!("grid_lock_{}",uuid::Uuid::new_v4().simple());
- sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&mut ddl).await.unwrap();sqlx::query(&format!("CREATE TABLE {schema}.t(v TEXT)")).execute(&mut ddl).await.unwrap();
- let mut tx=writer.begin().await.unwrap();let types=pg_write_types::target_types(&mut tx,&schema,"t").await.unwrap();assert!(types.contains_key("v"));
- sqlx::query("SET lock_timeout='100ms'").execute(&mut ddl).await.unwrap();let alteration=sqlx::query(&format!("ALTER TABLE {schema}.t ALTER v TYPE INT USING v::int")).execute(&mut ddl).await;
- tx.rollback().await.unwrap();sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&mut ddl).await.unwrap();assert!(alteration.is_err(),"target must remain locked between type metadata lookup and INSERT");
+#[ignore = "requires disposable DBTERM_TEST_PG_PORT"]
+async fn pg_type_planning_locks_target_until_transaction_finishes() {
+    use sqlx::Connection;
+    let port: u16 = std::env::var("DBTERM_TEST_PG_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cfg:ConnConfig=serde_json::from_value(serde_json::json!({"id":"pg-type-lock","name":"test","type":"postgres","host":"127.0.0.1","port":port,"username":"postgres","database":"postgres","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
+    let (mut writer, _) = pg_connect(&cfg, None).await.unwrap();
+    let (mut ddl, _) = pg_connect(&cfg, None).await.unwrap();
+    let schema = format!("grid_lock_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&mut ddl)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE TABLE {schema}.t(v TEXT)"))
+        .execute(&mut ddl)
+        .await
+        .unwrap();
+    let mut tx = writer.begin().await.unwrap();
+    let types = pg_write_types::target_types(&mut tx, &schema, "t")
+        .await
+        .unwrap();
+    assert!(types.contains_key("v"));
+    sqlx::query("SET lock_timeout='100ms'")
+        .execute(&mut ddl)
+        .await
+        .unwrap();
+    let alteration = sqlx::query(&format!(
+        "ALTER TABLE {schema}.t ALTER v TYPE INT USING v::int"
+    ))
+    .execute(&mut ddl)
+    .await;
+    tx.rollback().await.unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&mut ddl)
+        .await
+        .unwrap();
+    assert!(
+        alteration.is_err(),
+        "target must remain locked between type metadata lookup and INSERT"
+    );
 }

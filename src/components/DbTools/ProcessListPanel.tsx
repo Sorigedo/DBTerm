@@ -2,6 +2,7 @@
 import { createPortal } from 'react-dom'
 import { X, Activity, RefreshCw, StopCircle, Search, Zap, AlertTriangle } from 'lucide-react'
 import type { ConnType } from '../../types'
+import { selectProcessListStrategy } from './processListStrategy'
 
 interface Props {
   connectionId: string
@@ -125,7 +126,7 @@ export default function ProcessListPanel({ connectionId, connType, onClose }: Pr
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SHOW EXPLAIN FOR ${pid}`,
+        sql: selectProcessListStrategy(connType).showExplainSql(pid),
       })
       const text = res.rows.map(r => r.join('\t')).join('\n')
       const header = res.columns.join('\t')

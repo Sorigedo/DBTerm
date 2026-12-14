@@ -104,7 +104,8 @@ import { useAppStore } from '../../stores/appStore'
 import { useShortcuts } from '../../utils/useShortcuts'
 import { displayShortcutStr } from '../../utils/shortcuts'
 import { toast } from '../../stores/toastStore'
-import { isPgFamily, qid } from '../../utils/sqlDialect'
+import { qid } from '../../utils/sqlDialect'
+import { buildExplainSql } from './explainStrategy.ts'
 import { formatDuration } from '../../utils/formatDuration'
 import { appendAuditLog } from '../../utils/auditLog'
 import { markBatchCancelledFrom, markBatchSkippedFrom, updateBatchItem } from './queryBatchCancel'
@@ -116,6 +117,8 @@ import { columnsOfTable, memberColumnsForAlias, selectAliasColumnsBefore, stripQ
 import { affectedRowsDisplay } from './affectedRowsDisplay'
 import { isMysqlTransactionPreamble, shouldBlockMixedAutoTransaction, transactionControlStatement } from './transactionControl'
 import { rollbackOwnedTransaction, shouldRollbackAfterControlFailure } from './transactionRollback'
+import { schemaHistorySnapshotQuery, schemaHistoryVersions } from './schemaHistoryStrategy'
+import { selectTablePeekStrategy } from './tablePeekStrategy'
 import { sqlFunctionsForDialect } from '../../utils/sqlFunctions'
 
 const QueryHistoryPanel = lazy(() => import('./QueryHistoryPanel'))
@@ -1478,13 +1481,18 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           // 每条结果立即保留，界面按帧合并刷新，避免大批次每条重建整个结果视图。
           setMultiResults(prev => updateBatchItem(prev, si, r => ({ ...r, result: res })))
           addHistory(connectionId, s, true, { executionTimeMs: res.executionTimeMs, rowsAffected: res.rowsAffected })
-          if (isSqlite && isDdlStatement(s)) {
-            try {
-              const uvBefore = await inv<QueryResult>('execute_query', { id: connectionId, sql: 'PRAGMA user_version' })
-              addSchemaHistory({ connId: connectionId, sql: s, at: Date.now(), userVersionBefore: 0, userVersionAfter: Number(uvBefore.rows?.[0]?.[0] ?? 0) })
-            } catch { /* non-critical */ }
-          } else if (connType === 'duckdb' && isDdlStatement(s)) {
-            addSchemaHistory({ connId: connectionId, sql: s, at: Date.now(), userVersionBefore: 0, userVersionAfter: 0 })
+          if (isDdlStatement(s)) {
+            const snapshotQuery = schemaHistorySnapshotQuery(connType)
+            if (snapshotQuery) {
+              try {
+                const uvBefore = await inv<QueryResult>('execute_query', { id: connectionId, sql: snapshotQuery })
+                const versions = schemaHistoryVersions(connType, uvBefore.rows)
+                if (versions) addSchemaHistory({ connId: connectionId, sql: s, at: Date.now(), ...versions })
+              } catch { /* non-critical */ }
+            } else {
+              const versions = schemaHistoryVersions(connType)
+              if (versions) addSchemaHistory({ connId: connectionId, sql: s, at: Date.now(), ...versions })
+            }
           }
         } catch (e) {
           const errStr = String(e).startsWith('DBTERM_TX_ROLLED_BACK:') ? transactionFinishError('COMMIT',e) : String(e)
@@ -1583,14 +1591,19 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       })
 
       // S4.5 / DD8.4 schema change history
-      if (isSqlite && isDdlStatement(trimmed)) {
-        try {
-          const { invoke: inv2 } = await import('@tauri-apps/api/core')
-          const uvRow = await inv2<QueryResult>('execute_query', { id: connectionId, sql: 'PRAGMA user_version' })
-          addSchemaHistory({ connId: connectionId, sql: trimmed, at: Date.now(), userVersionBefore: 0, userVersionAfter: Number(uvRow.rows?.[0]?.[0] ?? 0) })
-        } catch { /* non-critical */ }
-      } else if (connType === 'duckdb' && isDdlStatement(trimmed)) {
-        addSchemaHistory({ connId: connectionId, sql: trimmed, at: Date.now(), userVersionBefore: 0, userVersionAfter: 0 })
+      if (isDdlStatement(trimmed)) {
+        const snapshotQuery = schemaHistorySnapshotQuery(connType)
+        if (snapshotQuery) {
+          try {
+            const { invoke: inv2 } = await import('@tauri-apps/api/core')
+            const uvRow = await inv2<QueryResult>('execute_query', { id: connectionId, sql: snapshotQuery })
+            const versions = schemaHistoryVersions(connType, uvRow.rows)
+            if (versions) addSchemaHistory({ connId: connectionId, sql: trimmed, at: Date.now(), ...versions })
+          } catch { /* non-critical */ }
+        } else {
+          const versions = schemaHistoryVersions(connType)
+          if (versions) addSchemaHistory({ connId: connectionId, sql: trimmed, at: Date.now(), ...versions })
+        }
       }
 
       // I3 审计日志：记录写操作
@@ -1757,30 +1770,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     const stmts = splitSqlStatements(target, connType).filter(s => stripSqlComments(s) !== '')
     if (stmts.length === 0) return
     const base = stmts[0].replace(/;\s*$/, '')
-    // 各数据库执行计划语法：
-    // - MySQL/MariaDB/TiDB/OceanBase: EXPLAIN {sql}
-    // - PG/KingBase/openGauss: EXPLAIN (FORMAT TEXT) {sql}
-    // - SQLite: EXPLAIN QUERY PLAN {sql}
-    // - DuckDB: EXPLAIN {sql}
-    // - ClickHouse: EXPLAIN PLAN {sql}
-    // - Oracle: EXPLAIN PLAN FOR {sql}; SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)（两步）
-    // - SQL Server: SET STATISTICS PROFILE ON; {sql}; SET STATISTICS PROFILE OFF
-    let explainSql: string
-    if (connType === 'sqlite') {
-      explainSql = `EXPLAIN QUERY PLAN ${base}`
-    } else if (isPgFamily(connType)) {
-      explainSql = `EXPLAIN (FORMAT TEXT) ${base}`
-    } else if (connType === 'oracle') {
-      explainSql = `EXPLAIN PLAN FOR ${base};\nSELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)`
-    } else if (connType === 'sqlServer') {
-      explainSql = `SET STATISTICS PROFILE ON\n${base}\nSET STATISTICS PROFILE OFF`
-    } else if (connType === 'clickHouse') {
-      explainSql = `EXPLAIN PLAN ${base}`
-    } else {
-      // MySQL/DuckDB/其他
-      explainSql = `EXPLAIN ${base}`
-    }
-    runQuery(explainSql)
+    runQuery(buildExplainSql(connType, base))
   }, [getSelectedSql, sqlText, connType, runQuery])
 
   // 编辑器剪贴板操作（供右键菜单）
@@ -2075,20 +2065,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
                 view.focus()
               }}
               onPreviewTable={(schema, table) => {
-                // 按方言包裹标识符引号
-                const qi = (n: string) =>
-	                  connType === 'sqlServer' ? `[${n}]`
-	                  : ['mysql', 'mariadb', 'tidb', 'oceanBase', 'clickHouse'].includes(connType) ? `\`${n}\``
-	                  : `"${n}"`
-	                const tbl = schema && schema.toLowerCase() !== currentSchema.toLowerCase()
-	                  ? `${qi(schema)}.${qi(table)}`
-	                  : qi(table)
-                const previewSql =
-                  connType === 'sqlServer'
-                    ? `SELECT TOP 50 * FROM ${tbl}`
-                    : connType === 'oracle'
-                    ? `SELECT * FROM ${tbl} FETCH FIRST 50 ROWS ONLY`
-                    : `SELECT * FROM ${tbl} LIMIT 50`
+                const previewSql = selectTablePeekStrategy(connType).buildPreviewSql(schema, table, currentSchema)
                 // 同步更新编辑器文本，再执行（保持结果区与编辑器一致）
                 setSqlDraft(previewSql)
                 runQuery(previewSql)
@@ -2822,6 +2799,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
         <Suspense fallback={<LazySqlPanelFallback />}>
           <DuckLakePanel
             connectionId={connectionId}
+            connType={connType}
             onClose={() => setDuckLakeOpen(false)}
           />
         </Suspense>
@@ -2848,6 +2826,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
         <Suspense fallback={<LazySqlPanelFallback />}>
           <DuckFileQueryDialog
             connectionId={connectionId}
+            connType={connType}
             filePath={duckFileQueryPath}
             onInsertSql={(s) => { setSqlDraft(s) }}
             onClose={() => setDuckFileQueryPath(null)}

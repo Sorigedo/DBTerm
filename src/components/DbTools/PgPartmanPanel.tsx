@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Layers, RefreshCw, AlertTriangle, Copy, CheckCircle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   schema?: string
   onClose: () => void
@@ -25,7 +28,8 @@ interface PartmanConfig {
   totalPartitions: number
 }
 
-export default function PgPartmanPanel({ connectionId, schema, onClose, onRunSql, embedded }: Props) {
+export default function PgPartmanPanel({ connectionId, connType, schema, onClose, onRunSql, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [hasPartman, setHasPartman] = useState<boolean | null>(null)
@@ -52,48 +56,17 @@ export default function PgPartmanPanel({ connectionId, schema, onClose, onRunSql
     setLoading(true); setError('')
     try {
       // 检测 pg_partman 是否已安装
-      const extRes = await q(`SELECT extname FROM pg_extension WHERE extname = 'pg_partman'`)
-      const installed = extRes.rows.length > 0
+      const extRes = await q(strategy.panels.partman.query('extension'))
+      const installed = strategy.panels.partman.isInstalled(extRes.rows)
       setHasPartman(installed)
       if (!installed) { setLoading(false); return }
 
       // 读取 partman.part_config
-      const schemaFilter = schema ? `WHERE parent_table LIKE '${schema.replace(/'/g, "''")}%'` : ''
-      const res = await q(`SELECT parent_table, control, partition_type, partition_interval,
-          retention, retention_keep_table, premake, automatic_maintenance,
-          '' AS last_part,
-          COALESCE(maintenance_last_run::text, '') AS last_run
-        FROM partman.part_config
-        ${schemaFilter}
-        ORDER BY parent_table`)
-
-      const cfgList: PartmanConfig[] = []
-      for (const r of res.rows) {
-        const parentTable = String(r[0] ?? '')
-        // 统计该表分区数
-        let totalParts = 0
-        try {
-          const cntRes = await q(`SELECT count(*) FROM pg_inherits i
-            JOIN pg_class c ON c.oid = i.inhrelid
-            JOIN pg_class p ON p.oid = i.inhparent
-            JOIN pg_namespace n ON n.oid = p.relnamespace
-            WHERE n.nspname||'.'||p.relname = '${parentTable.replace(/'/g, "''")}'`)
-          totalParts = Number(cntRes.rows[0]?.[0] ?? 0)
-        } catch { /* 忽略 */ }
-        cfgList.push({
-          parentTable,
-          controlColumn:         String(r[1] ?? ''),
-          partitionType:         String(r[2] ?? ''),
-          partitionInterval:     String(r[3] ?? ''),
-          retention:             r[4] ? String(r[4]) : null,
-          retentionKeepTable:    r[5] === 'true' || r[5] === 't',
-          premake:               Number(r[6] ?? 4),
-          automaticMaintenance:  String(r[7] ?? 'on'),
-          lastPartitionCreated:  String(r[8] ?? ''),
-          lastRunTime:           String(r[9] ?? ''),
-          totalPartitions:       totalParts,
-        })
-      }
+      const res = await q(strategy.panels.partman.query('config', schema ?? ''))
+      const cfgList: PartmanConfig[] = await strategy.panels.partman.mapConfigRows(res.rows, async parentTable => {
+        const count = await q(strategy.panels.partman.query('count', parentTable))
+        return strategy.panels.partman.mapPartitionCount(count.rows)
+      })
       setConfigs(cfgList)
       if (cfgList.length > 0 && !selected) setSelected(cfgList[0].parentTable)
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
@@ -113,7 +86,7 @@ export default function PgPartmanPanel({ connectionId, schema, onClose, onRunSql
     if (!window.confirm(`确认手动触发 ${table} 的 pg_partman 维护（创建新分区 + 清理过期分区）？`)) return
     setRunning(true); setRunMsg(''); setError('')
     try {
-      await q(`SELECT partman.run_maintenance('${table.replace(/'/g, "''")}'::text, TRUE)`)
+      await q(strategy.panels.partman.maintenance(table))
       setRunMsg(`✓ ${table} 维护完成`)
       await load()
     } catch (e) { setError(String(e)) } finally { setRunning(false) }
@@ -121,27 +94,7 @@ export default function PgPartmanPanel({ connectionId, schema, onClose, onRunSql
 
   const fmtTime = (s: string) => (!s || s === 'null' || s === '') ? '—' : (() => { try { return new Date(s).toLocaleString() } catch { return s } })()
 
-  const nativePartmanScript = (table: string, interval: string, colName: string) =>
-    `-- 原生声明式分区滚动创建示例（无 pg_partman）
--- 表：${table}，列：${colName}，间隔：${interval}
--- 每次维护窗口运行以下脚本（可挂 cron）
-DO $$
-DECLARE
-  next_start DATE := date_trunc('${interval === 'daily' || interval === '1 day' ? 'day' : 'month'}', NOW() + INTERVAL '1 ${interval === 'daily' || interval === '1 day' ? 'day' : 'month'}');
-  next_end   DATE := next_start + INTERVAL '1 ${interval === 'daily' || interval === '1 day' ? 'day' : 'month'}';
-  part_name  TEXT := '${table}_' || to_char(next_start, 'YYYYMM');
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname||'.'||c.relname = part_name
-  ) THEN
-    EXECUTE format(
-      'CREATE TABLE %I PARTITION OF ${table} FOR VALUES FROM (%L) TO (%L)',
-      part_name, next_start, next_end
-    );
-    RAISE NOTICE '已创建分区：%', part_name;
-  END IF;
-END $$;`
+  const nativePartmanScript = strategy.panels.partman.nativeScript
 
   const inner = (
     <>
@@ -167,7 +120,7 @@ END $$;`
               <div style={{ fontSize: 12, color: 'var(--warning)', lineHeight: 1.7 }}>
                 <b>pg_partman 扩展未安装。</b><br />
                 安装：<code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>apt install postgresql-14-partman</code>，然后在数据库内：<br />
-                <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>CREATE SCHEMA partman; CREATE EXTENSION pg_partman SCHEMA partman;</code>
+                <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>{strategy.panels.partman.installSql}</code>
               </div>
             </div>
 
@@ -272,7 +225,7 @@ END $$;`
                   </button>
                   <button
                     onClick={() => {
-                      const sql = `SELECT partman.run_maintenance_proc();`
+                      const sql = strategy.panels.partman.query('maintenanceProc')
                       copyCmd(sql)
                       onRunSql?.(sql)
                     }}
@@ -286,7 +239,7 @@ END $$;`
                 <div style={{ background: 'var(--surface-2)', borderRadius: 8, padding: 12, fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.7 }}>
                   <b>自动维护建议：</b>在 pg_cron 或操作系统 cron 中定期执行：<br />
                   <code style={{ background: 'var(--surface)', borderRadius: 3, padding: '1px 6px', display: 'inline-block', marginTop: 4 }}>
-                    SELECT partman.run_maintenance_proc();
+                    {strategy.panels.partman.query('maintenanceProc')}
                   </code><br />
                   <span style={{ fontSize: 11, marginTop: 4, display: 'block' }}>
                     pg_partman 会根据 premake 值提前创建分区，并按 retention 策略自动删除或解附旧分区。

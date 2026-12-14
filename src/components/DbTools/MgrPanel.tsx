@@ -2,6 +2,7 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Server, Wifi } from 'lucide-react'
+import { selectMgrPanelStrategy, type MgrMember, type SemiSyncStatus } from './mgrPanelStrategy'
 
 interface Props {
   connectionId: string
@@ -10,31 +11,11 @@ interface Props {
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
 
-interface MgrMember {
-  memberId: string
-  memberHost: string
-  memberPort: number
-  memberState: string
-  memberRole: string
-  memberVersion: string
-}
-
-interface SemiSyncStatus {
-  name: string
-  value: string
-}
-
 type Tab = 'mgr' | 'semisync'
 
 export default function MgrPanel({ connectionId, connType, onClose, embedded }: Props) {
-  // MGR（组复制）/ 半同步复制都是 MySQL 原生特性：
-  // MariaDB 用 Galera（无 replication_group_members，半同步变量名也不同）；
-  // TiDB / OceanBase 是分布式架构，根本没有 MGR / 半同步插件，相关 performance_schema 表与状态变量都不存在。
-  const unsupported = connType === 'mariadb' || connType === 'tidb' || connType === 'oceanBase'
-  const unsupportedReason =
-    connType === 'mariadb' ? 'MariaDB 使用 Galera 集群而非 MySQL 组复制（MGR），无 performance_schema.replication_group_members；半同步变量名也不同。'
-    : connType === 'tidb' ? 'TiDB 为分布式架构，使用 Raft 多副本，不支持 MySQL 的 MGR 组复制与半同步复制，相关视图不存在。'
-    : 'OceanBase 为分布式架构，使用 Paxos 多副本，不支持 MySQL 的 MGR 组复制与半同步复制，相关视图不存在。'
+  const strategy = selectMgrPanelStrategy(connType)
+  const unsupported = !strategy.supported
   const [tab, setTab] = useState<Tab>('mgr')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -56,23 +37,13 @@ export default function MgrPanel({ connectionId, connType, onClose, embedded }: 
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE,
-               COALESCE(MEMBER_VERSION, '') AS MEMBER_VERSION
-              FROM performance_schema.replication_group_members
-              ORDER BY MEMBER_ROLE, MEMBER_HOST`,
+        sql: strategy.memberSql,
       })
       if (res.rows.length === 0) {
         setMgrNotEnabled(true)
         setMgrMembers([])
       } else {
-        setMgrMembers(res.rows.map(r => ({
-          memberId:      String(r[0] ?? ''),
-          memberHost:    String(r[1] ?? ''),
-          memberPort:    Number(r[2] ?? 0),
-          memberState:   String(r[3] ?? ''),
-          memberRole:    String(r[4] ?? ''),
-          memberVersion: String(r[5] ?? ''),
-        })))
+        setMgrMembers(strategy.mapMembers(res.rows))
       }
     } catch (e) {
       const msg = String(e)
@@ -90,9 +61,9 @@ export default function MgrPanel({ connectionId, connType, onClose, embedded }: 
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SHOW GLOBAL STATUS WHERE Variable_name LIKE 'Rpl_semi_sync%'`,
+        sql: strategy.semiSyncSql,
       })
-      setSemiSync(res.rows.map(r => ({ name: String(r[0] ?? ''), value: String(r[1] ?? '') })))
+      setSemiSync(strategy.mapSemiSync(res.rows))
     } catch (e) {
       setError(String(e))
     } finally {
@@ -108,6 +79,7 @@ export default function MgrPanel({ connectionId, connType, onClose, embedded }: 
 
   const stateColor = (s: string) => s === 'ONLINE' ? '#16a34a' : s === 'RECOVERING' ? '#ea580c' : '#dc2626'
   const roleColor = (r: string) => r === 'PRIMARY' ? 'var(--accent)' : 'var(--text-muted)'
+  const semiSyncSummary = strategy.summarizeSemiSync(semiSync)
 
   const inner = (
     <>
@@ -136,7 +108,7 @@ export default function MgrPanel({ connectionId, connType, onClose, embedded }: 
             <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
               <Server size={28} style={{ margin: '0 auto 12px', opacity: 0.4, display: 'block' }} />
               当前数据库类型不支持 MGR / 半同步复制<br />
-              <span style={{ fontSize: 11, marginTop: 8, display: 'block', lineHeight: 1.6 }}>{unsupportedReason}</span>
+              <span style={{ fontSize: 11, marginTop: 8, display: 'block', lineHeight: 1.6 }}>{strategy.unsupportedReason}</span>
             </div>
           ) : (<>
           {error && <div style={{ padding: '8px 12px', borderRadius: 6, background: 'rgba(220,38,38,0.08)', color: 'var(--error)', fontSize: 12, marginBottom: 12 }}>{error}</div>}
@@ -198,11 +170,7 @@ export default function MgrPanel({ connectionId, connType, onClose, embedded }: 
                 <>
                   {/* 告警 */}
                   {(() => {
-                    const m: Record<string, string> = {}
-                    semiSync.forEach(s => { m[s.name] = s.value })
-                    const masterOn = m['Rpl_semi_sync_master_status'] === 'ON'
-                    const clients = Number(m['Rpl_semi_sync_master_clients'] ?? 0)
-                    const txNoAck = Number(m['Rpl_semi_sync_master_no_tx'] ?? 0)
+                    const { masterOn, clients, txNoAck } = semiSyncSummary
                     return (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
                         {!masterOn && (

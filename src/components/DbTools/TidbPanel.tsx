@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Server, Activity, Database, Zap, AlertTriangle, Info, GitBranch, Radio } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectTidbPanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -61,7 +64,8 @@ interface DdlJob {
   progress: string
 }
 
-export default function TidbPanel({ connectionId, onClose, embedded }: Props) {
+export default function TidbPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectTidbPanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'cluster' | 'hotspot' | 'tikv' | 'txngc' | 'ddljob' | 'ticdc'>('cluster')
@@ -94,129 +98,62 @@ export default function TidbPanel({ connectionId, onClose, embedded }: Props) {
 
   const loadCluster = async () => {
     try {
-      const verRes = await q(`SELECT tidb_version()`)
+      if (!strategy) return
+      const verRes = await q(strategy.versionSql)
       const raw = String(verRes.rows[0]?.[0] ?? '')
-      const m = raw.match(/Release Version: ([\d\.\-a-zA-Z]+)/)
-      setTidbVersion(m?.[1] ?? raw.slice(0, 40))
+      setTidbVersion(strategy.version(raw))
     } catch { setTidbVersion('TiDB') }
 
-    const res = await q(`SELECT TYPE, INSTANCE, STATUS_ADDRESS, VERSION,
-        START_TIME, UPTIME, SERVER_ID
-      FROM INFORMATION_SCHEMA.CLUSTER_INFO
-      ORDER BY TYPE, INSTANCE`)
-    setClusterNodes(res.rows.map(r => ({
-      type:          String(r[0] ?? ''),
-      instance:      String(r[1] ?? ''),
-      statusAddress: String(r[2] ?? ''),
-      version:       String(r[3] ?? '').slice(0, 20),
-      startTime:     String(r[4] ?? '').slice(0, 19),
-      uptime:        String(r[5] ?? ''),
-      serverID:      String(r[6] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.clusterSql)
+    setClusterNodes(strategy.cluster(res.rows))
   }
 
   const loadHotspot = async () => {
-    const res = await q(`SELECT
-        TABLE_ID, INDEX_ID,
-        DB_NAME, TABLE_NAME, INDEX_NAME,
-        REGION_ID, MAX_HOT_DEGREE, REGION_COUNT,
-        FLOW_BYTES, TYPE
-      FROM INFORMATION_SCHEMA.TIDB_HOT_REGIONS
-      ORDER BY MAX_HOT_DEGREE DESC
-      LIMIT 30`)
-    setHotRegions(res.rows.map(r => ({
-      tableId:      parseInt(String(r[0] ?? '0'), 10),
-      indexId:      parseInt(String(r[1] ?? '0'), 10),
-      dbName:       String(r[2] ?? ''),
-      tableName:    String(r[3] ?? ''),
-      indexName:    String(r[4] ?? ''),
-      regionId:     parseInt(String(r[5] ?? '0'), 10),
-      maxHotDegree: parseInt(String(r[6] ?? '0'), 10),
-      regionCount:  parseInt(String(r[7] ?? '0'), 10),
-      flowBytes:    String(r[8] ?? ''),
-      hotRegionType: String(r[9] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.hotspotSql)
+    setHotRegions(strategy.hotspots(res.rows))
   }
 
   const loadTiKV = async () => {
     // TIKV_STORE_STATUS 的存储列只有 CAPACITY/AVAILABLE（人类可读字符串，如 "100GiB"），
     // 无 AVAILABLE_SIZE/CAPACITY_SIZE/USED 数值列，故使用率在客户端按 (容量-可用)/容量 估算。
-    const res = await q(`SELECT
-        STORE_ID, ADDRESS, STORE_STATE_NAME,
-        LEADER_COUNT, REGION_COUNT, CAPACITY, AVAILABLE
-      FROM INFORMATION_SCHEMA.TIKV_STORE_STATUS
-      ORDER BY STORE_ID`)
-    // CAPACITY/AVAILABLE 均为 "数值+单位" 字符串，统一解析为字节后算使用率
-    const toBytes = (s: string): number => {
-      const m = String(s).trim().match(/^([\d.]+)\s*([KMGTP]?i?B)?$/i)
-      if (!m) return NaN
-      const n = parseFloat(m[1])
-      const unit = (m[2] || 'B').toUpperCase()
-      const f: Record<string, number> = {
-        B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15,
-        KIB: 1024, MIB: 1024 ** 2, GIB: 1024 ** 3, TIB: 1024 ** 4, PIB: 1024 ** 5,
-      }
-      return n * (f[unit] ?? 1)
-    }
-    setTikvStores(res.rows.map(r => {
-      const capB = toBytes(String(r[5] ?? ''))
-      const availB = toBytes(String(r[6] ?? ''))
-      const pct = capB > 0 && !isNaN(availB) ? ((capB - availB) * 100 / capB).toFixed(1) : '—'
-      return {
-        storeId:     parseInt(String(r[0] ?? '0'), 10),
-        address:     String(r[1] ?? ''),
-        state:       String(r[2] ?? ''),
-        leaderCount: parseInt(String(r[3] ?? '0'), 10),
-        regionCount: parseInt(String(r[4] ?? '0'), 10),
-        capacity:    String(r[5] ?? ''),
-        available:   String(r[6] ?? ''),
-        usedPct:     pct + '%',
-      }
-    }))
+    if (!strategy) return
+    const res = await q(strategy.tikvSql)
+    setTikvStores(strategy.stores(res.rows))
   }
 
   const loadTxnGC = async () => {
+    if (!strategy) return
     const vars: Record<string, string> = {}
-    const varRes = await q(`SHOW VARIABLES LIKE 'tidb_%gc%'`)
+    const varRes = await q(strategy.variablesSql)
     for (const row of varRes.rows) vars[String(row[0] ?? '')] = String(row[1] ?? '')
 
     let txnMode = '—'
     try {
-      const txnRes = await q(`SELECT @@tidb_txn_mode`)
+      const txnRes = await q(strategy.txnModeSql)
       txnMode = String(txnRes.rows[0]?.[0] ?? '—')
     } catch { /* ignore */ }
 
     let safePoint = '—'
     try {
-      const spRes = await q(`SELECT variable_value FROM mysql.tidb WHERE variable_name = 'tikv_gc_safe_point'`)
+      const spRes = await q(strategy.safePointSql)
       safePoint = String(spRes.rows[0]?.[0] ?? '—')
     } catch { /* ignore */ }
 
-    setTxnInfo({
-      safePoint,
-      gcLifeTime: vars['tidb_gc_life_time'] ?? vars['tikv_gc_life_time'] ?? '—',
-      txnMode,
-      largeClientTx: vars['tidb_allow_remove_auto_inc'] ?? '—',
-    })
+    setTxnInfo(strategy.txnInfo(vars, txnMode, safePoint))
   }
 
   const loadDdlJobs = async () => {
-    const res = await q(`ADMIN SHOW DDL JOBS 20`)
-    setDdlJobs(res.rows.map(r => ({
-      jobId:     parseInt(String(r[0] ?? '0'), 10),
-      dbName:    String(r[1] ?? ''),
-      tableName: String(r[2] ?? ''),
-      jobType:   String(r[3] ?? ''),
-      state:     String(r[4] ?? ''),
-      startTime: String(r[7] ?? '').slice(0, 19),
-      elapsed:   String(r[8] ?? ''),
-      progress:  String(r[10] ?? ''),
-    })))
+    if (!strategy) return
+    const res = await q(strategy.ddlJobsSql)
+    setDdlJobs(strategy.ddlJobs(res.rows))
   }
 
   const load = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持 TiDB 运维面板')
       if (tab === 'cluster')  await loadCluster()
       if (tab === 'hotspot')  await loadHotspot()
       if (tab === 'tikv')     await loadTiKV()

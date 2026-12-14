@@ -2,6 +2,21 @@ export interface ResultRowIdentity<T> { row: T; sourceIndex: number }
 
 export interface ResultRowView<T> { rows: T[]; sourceIndices: number[] | null }
 
+export function narrowResultCandidates(
+  previousSourceIndices: readonly number[] | null,
+  previousQuery: string,
+  nextQuery: string,
+  previousColumn: number,
+  nextColumn: number,
+  sortUnchanged = true,
+): readonly number[] | undefined {
+  const previousNeedle = previousQuery.trim().toLowerCase()
+  const nextNeedle = nextQuery.trim().toLowerCase()
+  if (!sortUnchanged || previousColumn !== nextColumn || !previousNeedle
+    || nextNeedle.length <= previousNeedle.length || !nextNeedle.startsWith(previousNeedle)) return undefined
+  return previousSourceIndices ?? undefined
+}
+
 export function isResultViewSettled(
   filterText: string,
   deferredFilterText: string,
@@ -21,10 +36,15 @@ export function isResultViewSettled(
 /** Reuse untouched rows; filtered/sorted views store numbers, not one object per row. */
 export function projectResultView<T>(
   rows: T[], include?: (row: T) => boolean, compare?: (left: T, right: T) => number,
+  candidates?: readonly number[],
 ): ResultRowView<T> {
   if (!include && !compare) return { rows, sourceIndices: null }
   const indices: number[] = []
-  for (let i = 0; i < rows.length; i++) if (!include || include(rows[i])) indices.push(i)
+  if (candidates) {
+    for (const i of candidates) if (!include || include(rows[i])) indices.push(i)
+  } else {
+    for (let i = 0; i < rows.length; i++) if (!include || include(rows[i])) indices.push(i)
+  }
   if (compare) indices.sort((a, b) => compare(rows[a], rows[b]))
   return { rows: indices.map(index => rows[index]), sourceIndices: indices }
 }

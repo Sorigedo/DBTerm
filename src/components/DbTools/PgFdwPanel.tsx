@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Globe, RefreshCw, AlertTriangle, ChevronRight } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
@@ -30,7 +33,8 @@ interface ForeignTable {
   options: string
 }
 
-export default function PgFdwPanel({ connectionId, onClose, embedded }: Props) {
+export default function PgFdwPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [servers, setServers] = useState<FdwServer[]>([])
@@ -54,51 +58,20 @@ export default function PgFdwPanel({ connectionId, onClose, embedded }: Props) {
     setLoading(true); setError('')
     try {
       // 已安装的 FDW
-      const fdwRes = await q(`SELECT fdwname FROM pg_foreign_data_wrapper ORDER BY fdwname`)
-      setFdwList(fdwRes.rows.map(r => String(r[0] ?? '')))
+      const fdwRes = await q(strategy.panels.fdw.query('wrappers'))
+      setFdwList(strategy.panels.fdw.mapWrappers(fdwRes.rows))
 
       // Foreign servers
-      const svrRes = await q(`SELECT s.srvname, f.fdwname,
-          COALESCE(array_to_string(s.srvoptions, ', '), '') AS options,
-          r.rolname AS owner
-        FROM pg_foreign_server s
-        JOIN pg_foreign_data_wrapper f ON f.oid = s.srvfdw
-        JOIN pg_roles r ON r.oid = s.srvowner
-        ORDER BY s.srvname`)
-
-      const svrList: FdwServer[] = svrRes.rows.map(r => ({
-        name:    String(r[0] ?? ''),
-        fdwName: String(r[1] ?? ''),
-        options: String(r[2] ?? ''),
-        owner:   String(r[3] ?? ''),
-        userMappings: [],
-        foreignTables: [],
-      }))
+      const svrRes = await q(strategy.panels.fdw.query('servers'))
+      const svrList: FdwServer[] = strategy.panels.fdw.mapServers(svrRes.rows)
 
       // User mappings per server
-      const umRes = await q(`SELECT s.srvname,
-          CASE WHEN r.rolname IS NULL THEN 'PUBLIC' ELSE r.rolname END AS mapped_user,
-          COALESCE(array_to_string(u.umoptions, ', '), '') AS options
-        FROM pg_user_mapping u
-        JOIN pg_foreign_server s ON s.oid = u.umserver
-        LEFT JOIN pg_roles r ON r.oid = u.umuser`)
-      for (const row of umRes.rows) {
-        const svr = svrList.find(s => s.name === row[0])
-        if (svr) svr.userMappings.push({ mappedUser: String(row[1] ?? ''), options: String(row[2] ?? '') })
-      }
+      const umRes = await q(strategy.panels.fdw.query('userMappings'))
+      strategy.panels.fdw.mapUserMappings(umRes.rows, svrList)
 
       // Foreign tables
-      const ftRes = await q(`SELECT n.nspname, c.relname, fs.srvname,
-          COALESCE(array_to_string(ft.ftoptions, ', '), '') AS options
-        FROM pg_foreign_table ft
-        JOIN pg_class c ON c.oid = ft.ftrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_foreign_server fs ON fs.oid = ft.ftserver
-        ORDER BY n.nspname, c.relname`)
-      for (const row of ftRes.rows) {
-        const svr = svrList.find(s => s.name === row[2])
-        if (svr) svr.foreignTables.push({ schemaName: String(row[0] ?? ''), tableName: String(row[1] ?? ''), serverName: String(row[2] ?? ''), options: String(row[3] ?? '') })
-      }
+      const ftRes = await q(strategy.panels.fdw.query('foreignTables'))
+      strategy.panels.fdw.mapForeignTables(ftRes.rows, svrList)
 
       setServers(svrList)
       if (svrList.length > 0 && !selected) setSelected(svrList[0].name)
@@ -109,8 +82,7 @@ export default function PgFdwPanel({ connectionId, onClose, embedded }: Props) {
 
   const cur = servers.find(s => s.name === selected) ?? null
 
-  const maskOptions = (opts: string) =>
-    opts.replace(/password\s*=\s*'[^']*'/gi, "password='***'")
+  const maskOptions = strategy.panels.fdw.maskOptions
 
   const inner = (
     <>
@@ -125,8 +97,8 @@ export default function PgFdwPanel({ connectionId, onClose, embedded }: Props) {
             {fdwList.length === 0 && (
               <div style={{ fontSize: 11, textAlign: 'center', lineHeight: 1.7 }}>
                 未安装任何 FDW 扩展。常用扩展：<br />
-                <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '1px 5px' }}>CREATE EXTENSION postgres_fdw;</code>（连接其他 PostgreSQL）<br />
-                <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '1px 5px' }}>CREATE EXTENSION file_fdw;</code>（读取服务器本地文件）
+                <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '1px 5px' }}>{strategy.panels.fdw.examples[0]}</code>（连接其他 PostgreSQL）<br />
+                <code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '1px 5px' }}>{strategy.panels.fdw.examples[1]}</code>（读取服务器本地文件）
               </div>
             )}
           </div>

@@ -3,8 +3,11 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Cpu, AlertTriangle, Play, Search, Copy, CheckCircle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   schema?: string
   onClose: () => void
@@ -47,7 +50,8 @@ function fmtTime(s: string) {
   try { return new Date(s).toLocaleString() } catch { return s }
 }
 
-export default function PgMaintenancePanel({ connectionId, schema, onClose, embedded }: Props) {
+export default function PgMaintenancePanel({ connectionId, connType, schema, onClose, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [tab, setTab] = useState<Tab>('vacuum')
   const [loading, setLoading] = useState(false)
   const [running, setRunning] = useState(false)
@@ -90,7 +94,7 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
   const [tableList, setTableList] = useState<string[]>([])
   useEffect(() => {
     if (!schema) return
-    invoke<{ name: string; isView: boolean }[]>('list_tables', { id: connectionId, schema })
+    invoke<{ name: string; isView: boolean }[]>(strategy.panels.maintenance.listTablesIpc.command, strategy.panels.maintenance.listTablesIpc.args(connectionId, schema))
       .then(list => setTableList(list.filter(t => !t.isView).map(t => t.name)))
       .catch(() => {})
   }, [connectionId, schema])
@@ -111,112 +115,46 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
   const loadAutovac = async () => {
     setLoading(true); setError('')
     try {
-      const schemaFilter = schema ? `AND schemaname = '${schema}'` : "AND schemaname NOT IN ('pg_catalog','information_schema','pg_toast')"
-      const res = await q(`SELECT schemaname, relname,
-          n_live_tup, n_dead_tup,
-          CASE WHEN n_live_tup + n_dead_tup > 0
-            THEN ROUND(100.0 * n_dead_tup / (n_live_tup + n_dead_tup), 1) ELSE 0 END AS dead_pct,
-          COALESCE(last_autovacuum::text, '') AS last_autovacuum,
-          COALESCE(last_autoanalyze::text, '') AS last_autoanalyze,
-          autovacuum_count + vacuum_count AS vacuum_count
-        FROM pg_stat_user_tables
-        WHERE 1=1 ${schemaFilter}
-        ORDER BY n_dead_tup DESC
-        LIMIT 50`)
-      setAutovacRows(res.rows.map(r => ({
-        schemaName:     String(r[0] ?? ''),
-        tableName:      String(r[1] ?? ''),
-        nLiveTup:       Number(r[2] ?? 0),
-        nDeadTup:       Number(r[3] ?? 0),
-        deadPct:        Number(r[4] ?? 0),
-        lastAutovacuum: String(r[5] ?? ''),
-        lastAutoanalyze: String(r[6] ?? ''),
-        vacuumCount:    Number(r[7] ?? 0),
-      })))
+      const res = await q(strategy.panels.maintenance.query('autovac', schema ?? ''))
+      setAutovacRows(strategy.panels.maintenance.mapAutovac(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadBloat = async () => {
     setLoading(true); setError('')
     try {
-      const schemaFilter = schema ? `AND schemaname = '${schema}'` : "AND schemaname NOT IN ('pg_catalog','information_schema','pg_toast')"
       // Simple bloat estimate using pg_class
-      const res = await q(`SELECT schemaname, tablename,
-          ROUND(pg_total_relation_size(schemaname||'.'||tablename) / 1024.0 / 1024.0, 2) AS real_mb,
-          ROUND((pg_total_relation_size(schemaname||'.'||tablename) - pg_relation_size(schemaname||'.'||tablename)) / 1024.0 / 1024.0, 2) AS extra_mb,
-          CASE WHEN pg_total_relation_size(schemaname||'.'||tablename) > 0
-            THEN ROUND(100.0 * (pg_total_relation_size(schemaname||'.'||tablename) - pg_relation_size(schemaname||'.'||tablename)) / pg_total_relation_size(schemaname||'.'||tablename), 1)
-            ELSE 0 END AS extra_pct
-        FROM pg_tables
-        WHERE 1=1 ${schemaFilter}
-        ORDER BY extra_mb DESC
-        LIMIT 30`)
-      setBloatRows(res.rows.map(r => ({
-        schemaName:  String(r[0] ?? ''),
-        tableName:   String(r[1] ?? ''),
-        realSizeMb:  Number(r[2] ?? 0),
-        extraSizeMb: Number(r[3] ?? 0),
-        extraPct:    Number(r[4] ?? 0),
-        isIndex:     false,
-        bloatDesc:   '',
-      })))
+      const res = await q(strategy.panels.maintenance.query('bloat', schema ?? ''))
+      setBloatRows(strategy.panels.maintenance.mapBloat(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadXid = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT datname,
-          age(datfrozenxid) AS age,
-          CAST(current_setting('autovacuum_freeze_max_age') AS bigint) AS max_freeze_age
-        FROM pg_database
-        WHERE datname NOT IN ('template0', 'template1')
-        ORDER BY age DESC`)
-      setXidRows(res.rows.map(r => {
-        const age = Number(r[1] ?? 0)
-        const maxAge = Number(r[2] ?? 200000000)
-        return {
-          datname: String(r[0] ?? ''),
-          age,
-          maxFreezeAge: maxAge,
-          pct: Math.round((age / maxAge) * 100),
-          risky: age > maxAge * 0.8,
-        }
-      }))
+      const res = await q(strategy.panels.maintenance.query('xid'))
+      setXidRows(strategy.panels.maintenance.mapXid(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadRepack = async () => {
     setLoading(true); setError('')
     try {
-      const extRes = await q(`SELECT name FROM pg_available_extensions WHERE name IN ('pg_repack','pg_squeeze')`)
-      const installed = extRes.rows.map(r => String(r[0] ?? ''))
-      const extInstalled = await q(`SELECT extname FROM pg_extension WHERE extname IN ('pg_repack','pg_squeeze')`)
-      const activeExts = extInstalled.rows.map(r => String(r[0] ?? ''))
+      const extRes = await q(strategy.panels.maintenance.query('availableRepack'))
+      const installed = strategy.panels.maintenance.mapNames(extRes.rows)
+      const extInstalled = await q(strategy.panels.maintenance.query('installedRepack'))
+      const activeExts = strategy.panels.maintenance.mapNames(extInstalled.rows)
       setRepackExt({
         hasPgRepack: activeExts.includes('pg_repack'),
         hasPgSqueeze: activeExts.includes('pg_squeeze'),
       })
-      const schemaFilter = schema ? `AND schemaname = '${schema.replace(/'/g, "''")}'` : `AND schemaname = 'public'`
-      const targets = await q(`SELECT schemaname, relname,
-          ROUND(pg_total_relation_size(schemaname||'.'||relname) / 1024.0 / 1024.0, 1) AS total_mb,
-          CASE WHEN n_live_tup + n_dead_tup > 0
-            THEN ROUND(100.0 * n_dead_tup / (n_live_tup + n_dead_tup), 1) ELSE 0 END AS dead_pct
-        FROM pg_stat_user_tables
-        WHERE 1=1 ${schemaFilter}
-          AND (n_live_tup + n_dead_tup) > 10000
-        ORDER BY n_dead_tup DESC
-        LIMIT 20`)
-      setRepackTargets(targets.rows.map(r => ({
-        schema:   String(r[0] ?? ''),
-        table:    String(r[1] ?? ''),
-        totalMb:  Number(r[2] ?? 0),
-        deadPct:  Number(r[3] ?? 0),
-      })))
+      const targets = await q(strategy.panels.maintenance.query('repackTargets', schema ?? ''))
+      setRepackTargets(strategy.panels.maintenance.mapRepackTargets(targets.rows))
       // 从连接读库名
-      const dbRes = await q(`SELECT current_database(), current_user`)
-      setRepackDbName(String(dbRes.rows[0]?.[0] ?? ''))
-      setRepackDbUser(String(dbRes.rows[0]?.[1] ?? ''))
+      const dbRes = await q(strategy.panels.maintenance.query('databaseAndUser'))
+      const dbInfo = strategy.panels.maintenance.mapDatabaseAndUser(dbRes.rows[0])
+      setRepackDbName(dbInfo.database)
+      setRepackDbUser(dbInfo.user)
       if (installed.length > 0 && !activeExts.includes('pg_repack')) {
         setRepackTool(activeExts.includes('pg_squeeze') ? 'pg_squeeze' : 'pg_repack')
       }
@@ -233,14 +171,8 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
   }, [tab])
 
   const doVacuum = async () => {
-    const tgt = vacTable.trim()
-      ? (schema ? `"${schema}"."${vacTable.trim()}"` : `"${vacTable.trim()}"`)
-      : (schema ? `"${schema}"` : null)
-
-    let sql = vacMode
-    if (vacVerbose && vacMode !== 'ANALYZE') sql += ' (VERBOSE)'
-    if (tgt) sql += ` ${tgt}`
-    else if (!tgt && vacMode === 'VACUUM FULL') sql = 'VACUUM FULL'
+    const { target } = strategy.panels.maintenance.vacuumTarget(schema, vacTable)
+    const sql = strategy.panels.maintenance.vacuum(vacMode, vacVerbose, target)
 
     const warningMsg = vacMode === 'VACUUM FULL'
       ? `⚠ VACUUM FULL 会持有 ACCESS EXCLUSIVE 锁，期间无法读写，并需要约 2× 磁盘空间！\n\n执行：${sql}\n\n确认继续？`
@@ -256,10 +188,7 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
 
   const doReindex = async () => {
     if (!reindexName.trim()) { setMsg('请输入目标名称'); return }
-    const concurrent = reindexConcurrently ? ' CONCURRENTLY' : ''
-    const sql = `REINDEX${concurrent} ${reindexTarget} ${
-      schema && reindexTarget !== 'DATABASE' ? `"${schema}"."${reindexName.trim()}"` : `"${reindexName.trim()}"`
-    }`
+    const sql = strategy.panels.maintenance.reindex(reindexTarget, schema, reindexName, reindexConcurrently)
     if (!window.confirm(`确认执行：${sql}${!reindexConcurrently ? '\n\n⚠ 非 CONCURRENTLY 模式会锁写，建议使用 CONCURRENTLY（需 PG 12+）' : ''}`)) return
 
     setRunning(true); setMsg(''); setError('')
@@ -336,11 +265,7 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
               </div>
 
               <div style={{ fontSize: 12, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', background: 'var(--surface-2)', padding: '8px 12px', borderRadius: 6 }}>
-                {vacMode}{vacVerbose && vacMode !== 'ANALYZE' ? ' (VERBOSE)' : ''} {
-                  vacTable.trim()
-                    ? (schema ? `"${schema}"."${vacTable.trim()}"` : `"${vacTable.trim()}"`)
-                    : (schema ? `"${schema}"` : '<当前 search_path>')
-                }
+                {strategy.panels.maintenance.vacuumPreview(vacMode, vacVerbose, schema, vacTable)}
               </div>
 
               <button onClick={doVacuum} disabled={running}
@@ -479,7 +404,7 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
 
                 {(!repackExt?.hasPgRepack && !repackExt?.hasPgSqueeze) && (
                   <div style={{ padding: '10px 14px', background: 'rgba(234,88,12,0.07)', border: '1px solid rgba(234,88,12,0.2)', borderRadius: 8, fontSize: 12, color: 'var(--warning)' }}>
-                    两个扩展均未安装。安装方法：<code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>apt install postgresql-14-repack</code> 或 <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>yum install pg_repack14</code>，然后 <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>CREATE EXTENSION pg_repack;</code>
+                    两个扩展均未安装。安装方法：<code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>apt install postgresql-14-repack</code> 或 <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>yum install pg_repack14</code>，然后 <code style={{ background: 'rgba(0,0,0,0.1)', borderRadius: 3, padding: '1px 5px' }}>{strategy.panels.maintenance.repackInstallSql}</code>
                   </div>
                 )}
 
@@ -523,10 +448,7 @@ export default function PgMaintenancePanel({ connectionId, schema, onClose, embe
 
                 {/* 命令预览 */}
                 {(() => {
-                  const tFlag = repackTable.trim() ? `-t ${repackTable.trim()}` : ''
-                  const cmd = repackTool === 'pg_repack'
-                    ? `pg_repack -h ${repackDbHost} -p ${repackDbPort} -U ${repackDbUser || '<user>'} -d ${repackDbName || '<dbname>'} ${tFlag} --no-order`
-                    : `# pg_squeeze 通过 SQL 调用扩展函数\n-- 选择要压缩的表：\nSELECT squeeze.squeeze_table('${(repackTable.trim() || 'public.your_table').replace('.', "', '")}');`
+                  const cmd = strategy.panels.maintenance.repackCommand(repackTool, repackDbHost, repackDbPort, repackDbUser, repackDbName, repackTable)
                   return (
                     <div style={{ background: 'var(--surface-2)', borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 10px', borderBottom: '1px solid var(--border)' }}>

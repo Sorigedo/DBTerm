@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Layers, ChevronRight, AlertTriangle, Plus, Scissors } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   schema?: string
   onClose: () => void
@@ -29,9 +32,8 @@ interface PartitionChild {
   isSubPartitioned: boolean
 }
 
-const STRATEGY_LABEL: Record<string, string> = { r: 'RANGE', l: 'LIST', h: 'HASH' }
-
-export default function PgPartitionPanel({ connectionId, schema, onClose, onRunSql, embedded }: Props) {
+export default function PgPartitionPanel({ connectionId, connType, schema, onClose, onRunSql, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tables, setTables] = useState<PartitionedTable[]>([])
@@ -65,24 +67,8 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
   const loadTables = async () => {
     setLoading(true); setError('')
     try {
-      const schemaFilter = schema ? `AND n.nspname = '${schema.replace(/'/g, "''")}'` : ''
-      const res = await q(`SELECT n.nspname, c.relname,
-          pt.partstrat::text,
-          pg_get_partkeydef(c.oid),
-          (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)::int
-        FROM pg_partitioned_table pt
-        JOIN pg_class c ON c.oid = pt.partrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind = 'p'
-        ${schemaFilter}
-        ORDER BY n.nspname, c.relname`)
-      const list = res.rows.map(r => ({
-        schemaName:   String(r[0] ?? ''),
-        tableName:    String(r[1] ?? ''),
-        partStrategy: String(r[2] ?? ''),
-        partKeyExpr:  String(r[3] ?? ''),
-        partCount:    Number(r[4] ?? 0),
-      }))
+      const res = await q(strategy.panels.partition.query('tables', schema ?? ''))
+      const list = strategy.panels.partition.mapTables(res.rows)
       setTables(list)
       if (list.length > 0 && !selected) loadChildren(list[0])
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
@@ -92,25 +78,8 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
     setSelected(tbl)
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT n.nspname, c.relname,
-          pg_get_expr(c.relpartbound, c.oid),
-          EXISTS(SELECT 1 FROM pg_inherits pi WHERE pi.inhparent = c.oid) AS is_sub_partitioned,
-          c.reltuples::bigint,
-          pg_total_relation_size(c.oid) / 1024 / 1024
-        FROM pg_inherits i
-        JOIN pg_class c ON c.oid = i.inhrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE i.inhparent = (SELECT c2.oid FROM pg_class c2 JOIN pg_namespace n2 ON n2.oid = c2.relnamespace WHERE n2.nspname = '${tbl.schemaName.replace(/'/g, "''")}' AND c2.relname = '${tbl.tableName.replace(/'/g, "''")}')
-        ORDER BY c.relname`)
-      setChildren(res.rows.map(r => ({
-        schemaName:        String(r[0] ?? ''),
-        tableName:         String(r[1] ?? ''),
-        partBound:         String(r[2] ?? ''),
-        isSubPartitioned:  r[3] === 't' || r[3] === 'true',
-        rowEstimate:       Number(r[4] ?? 0),
-        sizeMb:            Number(r[5] ?? 0),
-        isLeaf:            r[3] !== 't' && r[3] !== 'true',
-      })))
+      const res = await q(strategy.panels.partition.query('children', tbl.schemaName, tbl.tableName))
+      setChildren(strategy.panels.partition.mapChildren(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
@@ -123,21 +92,19 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
       `DETACH PARTITION 后该表将变为独立普通表，不再属于 "${selected.schemaName}"."${selected.tableName}"。\n` +
       `PG14+ 可用 DETACH PARTITION CONCURRENTLY 减少锁等待。`
     )) return
-    const sql = `ALTER TABLE "${selected.schemaName}"."${selected.tableName}" DETACH PARTITION "${childSchema}"."${childTable}";`
+    const sql = strategy.panels.partition.detach(selected.schemaName, selected.tableName, childSchema, childTable)
     if (onRunSql) { onRunSql(sql); onClose() }
   }
 
   const doAttach = () => {
     if (!selected || !attachTable.trim()) return
-    const sql = `ALTER TABLE "${selected.schemaName}"."${selected.tableName}" ATTACH PARTITION ${attachTable.trim()} ${attachBound.trim()};`
+    const sql = strategy.panels.partition.attach(selected.schemaName, selected.tableName, attachTable, attachBound)
     if (onRunSql) { onRunSql(sql); onClose() }
   }
 
   const doCreate = () => {
     if (!selected || !createName.trim() || !createBound.trim()) return
-    const strategy = STRATEGY_LABEL[selected.partStrategy] ?? 'RANGE'
-    const sql = `CREATE TABLE "${selected.schemaName}"."${createName.trim()}" PARTITION OF "${selected.schemaName}"."${selected.tableName}" ${createBound.trim()};`
-    void strategy
+    const sql = strategy.panels.partition.create(selected.schemaName, selected.tableName, createName, createBound)
     if (onRunSql) { onRunSql(sql); onClose() }
   }
 
@@ -177,7 +144,7 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Layers size={11} color="var(--accent)" />
                   <span style={{ fontSize: 12, color: 'var(--text-bright)', fontFamily: 'var(--font-mono)', fontWeight: 600, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.tableName}</span>
-                  <span style={{ fontSize: 10, fontWeight: 700, color: stratColor(t.partStrategy) }}>{STRATEGY_LABEL[t.partStrategy] ?? t.partStrategy}</span>
+                  <span style={{ fontSize: 10, fontWeight: 700, color: stratColor(t.partStrategy) }}>{strategy.panels.partition.mapStrategy(t.partStrategy)}</span>
                 </div>
                 <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2, paddingLeft: 17 }}>{t.schemaName} · {t.partCount} 个分区</div>
               </div>
@@ -191,7 +158,7 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
                 <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border-subtle)', flexShrink: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: 13, color: 'var(--text-bright)' }}>{selected.schemaName}.{selected.tableName}</span>
-                    <span style={{ fontSize: 11, fontWeight: 700, color: stratColor(selected.partStrategy), background: `${stratColor(selected.partStrategy)}15`, padding: '2px 7px', borderRadius: 4 }}>{STRATEGY_LABEL[selected.partStrategy] ?? selected.partStrategy}</span>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: stratColor(selected.partStrategy), background: `${stratColor(selected.partStrategy)}15`, padding: '2px 7px', borderRadius: 4 }}>{strategy.panels.partition.mapStrategy(selected.partStrategy)}</span>
                     <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>BY {selected.partKeyExpr}</span>
                     <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
                       <button
@@ -286,12 +253,12 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
                     分区条件（FOR VALUES...）
                   </label>
                   <input value={attachBound} onChange={e => setAttachBound(e.target.value)}
-                    placeholder={selected.partStrategy === 'r' ? "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')" : selected.partStrategy === 'l' ? "FOR VALUES IN ('CN', 'US')" : "FOR VALUES WITH (MODULUS 4, REMAINDER 0)"}
+                    placeholder={strategy.panels.partition.boundPlaceholder(selected.partStrategy, false)}
                     style={{ width: '100%', padding: '6px 10px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--surface-2)', color: 'var(--text)' }} />
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)', background: 'var(--surface-2)', padding: '8px 10px', borderRadius: 6, marginBottom: 16, fontFamily: 'var(--font-mono)' }}>
-                ALTER TABLE "{selected.schemaName}"."{selected.tableName}" ATTACH PARTITION {attachTable || '<table>'} {attachBound || '<FOR VALUES...>'};
+                {strategy.panels.partition.attachPreview(selected.schemaName, selected.tableName, attachTable || '<table>', attachBound || '<FOR VALUES...>')}
               </div>
               <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                 <button onClick={() => setShowAttach(false)} style={{ padding: '6px 14px', borderRadius: 6, fontSize: 12, background: 'var(--surface-2)', border: '1px solid var(--border)', color: 'var(--text)' }}>取消</button>
@@ -317,12 +284,12 @@ export default function PgPartitionPanel({ connectionId, schema, onClose, onRunS
                 <div>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>分区条件（FOR VALUES...）</label>
                   <input value={createBound} onChange={e => setCreateBound(e.target.value)}
-                    placeholder={selected.partStrategy === 'r' ? "FOR VALUES FROM ('2025-01-01') TO ('2025-04-01')" : selected.partStrategy === 'l' ? "FOR VALUES IN ('A', 'B')" : "FOR VALUES WITH (MODULUS 4, REMAINDER 1)"}
+                    placeholder={strategy.panels.partition.boundPlaceholder(selected.partStrategy, true)}
                     style={{ width: '100%', padding: '6px 10px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--surface-2)', color: 'var(--text)' }} />
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)', background: 'var(--surface-2)', padding: '8px 10px', borderRadius: 6, marginBottom: 8, fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                CREATE TABLE "{selected.schemaName}"."{createName || '<name>'}" PARTITION OF "{selected.schemaName}"."{selected.tableName}" {createBound || '<FOR VALUES...>'};
+                {strategy.panels.partition.createPreview(selected.schemaName, selected.tableName, createName || '<name>', createBound || '<FOR VALUES...>')}
               </div>
               <div style={{ padding: '6px 10px', background: 'rgba(234,88,12,0.06)', borderRadius: 6, fontSize: 11, color: 'var(--warning)', marginBottom: 16, display: 'flex', gap: 6, alignItems: 'flex-start' }}>
                 <AlertTriangle size={11} style={{ flexShrink: 0, marginTop: 1 }} />

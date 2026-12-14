@@ -4,64 +4,58 @@ import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { X, Loader2, FileText, Table2, Play, Import } from 'lucide-react'
 import SearchableSelect from './SearchableSelect'
+import type { ConnType } from '../../types'
+import { selectDuckFileQueryStrategy, type DuckFileQuerySupportedStrategy } from './duckFileQueryStrategy'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   filePath: string
   onInsertSql: (sql: string) => void
   onClose: () => void
 }
 
-interface QueryResult {
-  columns: string[]
-  rows: (string | null)[][]
-}
-
-const EXT_FUNC_MAP: Record<string, string> = {
-  parquet: 'read_parquet',
-  csv:  'read_csv_auto',
-  tsv:  'read_csv_auto',
-  json: 'read_json_auto',
-  jsonl:'read_json_auto',
-  xlsx: 'read_excel',
-  xls:  'read_excel',
-}
-
-function getExt(path: string) {
-  return path.split('.').pop()?.toLowerCase() ?? ''
-}
-
-function buildReadSql(path: string, opts: { delim: string; header: boolean; skip: number; hive?: boolean }) {
-  const p = path.replace(/\\/g, '/').replace(/'/g, "''")
-  const ext = getExt(path.replace(/[*?[\]]/g, '')) // 去掉 glob 字符再取扩展名
-  const fn  = EXT_FUNC_MAP[ext] ?? 'read_parquet'
-
-  if (fn === 'read_csv_auto') {
-    const args = [`'${p}'`]
-    if (opts.delim !== 'auto') args.push(`delim='${opts.delim}'`)
-    if (!opts.header)           args.push(`header=false`)
-    if (opts.skip > 0)          args.push(`skip=${opts.skip}`)
-    if (opts.hive)              args.push(`hive_partitioning=true`)
-    return `${fn}(${args.join(', ')})`
+export default function DuckFileQueryDialog({ connectionId, connType, filePath, onInsertSql, onClose }: Props) {
+  const strategy = selectDuckFileQueryStrategy(connType)
+  if (!strategy.supported) {
+    return createPortal(
+      <div className="modal-overlay" style={{ zIndex: 9999 }} onMouseDown={onClose}>
+        <div className="cdlg-box" onMouseDown={e => e.stopPropagation()} style={{ width: 420, padding: 24, borderRadius: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <span style={{ color: 'var(--text)', fontSize: 13 }}>{strategy.message}</span>
+            <button onClick={onClose} aria-label="关闭"><X size={14} /></button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )
   }
-  const args = [`'${p}'`]
-  if (opts.hive) args.push(`hive_partitioning=true`)
-  return args.length > 1 ? `${fn}(${args.join(', ')})` : `${fn}('${p}')`
+  return <DuckFileQueryDialogSupported
+    connectionId={connectionId}
+    filePath={filePath}
+    onInsertSql={onInsertSql}
+    onClose={onClose}
+    strategy={strategy}
+  />
 }
 
-export default function DuckFileQueryDialog({ connectionId, filePath, onInsertSql, onClose }: Props) {
+function DuckFileQueryDialogSupported({
+  connectionId,
+  filePath,
+  onInsertSql,
+  onClose,
+  strategy,
+}: Pick<Props, 'connectionId' | 'filePath' | 'onInsertSql' | 'onClose'> & { strategy: DuckFileQuerySupportedStrategy }) {
   const [pathOrGlob, setPathOrGlob] = useState(filePath.replace(/\\/g, '/'))
-  const ext = getExt(pathOrGlob.replace(/[*?[\]]/g, ''))
-  const fn  = EXT_FUNC_MAP[ext] ?? 'read_parquet'
-  const isCsv = fn === 'read_csv_auto'
+  const { ext, fn, isCsv } = strategy.fileInfo(pathOrGlob)
   const hasGlob = /[*?[\]]/.test(pathOrGlob)
 
   const [delim,  setDelim]  = useState<'auto' | ',' | '\t' | '|' | ';'>('auto')
   const [header, setHeader] = useState(true)
   const [skip,   setSkip]   = useState(0)
   const [hive,   setHive]   = useState(false)
-  const [schema, setSchema] = useState<QueryResult | null>(null)
-  const [preview, setPreview] = useState<QueryResult | null>(null)
+  const [schema, setSchema] = useState<Awaited<ReturnType<typeof strategy.loadPreview>>['schema'] | null>(null)
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof strategy.loadPreview>>['preview'] | null>(null)
   const [loading, setLoading] = useState(false)
   const [error,   setError]   = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'schema' | 'preview' | 'import'>('schema')
@@ -75,33 +69,22 @@ export default function DuckFileQueryDialog({ connectionId, filePath, onInsertSq
   const [importDone, setImportDone]   = useState(false)
   const [importErr,  setImportErr]    = useState<string | null>(null)
 
-  const readExpr = buildReadSql(pathOrGlob, { delim, header, skip, hive })
+  const readExpr = strategy.buildReadSql(pathOrGlob, { delim, header, skip, hive })
 
   const loadPreview = useCallback(async () => {
     setLoading(true); setError(null); setSchema(null); setPreview(null)
     try {
-      const [sc, pv] = await Promise.all([
-        invoke<QueryResult>('execute_query', {
-          id: connectionId,
-          sql: `DESCRIBE SELECT * FROM ${readExpr}`,
-          limit: 200,
-        }),
-        invoke<QueryResult>('execute_query', {
-          id: connectionId,
-          sql: `SELECT * FROM ${readExpr} LIMIT 5`,
-          limit: 10,
-        }),
-      ])
-      setSchema(sc)
-      setPreview(pv)
+      const result = await strategy.loadPreview({ connectionId, readExpr, invoke })
+      setSchema(result.schema)
+      setPreview(result.preview)
     } catch (e) { setError(String(e)) }
     finally { setLoading(false) }
-  }, [connectionId, readExpr])
+  }, [connectionId, readExpr, strategy])
 
   useEffect(() => { loadPreview() }, [loadPreview])
 
   const insertQuery = (limit = 100) => {
-    const sql = `SELECT *\nFROM ${readExpr}\nLIMIT ${limit}`
+    const sql = strategy.buildSelectSql(readExpr, limit)
     onInsertSql(sql)
   }
 
@@ -109,14 +92,11 @@ export default function DuckFileQueryDialog({ connectionId, filePath, onInsertSq
     if (!importName.trim()) return
     setImporting(true); setImportErr(null); setImportDone(false)
     try {
-      const stmt = importMode === 'table'
-        ? `CREATE TABLE "${importName.trim().replace(/"/g, '""')}" AS SELECT * FROM ${readExpr}`
-        : `CREATE VIEW "${importName.trim().replace(/"/g, '""')}" AS SELECT * FROM ${readExpr}`
-      await invoke('execute_query', { id: connectionId, sql: stmt })
+      await strategy.importObject({ connectionId, importName, mode: importMode, readExpr, invoke })
       setImportDone(true)
     } catch (e) { setImportErr(String(e)) }
     finally { setImporting(false) }
-  }, [connectionId, readExpr, importName, importMode])
+  }, [connectionId, readExpr, importName, importMode, strategy])
 
   const fileName = pathOrGlob.split(/[/\\]/).pop() ?? pathOrGlob
 

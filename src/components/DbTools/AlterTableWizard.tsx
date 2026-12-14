@@ -2,27 +2,10 @@
 import { createPortal } from 'react-dom'
 import { Plus, Trash2, X, AlertTriangle, Loader2, Eye } from 'lucide-react'
 import type { ConnType } from '../../types'
-import { qid, tableRef as tableRefDialect, isMysqlFamily, isPgFamily, sqlServerRename } from '../../utils/sqlDialect'
-import { mysqlExistingColumnAlter } from './alterTableSafety'
 import { executeDuckAlter, DuckAlterOutcomeUnknown } from './duckAlterExecution'
+import { buildAlterWizardSql, buildDuckAlterStatements, selectAlterTableWizardStrategy, type AlterWizardColumn } from './alterTableWizardStrategy'
 
-interface ColumnDef {
-  name: string
-  dataType: string
-  nullable: boolean
-  defaultValue: string
-  comment: string
-  key: string
-  _id: string
-  _deleted: boolean
-  _isNew: boolean
-  _original?: { name: string; dataType: string; nullable: boolean; defaultValue: string; comment: string }
-  // MariaDB 专属（只读：_isPersistent/_isVirtual；可编辑：_invisible）
-  _invisible?: boolean
-  _invisibleOrig?: boolean
-  _isPersistent?: boolean
-  _isVirtual?: boolean
-}
+type ColumnDef = AlterWizardColumn
 
 interface MariaTableExtraInfo {
   engine: string
@@ -42,175 +25,7 @@ interface Props {
 
 function uid() { return `col-${Date.now()}-${Math.random().toString(36).slice(2)}` }
 
-// DuckDB 使用双引号标识符，且每个变更需要单独的 ALTER TABLE 语句
-function buildDuckAlterStatements(schema: string, table: string, cols: ColumnDef[]): string[] {
-  const q = (s: string) => '"' + s.replace(/"/g, '""') + '"'
-  const tref = schema ? `${q(schema)}.${q(table)}` : q(table)
-  const stmts: string[] = []
 
-  for (const col of cols) {
-    if (col._isNew && !col._deleted) {
-      const nullStr = col.nullable ? '' : ' NOT NULL'
-      const defStr = col.defaultValue ? ` DEFAULT '${col.defaultValue.replace(/'/g, "''")}'` : ''
-      stmts.push(`ALTER TABLE ${tref} ADD COLUMN ${q(col.name)} ${col.dataType || 'VARCHAR'}${nullStr}${defStr};`)
-    } else if (col._deleted && !col._isNew) {
-      stmts.push(`ALTER TABLE ${tref} DROP COLUMN ${q(col._original?.name ?? col.name)};`)
-    } else if (!col._isNew && !col._deleted && col._original) {
-      const orig = col._original
-      const nameChanged = col.name !== orig.name
-      const typeChanged = col.dataType !== orig.dataType
-      const nullChanged = col.nullable !== orig.nullable
-      const defChanged  = col.defaultValue !== orig.defaultValue
-
-      if (nameChanged) {
-        stmts.push(`ALTER TABLE ${tref} RENAME COLUMN ${q(orig.name)} TO ${q(col.name)};`)
-      }
-      if (typeChanged) {
-        stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(col.name)} TYPE ${col.dataType};`)
-      }
-      if (nullChanged) {
-        stmts.push(col.nullable
-          ? `ALTER TABLE ${tref} ALTER COLUMN ${q(col.name)} DROP NOT NULL;`
-          : `ALTER TABLE ${tref} ALTER COLUMN ${q(col.name)} SET NOT NULL;`)
-      }
-      if (defChanged) {
-        if (col.defaultValue) {
-          stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(col.name)} SET DEFAULT '${col.defaultValue.replace(/'/g, "''")}';`)
-        } else {
-          stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(col.name)} DROP DEFAULT;`)
-        }
-      }
-    }
-  }
-  return stmts
-}
-
-// SQL Server：每个变更独立语句；ALTER COLUMN 需带类型；改名走 sp_rename；默认值为命名约束
-function buildSqlServerAlter(schema: string, table: string, cols: ColumnDef[], connType: ConnType): string {
-  const tref = tableRefDialect(connType, schema, table)
-  const q = (s: string) => qid(connType, s)
-  const lit = (v: string) => `'${v.replace(/'/g, "''")}'`
-  const stmts: string[] = []
-  for (const col of cols) {
-    if (col._isNew && !col._deleted) {
-      let s = `ALTER TABLE ${tref} ADD ${q(col.name)} ${col.dataType || 'NVARCHAR(255)'}`
-      if (col.defaultValue) s += ` DEFAULT ${lit(col.defaultValue)}`
-      s += col.nullable ? '' : ' NOT NULL'
-      stmts.push(s + ';')
-    } else if (col._deleted && !col._isNew) {
-      stmts.push(`ALTER TABLE ${tref} DROP COLUMN ${q(col._original?.name ?? col.name)};`)
-    } else if (!col._isNew && !col._deleted && col._original) {
-      const orig = col._original
-      const type = col.dataType || orig.dataType
-      if (col.dataType !== orig.dataType || col.nullable !== orig.nullable)
-        stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(orig.name)} ${type}${col.nullable ? ' NULL' : ' NOT NULL'};`)
-      if (col.defaultValue !== orig.defaultValue && col.defaultValue)
-        stmts.push(`ALTER TABLE ${tref} ADD DEFAULT ${lit(col.defaultValue)} FOR ${q(orig.name)};`)
-      if (col.name !== orig.name)
-        stmts.push(sqlServerRename(schema, table, col.name, orig.name))
-    }
-  }
-  return stmts.length === 0 ? '-- 无变更' : stmts.join('\n')
-}
-
-// Oracle / 达梦 Oracle 模式：ADD/MODIFY 用括号包列；改名 RENAME COLUMN；注释 COMMENT ON
-function buildOracleAlter(schema: string, table: string, cols: ColumnDef[], connType: ConnType): string {
-  const tref = tableRefDialect(connType, schema, table)
-  const q = (s: string) => qid(connType, s)
-  const lit = (v: string) => `'${v.replace(/'/g, "''")}'`
-  const stmts: string[] = []
-  for (const col of cols) {
-    if (col._isNew && !col._deleted) {
-      let inner = `${q(col.name)} ${col.dataType || 'VARCHAR2(255)'}`
-      if (col.defaultValue) inner += ` DEFAULT ${lit(col.defaultValue)}`
-      if (!col.nullable) inner += ' NOT NULL'
-      stmts.push(`ALTER TABLE ${tref} ADD (${inner});`)
-    } else if (col._deleted && !col._isNew) {
-      stmts.push(`ALTER TABLE ${tref} DROP COLUMN ${q(col._original?.name ?? col.name)};`)
-    } else if (!col._isNew && !col._deleted && col._original) {
-      const orig = col._original
-      const mod: string[] = []
-      if (col.dataType !== orig.dataType) mod.push(col.dataType)
-      if (col.nullable !== orig.nullable) mod.push(col.nullable ? 'NULL' : 'NOT NULL')
-      if (col.defaultValue !== orig.defaultValue) mod.push(col.defaultValue ? `DEFAULT ${lit(col.defaultValue)}` : 'DEFAULT NULL')
-      if (mod.length) stmts.push(`ALTER TABLE ${tref} MODIFY (${q(orig.name)} ${mod.join(' ')});`)
-      if (col.comment !== orig.comment && col.comment)
-        stmts.push(`COMMENT ON COLUMN ${tref}.${q(orig.name)} IS ${lit(col.comment)};`)
-      if (col.name !== orig.name)
-        stmts.push(`ALTER TABLE ${tref} RENAME COLUMN ${q(orig.name)} TO ${q(col.name)};`)
-    }
-  }
-  return stmts.length === 0 ? '-- 无变更' : stmts.join('\n')
-}
-
-function buildAlterSql(schema: string, table: string, cols: ColumnDef[], connType: ConnType | undefined, isMaria = false): string {
-  const tref = tableRefDialect(connType ?? 'mysql', schema, table)
-  const q = (s: string) => qid(connType ?? 'mysql', s)
-  const isMy = isMysqlFamily(connType ?? 'mysql')
-  const isPg = isPgFamily(connType ?? 'mysql')
-
-  if (connType === 'sqlServer') return buildSqlServerAlter(schema, table, cols, connType)
-  if (connType === 'oracle')    return buildOracleAlter(schema, table, cols, connType)
-
-  if (isPg) {
-    // PG：各类型修改需独立 ALTER TABLE 语句
-    const stmts: string[] = []
-    for (const col of cols) {
-      if (col._isNew && !col._deleted) {
-        const def = `${q(col.name)} ${col.dataType || 'VARCHAR(255)'}` +
-          (col.nullable ? '' : ' NOT NULL') +
-          (col.defaultValue ? ` DEFAULT '${col.defaultValue.replace(/'/g, "''")}'` : '')
-        stmts.push(`ALTER TABLE ${tref} ADD COLUMN ${def};`)
-      } else if (col._deleted && !col._isNew) {
-        stmts.push(`ALTER TABLE ${tref} DROP COLUMN ${q(col._original?.name ?? col.name)};`)
-      } else if (!col._isNew && !col._deleted) {
-        const orig = col._original
-        if (!orig) continue
-        if (col.dataType !== orig.dataType)
-          stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(orig.name)} TYPE ${col.dataType};`)
-        if (col.nullable !== orig.nullable)
-          stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(orig.name)} ${col.nullable ? 'DROP' : 'SET'} NOT NULL;`)
-        if (col.defaultValue !== orig.defaultValue) {
-          if (col.defaultValue)
-            stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(orig.name)} SET DEFAULT '${col.defaultValue.replace(/'/g, "''")}';`)
-          else
-            stmts.push(`ALTER TABLE ${tref} ALTER COLUMN ${q(orig.name)} DROP DEFAULT;`)
-        }
-        if (col.name !== orig.name)
-          stmts.push(`ALTER TABLE ${tref} RENAME COLUMN ${q(orig.name)} TO ${q(col.name)};`)
-        if (col.comment !== orig.comment && col.comment)
-          stmts.push(`COMMENT ON COLUMN ${tref}.${q(col.name)} IS '${col.comment.replace(/'/g, "''")}';`)
-      }
-    }
-    return stmts.length === 0 ? '-- 无变更' : stmts.join('\n')
-  }
-
-  // MySQL / MariaDB：列摘要不包含完整定义，现有列只允许无损重命名。
-  const parts: string[] = []
-  for (const col of cols) {
-    const invSuffix = isMaria && col._invisible ? ' INVISIBLE' : ''
-    if (col._isNew && !col._deleted) {
-      const colDef = `${q(col.name)} ${col.dataType || 'VARCHAR(255)'}` +
-        (col.nullable ? '' : ' NOT NULL') +
-        (col.defaultValue ? ` DEFAULT '${col.defaultValue.replace(/'/g, "''")}'` : '') +
-        (isMy && col.comment ? ` COMMENT '${col.comment.replace(/'/g, "''")}'` : '') +
-        invSuffix
-      parts.push(`  ADD COLUMN ${colDef}`)
-    } else if (col._deleted && !col._isNew) {
-      parts.push(`  DROP COLUMN ${q(col._original?.name ?? col.name)}`)
-    } else if (!col._isNew && !col._deleted) {
-      const orig = col._original
-      if (!orig) continue
-      const invisibleChanged = isMaria && col._invisible !== col._invisibleOrig
-      const change = mysqlExistingColumnAlter(connType ?? 'mysql', orig, col, invisibleChanged)
-      if (change.error) return `-- ${change.error}`
-      if (change.sql) parts.push(`  ${change.sql}`)
-    }
-  }
-
-  if (parts.length === 0) return '-- 无变更'
-  return `ALTER TABLE ${tref}\n${parts.join(',\n')};`
-}
 
 export default function AlterTableWizard(props: Props) {
   // 目标改变即建立新的编辑会话，列摘要、预览和确认状态不可跨表复用。
@@ -243,7 +58,7 @@ function AlterTableWizardSession({ connectionId, schema, table, connType, onClos
   // MA4.3 — MariaDB 应用期 (PERIOD FOR)
   const [mariaPeriods, setMariaPeriods] = useState<{ name: string; start: string; end: string }[]>([])
 
-  const sql = buildAlterSql(schema, table, cols, connType, isMaria)
+  const sql = buildAlterWizardSql(schema, table, cols, connType, isMaria)
   const duckSqls = isDuck ? buildDuckAlterStatements(schema, table, cols) : []
   const duckExecutingRef = useRef(false)
   const [duckOutcomeUnknown, setDuckOutcomeUnknown] = useState(false)
@@ -292,18 +107,10 @@ function AlterTableWizardSession({ connectionId, schema, table, connType, onClos
       try {
         const { invoke } = await import('@tauri-apps/api/core')
         type R = { columns: string[]; rows: (string | null)[][] }
-        const tref = tableRefDialect(connType, schema, table)
-        const res = await invoke<R>('execute_query', { id: connectionId, sql: `SHOW CREATE TABLE ${tref}` })
+        const periodStrategy = selectAlterTableWizardStrategy(connType).mariaPeriodMetadata!
+        const res = await invoke<R>('execute_query', { id: connectionId, sql: periodStrategy.buildQuery(schema, table) })
         if (!active) return
-        const ddl = res.rows[0]?.[1] ?? ''
-        // PERIOD FOR apptime (start_col, end_col)
-        const periodRe = /PERIOD\s+FOR\s+`?(\w+)`?\s*\(`?(\w+)`?,\s*`?(\w+)`?\)/gi
-        const found: { name: string; start: string; end: string }[] = []
-        let m: RegExpExecArray | null
-        while ((m = periodRe.exec(ddl)) !== null) {
-          found.push({ name: m[1], start: m[2], end: m[3] })
-        }
-        setMariaPeriods(found)
+        setMariaPeriods(periodStrategy.parse(res.rows))
       } catch { /* PERIOD FOR 解析失败不阻断流程 */ }
     })()
     return () => { active = false }

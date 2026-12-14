@@ -5,6 +5,7 @@ import SearchableSelect from '../DbTools/SearchableSelect'
 import { formatDuration } from '../../utils/formatDuration'
 import { registerExportRestoreHandler, unregisterExportCancelHandler, unregisterExportRestoreHandler, useExportTaskStore } from '../../stores/exportTaskStore'
 import { registerStreamExportCancellation, shouldPublishExportProgress, updateExportTaskFromProgress } from '../../utils/exportTasks'
+import { boundedRowBatches, boundedTextChunks, formatCachedTextChunks, type ExportFormat } from './exportDialogStrategy'
 
 interface Props {
   connectionId: string
@@ -17,7 +18,7 @@ interface Props {
   resultSets?: Array<{ sql: string; result: { columns: string[]; rows: (string | null)[][] } }>
 }
 
-type Format   = 'csv' | 'tsv' | 'jsonl' | 'sql' | 'json' | 'md' | 'xlsx' | 'parquet'
+type Format   = ExportFormat
 type Encoding = 'utf8' | 'utf8bom' | 'gbk'
 type Phase    = 'config' | 'running' | 'done' | 'error' | 'cancelled'
 
@@ -30,29 +31,6 @@ interface ProgressEvt {
   cancelled: boolean
   error: string | null
   phase?: 'query' | 'writing'
-}
-
-function cachedCsv(v: string | null): string {
-  if (v === null) return ''
-  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
-}
-
-function cachedSql(v: string | null): string {
-  if (v === null) return 'NULL'
-  if (/^-?\d+(\.\d+)?$/.test(v)) return v
-  return `'${v.replace(/'/g, "''")}'`
-}
-
-function cachedText(result: { columns: string[]; rows: (string | null)[][] }, format: Format, table: string): string {
-  const { columns, rows } = result
-  if (format === 'csv') return `${columns.map(cachedCsv).join(',')}\n${rows.map(row => row.map(cachedCsv).join(',')).join('\n')}\n`
-  if (format === 'tsv') return `${columns.map(cachedCsv).join('\t')}\n${rows.map(row => row.map(cachedCsv).join('\t')).join('\n')}\n`
-  if (format === 'json') return JSON.stringify(rows.map(row => Object.fromEntries(columns.map((c, i) => [c, row[i] ?? null]))), null, 2)
-  if (format === 'jsonl') return `${rows.map(row => JSON.stringify(Object.fromEntries(columns.map((c, i) => [c, row[i] ?? null])))).join('\n')}\n`
-  if (format === 'sql') return `${rows.map(row => `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${row.map(cachedSql).join(', ')});`).join('\n')}\n`
-  const header = `| ${columns.join(' | ')} |`
-  const divider = `| ${columns.map(c => '-'.repeat(Math.max(c.length, 3))).join(' | ')} |`
-  return `${[header, divider, ...rows.map(row => `| ${row.map(v => (v ?? 'NULL').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ')).join(' | ')} |`)].join('\n')}\n`
 }
 
 interface DuckCopyResult {
@@ -208,7 +186,7 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
       connId: connectionId,
       label: `${guessTableName(sqlText)} · ${FORMAT_OPTS.find(item => item.value === format)?.label ?? format}`,
       filePath: filePath.trim(),
-      cancelable: resultSets.length !== 1,
+      cancelable: true,
       message: '正在执行查询…',
     })
     const token = taskId.replace(/[^A-Za-z0-9]/g, '')
@@ -225,58 +203,131 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
       try {
         const { invoke } = await import('@tauri-apps/api/core')
         if (format === 'xlsx') {
-          const xlsx = await import('xlsx')
-          const ws = xlsx.utils.aoa_to_sheet([cached.columns, ...cached.rows])
-          const wb = xlsx.utils.book_new()
-          xlsx.utils.book_append_sheet(wb, ws, '查询结果')
-          const bytes = new Uint8Array(xlsx.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer)
-          await invoke('write_export_bytes', { filePath: filePath.trim(), data: Array.from(bytes) })
-          useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes: bytes.byteLength, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
-          setFinalRows(cached.rows.length)
-          setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: bytes.byteLength, done: true, cancelled: false, error: null })
+          let exportStarted = false
+          try {
+            await invoke('begin_cached_xlsx_export', {
+              exportId: token,
+              filePath: filePath.trim(),
+              columns: cached.columns,
+            })
+            exportStarted = true
+            for (const batch of boundedRowBatches(cached.rows)) {
+              if (cancelRequestedRef.current) throw new Error('已取消')
+              await invoke('append_cached_xlsx_export', {
+                exportId: token,
+                rows: batch.map(row => row.map(value => value ?? '')),
+              })
+            }
+            if (cancelRequestedRef.current) throw new Error('已取消')
+            const fileBytes = await invoke<number>('finish_cached_xlsx_export', { exportId: token })
+            exportStarted = false
+            useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
+            setFinalRows(cached.rows.length)
+            setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: fileBytes, done: true, cancelled: false, error: null })
+          } catch (e) {
+            if (exportStarted) {
+              try { await invoke('abort_cached_xlsx_export', { exportId: token }) } catch { /* best-effort staged-file cleanup */ }
+            }
+            throw e
+          }
         } else {
-          const content = cachedText(cached, format, insertTable)
-          await invoke('write_local_file', { path: filePath.trim(), content })
-          useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes: new Blob([content]).size, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
-          setFinalRows(cached.rows.length)
-          setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: new Blob([content]).size, done: true, cancelled: false, error: null })
+          let exportStarted = false
+          try {
+            await invoke('begin_cached_text_export', { exportId: token, filePath: filePath.trim() })
+            exportStarted = true
+            const encoder = new TextEncoder()
+            let fileBytes = 0
+            const append = async (content: string) => {
+              if (!content) return
+              fileBytes += encoder.encode(content).byteLength
+              await invoke('append_cached_text_export', { exportId: token, content })
+            }
+            for (const part of boundedTextChunks(formatCachedTextChunks(cached, format, insertTable))) {
+              if (cancelRequestedRef.current) throw new Error('已取消')
+              await append(part)
+            }
+            if (cancelRequestedRef.current) throw new Error('已取消')
+            await invoke('finish_cached_text_export', { exportId: token })
+            exportStarted = false
+            useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: cached.rows.length, fileBytes, message: `已导出 ${cached.rows.length.toLocaleString()} 行（复用已执行结果）`, finishedAt: Date.now() })
+            setFinalRows(cached.rows.length)
+            setProgress({ rows: cached.rows.length, elapsed_ms: 0, rows_per_sec: cached.rows.length, file_bytes: fileBytes, done: true, cancelled: false, error: null })
+          } catch (e) {
+            if (exportStarted) {
+              try { await invoke('abort_cached_text_export', { exportId: token }) } catch { /* best-effort staged-file cleanup */ }
+            }
+            throw e
+          }
         }
         setPhase('done')
       } catch (e) {
         const msg = String(e)
-        useExportTaskStore.getState().updateTask(taskId, { status: 'error', error: msg, message: '导出失败', finishedAt: Date.now() })
-        setErrorMsg(msg); setPhase('error')
+        if (cancelRequestedRef.current || msg.includes('已取消')) {
+          useExportTaskStore.getState().updateTask(taskId, { status: 'cancelled', message: '已取消', finishedAt: Date.now() })
+          setPhase('cancelled')
+        } else {
+          useExportTaskStore.getState().updateTask(taskId, { status: 'error', error: msg, message: '导出失败', finishedAt: Date.now() })
+          setErrorMsg(msg); setPhase('error')
+        }
       } finally {
         unregisterExportCancelHandler(taskId)
+        exportTokenRef.current = null
+        cancelRequestedRef.current = false
+        setCancelling(false)
       }
       return
     }
 
-    // 多语句结果不能交给单 SQL 流式导出（后端只会生成一个 Sheet）。
-    // 结果已在执行阶段缓存，使用同一套 SheetJS 依赖组装工作簿后写入用户选择的路径。
+    // 多语句结果复用后端流式 XLSX 写入器，避免前端再构造完整工作簿副本。
     if (format === 'xlsx' && resultSets.length > 1) {
+      let exportStarted = false
       try {
-        const xlsx = await import('xlsx')
-        const wb = xlsx.utils.book_new()
-        resultSets.forEach((item, i) => {
-          const rows = [item.result.columns, ...item.result.rows]
-          const ws = xlsx.utils.aoa_to_sheet(rows)
-          const base = `结果${i + 1}`
-          xlsx.utils.book_append_sheet(wb, ws, base.slice(0, 31))
-        })
-        const bytes = new Uint8Array(xlsx.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer)
         const { invoke } = await import('@tauri-apps/api/core')
-        await invoke('write_export_bytes', { filePath: filePath.trim(), data: Array.from(bytes) })
+        const first = resultSets[0].result
+        await invoke('begin_cached_xlsx_multi_export', {
+          exportId: token,
+          filePath: filePath.trim(),
+          columns: first.columns,
+        })
+        exportStarted = true
+        for (let i = 0; i < resultSets.length; i++) {
+          if (i > 0) {
+            const next = resultSets[i].result
+            await invoke('append_cached_xlsx_sheet', {
+              exportId: token,
+              sheetName: `结果${i + 1}`,
+              columns: next.columns,
+            })
+          }
+          for (const batch of boundedRowBatches(resultSets[i].result.rows)) {
+            if (cancelRequestedRef.current) throw new Error('已取消')
+            await invoke('append_cached_xlsx_export', {
+              exportId: token,
+              rows: batch.map(row => row.map(value => value ?? '')),
+            })
+          }
+        }
+        if (cancelRequestedRef.current) throw new Error('已取消')
+        const fileBytes = await invoke<number>('finish_cached_xlsx_export', { exportId: token })
+        exportStarted = false
         const elapsed = Math.max(1, Date.now() - exportStartRef.current)
         const rows = resultSets.reduce((n, item) => n + item.result.rows.length, 0)
         setFinalRows(rows)
-        setProgress({ rows, elapsed_ms: elapsed, rows_per_sec: Math.round(rows * 1000 / elapsed), file_bytes: bytes.byteLength, done: true, cancelled: false, error: null })
-        useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: rows, fileBytes: bytes.byteLength, message: `已导出 ${rows.toLocaleString()} 行 · ${resultSets.length} 个 Sheet`, filePath: filePath.trim(), finishedAt: Date.now() })
+        setProgress({ rows, elapsed_ms: elapsed, rows_per_sec: Math.round(rows * 1000 / elapsed), file_bytes: fileBytes, done: true, cancelled: false, error: null })
+        useExportTaskStore.getState().updateTask(taskId, { status: 'done', progressRows: rows, fileBytes, message: `已导出 ${rows.toLocaleString()} 行 · ${resultSets.length} 个 Sheet`, filePath: filePath.trim(), finishedAt: Date.now() })
         setPhase('done')
       } catch (e) {
         const msg = String(e)
-        useExportTaskStore.getState().updateTask(taskId, { status: 'error', error: msg, message: '导出失败', finishedAt: Date.now() })
-        setErrorMsg(msg); setPhase('error')
+        if (exportStarted) {
+          try { await (await import('@tauri-apps/api/core')).invoke('abort_cached_xlsx_export', { exportId: token }) } catch { /* best-effort staged-file cleanup */ }
+        }
+        if (cancelRequestedRef.current || msg.includes('已取消')) {
+          useExportTaskStore.getState().updateTask(taskId, { status: 'cancelled', message: '已取消', finishedAt: Date.now() })
+          setPhase('cancelled')
+        } else {
+          useExportTaskStore.getState().updateTask(taskId, { status: 'error', error: msg, message: '导出失败', finishedAt: Date.now() })
+          setErrorMsg(msg); setPhase('error')
+        }
       } finally {
         unregisterExportCancelHandler(taskId)
         exportTokenRef.current = null

@@ -2,30 +2,42 @@ import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, Layers, Loader2, Play } from 'lucide-react'
 import SearchableSelect from './SearchableSelect'
+import type { ConnType } from '../../types'
+import { selectDuckLakeStrategy, type DuckLakeFormat, type DuckLakeSupportedStrategy } from './duckLakeStrategy'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
 }
 
-interface QueryResult {
-  columns: string[]
-  rows: (string | null)[][]
-  rowsAffected: number
-  executionTimeMs: number
+export default function DuckLakePanel({ connectionId, connType, onClose }: Props) {
+  const strategy = selectDuckLakeStrategy(connType)
+  if (!strategy.supported) {
+    return createPortal(
+      <div className="cdlg-overlay" onMouseDown={onClose}>
+        <div className="cdlg-box" onMouseDown={e => e.stopPropagation()} style={{ width: 420, padding: 24, borderRadius: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <span style={{ color: 'var(--text)', fontSize: 13 }}>{strategy.message}</span>
+            <button onClick={onClose} aria-label="关闭"><X size={15} /></button>
+          </div>
+        </div>
+      </div>,
+      document.body,
+    )
+  }
+  return <DuckLakePanelSupported connectionId={connectionId} onClose={onClose} strategy={strategy} />
 }
 
-// 数据湖格式 → DuckDB 扩展名 + scan 函数
-const FORMATS = [
-  { value: 'iceberg', label: 'Apache Iceberg', ext: 'iceberg', scan: 'iceberg_scan' },
-  { value: 'delta',   label: 'Delta Lake',     ext: 'delta',   scan: 'delta_scan' },
-]
-
-export default function DuckLakePanel({ connectionId, onClose }: Props) {
-  const [format, setFormat] = useState('iceberg')
+function DuckLakePanelSupported({
+  connectionId,
+  onClose,
+  strategy,
+}: Pick<Props, 'connectionId' | 'onClose'> & { strategy: DuckLakeSupportedStrategy }) {
+  const [format, setFormat] = useState<DuckLakeFormat>('iceberg')
   const [path, setPath] = useState('')
   const [topN, setTopN] = useState(100)
-  const [result, setResult] = useState<QueryResult | null>(null)
+  const [result, setResult] = useState<Awaited<ReturnType<typeof strategy.preview>>['result'] | null>(null)
   const [loading, setLoading] = useState(false)
   const [stage, setStage] = useState('')
   const [error, setError] = useState('')
@@ -38,27 +50,21 @@ export default function DuckLakePanel({ connectionId, onClose }: Props) {
   }, [onClose])
 
   const run = async () => {
-    const fmt = FORMATS.find(f => f.value === format)!
     const p = path.trim()
     if (!p) { setError('请输入数据湖路径（本地路径或 s3:// 等 URI）'); return }
     setLoading(true); setError(''); setResult(null)
     try {
       const { invoke } = await import('@tauri-apps/api/core')
-      // 1. 安装 + 加载扩展（已安装则快速返回）
-      setStage(`安装 ${fmt.ext} 扩展…`)
-      try { await invoke('duckdb_install_ext', { id: connectionId, extName: fmt.ext }) } catch (e) {
-        throw new Error(`安装扩展失败：${e}`)
-      }
-      setStage(`加载 ${fmt.ext} 扩展…`)
-      await invoke('duckdb_load_ext', { id: connectionId, extName: fmt.ext })
-      // 2. 执行 scan 查询（path 单引号转义防注入）
-      setStage('读取数据…')
-      const esc = p.replace(/'/g, "''")
-      const k = Math.max(1, Math.min(10000, topN || 100))
-      const sql = `SELECT * FROM ${fmt.scan}('${esc}') LIMIT ${k}`
-      setUsedSql(sql)
-      const res = await invoke<QueryResult>('duckdb_query', { id: connectionId, sql, limit: k })
-      setResult(res)
+      const outcome = await strategy.preview({
+        connectionId,
+        format,
+        path: p,
+        topN,
+        invoke,
+        onStage: setStage,
+      })
+      setUsedSql(outcome.sql)
+      setResult(outcome.result)
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e))
     } finally {
@@ -86,8 +92,8 @@ export default function DuckLakePanel({ connectionId, onClose }: Props) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 48 }}>格式</span>
             <SearchableSelect width={180} mono={false}
-              value={format} onChange={v => { setFormat(v); setResult(null) }}
-              items={FORMATS.map(f => ({ value: f.value, label: f.label }))} />
+              value={format} onChange={v => { setFormat(v as DuckLakeFormat); setResult(null) }}
+              items={strategy.formats.map(f => ({ value: f.value, label: f.label }))} />
             <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 8 }}>Limit</span>
             <input type="number" min={1} max={10000} value={topN} onChange={e => setTopN(Number(e.target.value) || 100)}
               style={{ width: 80, padding: '5px 8px', fontSize: 12, background: 'var(--surface-2)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6 }} />

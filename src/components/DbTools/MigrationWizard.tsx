@@ -1,6 +1,6 @@
 ﻿import { useState, useEffect, useRef, useCallback } from 'react'
 import { createPortal } from 'react-dom'
-import { X, ArrowRight, ArrowLeft, Table2, Eye, Check, AlertCircle, ChevronDown, Search, Braces, Workflow } from 'lucide-react'
+import { X, Minus, Maximize2, ArrowRight, ArrowLeft, Table2, Eye, Check, AlertCircle, ChevronDown, Search, Braces, Workflow } from 'lucide-react'
 import type { ConnConfig } from '../../types'
 import SearchableSelect from './SearchableSelect'
 import { notifySchemaChanged } from '../../utils/schemaRefresh'
@@ -204,6 +204,7 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
   const [tableProgress, setTableProgress] = useState<TableProgress[]>([])
   const [currentTableIdx, setCurrentTableIdx] = useState(0)
   const [migrating, setMigrating] = useState(false)
+  const [minimized, setMinimized] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const unlistenRef = useRef<(() => void) | null>(null)
@@ -884,7 +885,7 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
 
             {migrating && (
               <div style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>
-                当前阶段会随数据库响应更新；已写入行数才会计入进度。迁移进行中暂不能关闭窗口。
+                当前阶段会随数据库响应更新；已写入行数才会计入进度。迁移期间可最小化任务并继续使用数据库界面。
               </div>
             )}
           </div>
@@ -984,6 +985,57 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
     }
   }
 
+  if (minimized) {
+    const activeProgress = tableProgress[currentTableIdx]
+    const completedCount = tableProgress.filter(t => t.done).length
+    const taskLabel = migrating ? '迁移进行中' : resultErrors.length > 0 ? '迁移已停止' : '迁移已完成'
+    const taskName = activeProgress?.table ?? '数据迁移'
+
+    return createPortal(
+      <button
+        type="button"
+        aria-label={`${taskLabel}：${taskName}，已处理 ${completedCount} / ${tableProgress.length} 个对象，点击展开`}
+        title="展开迁移进度"
+        onClick={() => setMinimized(false)}
+        style={{
+          position: 'fixed', right: 20, bottom: 20, zIndex: 9999,
+          width: 'min(380px, calc(100vw - 40px))',
+          display: 'flex', flexDirection: 'column', gap: 8, textAlign: 'left',
+          padding: '12px 14px', borderRadius: 12,
+          background: 'var(--surface)', border: '1px solid var(--accent)',
+          boxShadow: '0 8px 28px rgba(0,0,0,0.24)', color: 'var(--text)',
+        }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ width: 8, height: 8, borderRadius: '50%', background: migrating ? 'var(--accent)' : resultErrors.length > 0 ? 'var(--error)' : 'var(--success)' }} />
+          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-bright)' }}>{taskLabel}</span>
+          <Maximize2 size={14} aria-hidden="true" style={{ marginLeft: 'auto', color: 'var(--accent)' }} />
+        </span>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+          {taskName} · {migrationStageLabel(activeProgress?.stage ?? '等待中')}
+        </span>
+        <span style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }}>
+          <span>已处理 {completedCount} / {tableProgress.length} 个对象</span>
+          <span>耗时 {(elapsed / 1000).toFixed(1)}s</span>
+        </span>
+        <span
+          role="progressbar"
+          aria-label="迁移对象进度"
+          aria-valuemin={0}
+          aria-valuemax={tableProgress.length}
+          aria-valuenow={completedCount}
+          style={{ display: 'block', width: '100%', height: 6, background: 'var(--surface-2)', borderRadius: 3, overflow: 'hidden' }}
+        >
+          <span
+            className={migrating && completedCount === 0 ? 'migration-progress-indeterminate' : undefined}
+            style={{ display: 'block', width: migrating && completedCount === 0 ? '35%' : `${tableProgress.length > 0 ? Math.min(100, Math.round(completedCount / tableProgress.length * 100)) : 0}%`, height: '100%', background: 'var(--accent)', borderRadius: 3, transition: 'width 0.2s' }}
+          />
+        </span>
+      </button>,
+      document.body,
+    )
+  }
+
   return createPortal(
     <div className="cdlg-overlay" onMouseDown={() => { if (!migrating) onClose() }}>
       <div
@@ -1002,6 +1054,17 @@ export default function MigrationWizard({ connections, defaultSrcId, defaultSrcS
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '14px 16px', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
           <ArrowRight size={15} color="var(--accent)" />
           <span style={{ fontWeight: 600, color: 'var(--text-bright)', fontSize: 14 }}>数据迁移向导</span>
+          {step === 4 && (
+            <button
+              type="button"
+              aria-label="最小化迁移任务"
+              title="最小化迁移任务；迁移会在后台继续"
+              onClick={() => setMinimized(true)}
+              style={{ marginLeft: 'auto', width: 32, height: 32, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-2)', color: 'var(--text-muted)' }}
+            >
+              <Minus size={15} aria-hidden="true" />
+            </button>
+          )}
           {step < 4 && (
             <button onClick={onClose} style={{ marginLeft: 'auto', color: 'var(--text-muted)', lineHeight: 0 }}><X size={15} /></button>
           )}

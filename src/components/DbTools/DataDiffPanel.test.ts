@@ -31,3 +31,9 @@ test('comparison responses and progress are bound to immutable request epoch', (
   assert.match(source, /各自快照中未发现差异/)
   assert.doesNotMatch(source, /两表数据完全一致/)
 })
+
+test('comparison description preserves the cloud baseline support and timeout text', () => {
+  assert.ok(source.includes('仅支持相同列结构的 MySQL InnoDB 基础表和完整非空整数主键'))
+  assert.ok(source.includes('单次对比最多运行 5 分钟，锁等待最多 30 秒'))
+  assert.doesNotMatch(source, /ALLOW_SNAPSHOT_ISOLATION|PostgreSQL 族|SQL Server 数据库/)
+})

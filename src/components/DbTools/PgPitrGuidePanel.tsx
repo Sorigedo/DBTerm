@@ -2,8 +2,11 @@
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
 import { X, AlertTriangle, BookOpen, Copy, CheckCircle, ChevronDown, ChevronRight } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgPitrGuideStrategy } from './pgPitrGuideStrategy'
 
 interface Props {
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -15,9 +18,14 @@ interface Section {
   content: React.ReactNode
 }
 
-export default function PgPitrGuidePanel({ onClose, embedded }: Props) {
+export default function PgPitrGuidePanel({ connType, onClose, embedded }: Props) {
+  const strategy = selectPgPitrGuideStrategy(connType)
   const [expanded, setExpanded] = useState<Set<string>>(new Set(['pitr']))
   const [copied, setCopied] = useState('')
+
+  if (!strategy.supported) {
+    return <div style={{ padding: 24, color: 'var(--text-muted)', fontSize: 12 }}>该连接类型不支持 PostgreSQL PITR 指南</div>
+  }
 
   const copy = (s: string) => {
     navigator.clipboard.writeText(s)
@@ -57,21 +65,11 @@ export default function PgPitrGuidePanel({ onClose, embedded }: Props) {
           </div>
           <div><b>第一步：</b>确认误操作时间（可查日志或 pg_stat_activity 历史）</div>
           <div><b>第二步：</b>在备机上停库，从基础备份还原</div>
-          <Code>{`# 停机
-pg_ctl stop -D /var/lib/postgresql/data
-
-# 从基础备份还原
-rsync -av /backups/base/ /var/lib/postgresql/data/`}</Code>
+          <Code>{strategy.snippets.restoreBase}</Code>
           <div><b>第三步：</b>配置 recovery_target_time 恢复到误操作前一刻</div>
-          <Code>{`# postgresql.conf 或 recovery.conf（PG12+ 直接写 postgresql.conf）
-restore_command = 'cp /backups/wal/%f %p'
-recovery_target_time = '2024-01-15 14:29:00'
-recovery_target_action = 'pause'   # 暂停在目标点，确认数据后再 promote`}</Code>
+          <Code>{strategy.snippets.restoreConfig}</Code>
           <div><b>第四步：</b>启动数据库，验证数据，然后 promote</div>
-          <Code>{`pg_ctl start -D /var/lib/postgresql/data
-# 连接确认数据正确后：
-SELECT pg_wal_replay_resume();   -- 解除暂停
-# 或：pg_ctl promote  # 提升为主库`}</Code>
+          <Code>{strategy.snippets.promote}</Code>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>⚠ 此方案会回滚到目标时间点之后的所有事务，请确认影响范围。建议在独立副本上恢复，不要直接在主库操作。</div>
         </div>
       ),
@@ -83,16 +81,7 @@ SELECT pg_wal_replay_resume();   -- 解除暂停
       content: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12, color: 'var(--text)', lineHeight: 1.75 }}>
           <div>若有配置延迟备库（<code style={{ background: 'var(--surface-2)', borderRadius: 3, padding: '0 4px' }}>recovery_min_apply_delay</code>），可在误操作传播到备库之前读取历史数据。</div>
-          <Code>{`# 备库 postgresql.conf
-standby_mode = on
-recovery_min_apply_delay = '30min'  # 备库比主库延迟 30 分钟
-
-# 在延迟备库上暂停回放，查询历史数据
-SELECT pg_wal_replay_pause();
--- 查询需要的数据
-SELECT * FROM orders WHERE ...;
--- 确认后恢复回放
-SELECT pg_wal_replay_resume();`}</Code>
+          <Code>{strategy.snippets.delayedStandby}</Code>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>此方案不修改任何数据，仅读取延迟备库上的历史快照，是零风险的数据找回方式。</div>
         </div>
       ),
@@ -107,14 +96,7 @@ SELECT pg_wal_replay_resume();`}</Code>
             <b>⚠ 高风险：</b>pg_dirtyread 读取未被 VACUUM 回收的死元组，仅适用于数据刚刚删除且 autovacuum 尚未运行的场景。需先在测试环境验证，且不保证数据完整性。
           </div>
           <div><b>前提：</b>安装 pg_dirtyread 扩展（<a style={{ color: 'var(--accent)' }}>github.com/df7cb/pg_dirtyread</a>）</div>
-          <Code>{`-- 停止对该表的所有写入（防止 VACUUM 提前回收）
--- 然后尝试读取死元组：
-SELECT * FROM pg_dirtyread('deleted_table') AS t(
-  id bigint,
-  name text,
-  created_at timestamptz
-)
-WHERE dead;  -- 只看已删除的行`}</Code>
+          <Code>{strategy.snippets.dirtyRead}</Code>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>pg_dirtyread 只能读取同一事务 ID 生命周期内删除的数据，TRUNCATE 后完全无法恢复。</div>
         </div>
       ),

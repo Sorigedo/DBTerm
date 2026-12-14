@@ -2,7 +2,7 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Zap, AlertTriangle, Copy, Play } from 'lucide-react'
-import { qid, sqlStr } from '../../utils/sqlDialect'
+import { buildOnlineAlterSql, onlineDdlTableQuery, supportsOnlineDdl, type OnlineDdlAlgorithm, type OnlineDdlLock } from './onlineDdlStrategy'
 
 interface Props {
   connectionId: string
@@ -20,7 +20,7 @@ interface TableInfo {
   indexMb: number
 }
 
-type AlgorithmLevel = 'INSTANT' | 'INPLACE' | 'COPY'
+type AlgorithmLevel = OnlineDdlAlgorithm
 
 interface DdlOption {
   algorithm: AlgorithmLevel
@@ -40,14 +40,14 @@ function fmtSize(mb: number) {
 }
 
 export default function OnlineDdlPanel({ connectionId, schema, connType, onClose, onRunSql }: Props) {
-  const supported = connType === 'mysql' || connType === 'mariadb'
+  const supported = supportsOnlineDdl(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [tables, setTables] = useState<TableInfo[]>([])
   const [selectedTable, setSelectedTable] = useState('')
   const [ddlText, setDdlText] = useState('')
   const [algorithm, setAlgorithm] = useState<AlgorithmLevel>('INPLACE')
-  const [lock, setLock] = useState<'NONE' | 'SHARED' | 'EXCLUSIVE'>('NONE')
+  const [lock, setLock] = useState<OnlineDdlLock>('NONE')
   const [copied, setCopied] = useState(false)
   const [toolChoice, setToolChoice] = useState<'native' | 'ptosc' | 'ghoost'>('native')
 
@@ -64,14 +64,7 @@ export default function OnlineDdlPanel({ connectionId, schema, connType, onClose
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SELECT TABLE_NAME, ENGINE,
-               TABLE_ROWS,
-               ROUND(DATA_LENGTH / 1024 / 1024, 2) AS data_mb,
-               ROUND(INDEX_LENGTH / 1024 / 1024, 2) AS index_mb
-              FROM information_schema.TABLES
-              WHERE TABLE_SCHEMA = ${sqlStr(schema)} AND TABLE_TYPE = 'BASE TABLE'
-              ORDER BY DATA_LENGTH DESC
-              LIMIT 50`,
+        sql: onlineDdlTableQuery(schema),
       })
       setTables(res.rows.map(r => ({
         tableName: String(r[0] ?? ''),
@@ -94,7 +87,7 @@ export default function OnlineDdlPanel({ connectionId, schema, connType, onClose
 
   const genNativeDdl = () => {
     if (!selectedTable || !ddlText.trim()) return ''
-    return `ALTER TABLE ${qid(connType, schema)}.${qid(connType, selectedTable)}\n  ${ddlText.trim()},\n  ALGORITHM=${algorithm}, LOCK=${lock};`
+    return buildOnlineAlterSql(connType, schema, selectedTable, ddlText, algorithm, lock)
   }
 
   const genPtOscCmd = () => {

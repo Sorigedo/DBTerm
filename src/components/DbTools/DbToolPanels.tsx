@@ -3,6 +3,8 @@
 import { lazy, Suspense } from 'react'
 import { useDbToolsStore } from '../../stores/dbToolsStore'
 import { useAppStore } from '../../stores/appStore'
+import type { ConnType } from '../../types'
+import { isDbToolRouteEligible } from './dbToolRouteEligibility'
 
 const DbaPanel = lazy(() => import('./DbaPanel'))
 const OraclePanel = lazy(() => import('./OraclePanel'))
@@ -84,6 +86,12 @@ export default function DbToolPanels() {
   if (!open) return null
   const { tool, ctx } = open
   const { connectionId, connType, schema } = ctx
+  if (!isDbToolRouteEligible(tool, connType as ConnType)) {
+    if (tool === 'pgPitr') {
+      return <Suspense fallback={<LoadingPanel />}><PgPitrGuidePanel connType={connType as ConnType} onClose={close} /></Suspense>
+    }
+    return null
+  }
   const connName = connections.find((c) => c.id === connectionId)?.name ?? connectionId
   const onClose = close
   const onRunSql = (sql: string) => runSql(connectionId, sql)
@@ -125,13 +133,13 @@ export default function DbToolPanels() {
       break
 
     case 'timeravel':
-      panel = <TimeravelPanel connectionId={connectionId} defaultSchema={schema} onRunSql={onRunSql} onClose={onClose} />
+      panel = <TimeravelPanel connectionId={connectionId} connType={connType as ConnType} defaultSchema={schema} onRunSql={onRunSql} onClose={onClose} />
       break
     case 'galera':
       panel = <GaleraPanel connectionId={connectionId} onClose={onClose} />
       break
     case 'optimizer':
-      panel = <OptimizerPanel connectionId={connectionId} schema={schema} onClose={onClose} />
+      panel = <OptimizerPanel connectionId={connectionId} connType={connType as ConnType} schema={schema} onClose={onClose} />
       break
     case 'maxScale':
       panel = <MaxScalePanel connectionId={connectionId} onClose={onClose} />
@@ -140,64 +148,64 @@ export default function DbToolPanels() {
       panel = <MariaPhysicalToolsPanel onClose={onClose} />
       break
     case 'pgMaintenance':
-      panel = <PgMaintenancePanel connectionId={connectionId} schema={schema} onClose={onClose} />
+      panel = <PgMaintenancePanel connectionId={connectionId} connType={connType as ConnType} schema={schema} onClose={onClose} />
       break
     case 'pgReplication':
-      panel = <PgReplicationPanel connectionId={connectionId} onClose={onClose} />
+      panel = <PgReplicationPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'pgAdvanced':
-      panel = <PgAdvancedPanel connectionId={connectionId} schema={schema} onClose={onClose} onRunSql={onRunSql} />
+      panel = <PgAdvancedPanel connectionId={connectionId} connType={connType as ConnType} schema={schema} onClose={onClose} onRunSql={onRunSql} />
       break
     case 'pgPartition':
-      panel = <PgPartitionPanel connectionId={connectionId} schema={schema} onClose={onClose} onRunSql={onRunSql} />
+      panel = <PgPartitionPanel connectionId={connectionId} connType={connType as ConnType} schema={schema} onClose={onClose} onRunSql={onRunSql} />
       break
     case 'pgRoles':
-      panel = <PgRolesPanel connectionId={connectionId} onClose={onClose} onRunSql={onRunSql} />
+      panel = <PgRolesPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} onRunSql={onRunSql} />
       break
     case 'pgFdw':
-      panel = <PgFdwPanel connectionId={connectionId} onClose={onClose} />
+      panel = <PgFdwPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'pgPartman':
-      panel = <PgPartmanPanel connectionId={connectionId} schema={schema} onClose={onClose} onRunSql={onRunSql} />
+      panel = <PgPartmanPanel connectionId={connectionId} connType={connType as ConnType} schema={schema} onClose={onClose} onRunSql={onRunSql} />
       break
     case 'pgBouncer':
-      panel = <PgBouncerPanel connectionId={connectionId} onClose={onClose} />
+      panel = <PgBouncerPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'configCompare':
       panel = <ConfigComparePanel connectionId={connectionId} connType={connType} onClose={onClose} />
       break
     case 'pgVector':
-      panel = <PgVectorPanel connectionId={connectionId} onClose={onClose} />
+      panel = <PgVectorPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'pgPitr':
-      panel = <PgPitrGuidePanel onClose={onClose} />
+      panel = <PgPitrGuidePanel connType={connType as ConnType} onClose={onClose} />
       break
     case 'kbMonitor':
-      panel = <KbMonitorPanel connectionId={connectionId} onClose={onClose} />
+      panel = <KbMonitorPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'kbAudit':
-      panel = <KbAuditPanel connectionId={connectionId} onClose={onClose} />
+      panel = <KbAuditPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'ogDbePerf':
-      panel = <OgDbePerfPanel connectionId={connectionId} onClose={onClose} />
+      panel = <OgDbePerfPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'ogIndexAdvise':
-      panel = <OgIndexAdvisePanel connectionId={connectionId} onClose={onClose} />
+      panel = <OgIndexAdvisePanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'ogSecurity':
-      panel = <OgSecurityPanel connectionId={connectionId} onClose={onClose} />
+      panel = <OgSecurityPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'tidb':
-      panel = <TidbPanel connectionId={connectionId} onClose={onClose} />
+      panel = <TidbPanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'oceanBase':
-      panel = <OceanBasePanel connectionId={connectionId} onClose={onClose} />
+      panel = <OceanBasePanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'clickHouse':
-      panel = <ClickHousePanel connectionId={connectionId} onClose={onClose} />
+      panel = <ClickHousePanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'chLineage':
-      panel = <ChLineagePanel connectionId={connectionId} onClose={onClose} />
+      panel = <ChLineagePanel connectionId={connectionId} connType={connType as ConnType} onClose={onClose} />
       break
     case 'redisTools':
       panel = <RedisToolsPanel connectionId={connectionId} onClose={onClose} />

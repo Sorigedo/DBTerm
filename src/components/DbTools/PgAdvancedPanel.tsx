@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Package, Layers, HardDrive, Shield, Database, AlertTriangle, Play, Archive } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   schema?: string
   onClose: () => void
@@ -76,7 +79,8 @@ interface PgSequence {
   nearExhaust: boolean
 }
 
-export default function PgAdvancedPanel({ connectionId, schema, onClose, onRunSql, embedded }: Props) {
+export default function PgAdvancedPanel({ connectionId, connType, schema, onClose, onRunSql, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [tab, setTab] = useState<Tab>('extensions')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -106,163 +110,51 @@ export default function PgAdvancedPanel({ connectionId, schema, onClose, onRunSq
   const loadExtensions = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT ae.name,
-          COALESCE(ae.default_version, ''),
-          ie.extversion AS installed_version,
-          COALESCE(ae.comment, '')
-        FROM pg_available_extensions ae
-        LEFT JOIN pg_extension ie ON ie.extname = ae.name
-        ORDER BY (ie.extversion IS NOT NULL) DESC, ae.name`)
-      setExtensions(res.rows.map(r => ({
-        name:             String(r[0] ?? ''),
-        defaultVersion:   String(r[1] ?? ''),
-        installedVersion: r[2] ? String(r[2]) : null,
-        comment:          String(r[3] ?? ''),
-      })))
+      const res = await q(strategy.panels.advanced.query('extensions'))
+      setExtensions(strategy.panels.advanced.mapExtensions(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadMatViews = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT mv.schemaname, mv.matviewname,
-          mv.ispopulated,
-          NULL::text AS last_refresh,
-          mvc.reltuples::bigint,
-          pg_total_relation_size(mvc.oid) / 1024 / 1024,
-          EXISTS (
-            SELECT 1 FROM pg_index pi
-            WHERE pi.indrelid = mvc.oid AND pi.indisunique
-          )
-        FROM pg_matviews mv
-        JOIN pg_namespace mvn ON mvn.nspname = mv.schemaname
-        JOIN pg_class mvc ON mvc.relname = mv.matviewname AND mvc.relnamespace = mvn.oid
-        ORDER BY mv.schemaname, mv.matviewname`)
-      setMatViews(res.rows.map(r => ({
-        schemaName:    String(r[0] ?? ''),
-        matViewName:   String(r[1] ?? ''),
-        isPopulated:   r[2] === 't' || r[2] === 'true' || r[2] === '1',
-        lastRefresh:   r[3] ? String(r[3]) : null,
-        rowEstimate:   Number(r[4] ?? 0),
-        sizeMb:        Number(r[5] ?? 0),
-        hasUniqueIndex:r[6] === 't' || r[6] === 'true' || r[6] === '1',
-      })))
+      const res = await q(strategy.panels.advanced.query('matViews'))
+      setMatViews(strategy.panels.advanced.mapMatViews(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadTablespaces = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT spcname,
-          pg_catalog.pg_get_userbyid(spcowner),
-          COALESCE(pg_catalog.pg_tablespace_location(oid), '(默认)'),
-          COALESCE(pg_tablespace_size(oid) / 1024 / 1024, 0)::bigint,
-          COALESCE(spcoptions::text, '')
-        FROM pg_tablespace
-        ORDER BY spcname`)
-      setTablespaces(res.rows.map(r => ({
-        name:      String(r[0] ?? ''),
-        owner:     String(r[1] ?? ''),
-        location:  String(r[2] ?? ''),
-        sizeMb:    Number(r[3] ?? 0),
-        optString: String(r[4] ?? ''),
-      })))
+      const res = await q(strategy.panels.advanced.query('tablespaces'))
+      setTablespaces(strategy.panels.advanced.mapTablespaces(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadRls = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT n.nspname, c.relname,
-          c.relrowsecurity,
-          COALESCE(p.polname, ''),
-          COALESCE(array_to_string(p.polroles::regrole[], ', '), 'PUBLIC'),
-          COALESCE(p.polcmd::text, ''),
-          COALESCE(pg_catalog.pg_get_expr(p.polqual, p.polrelid), ''),
-          COALESCE(pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid), '')
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN pg_policy p ON p.polrelid = c.oid
-        WHERE c.relkind = 'r' AND c.relrowsecurity = true
-        ORDER BY n.nspname, c.relname, p.polname`)
-      setPolicies(res.rows.map(r => ({
-        schemaName:   String(r[0] ?? ''),
-        tableName:    String(r[1] ?? ''),
-        rlsEnabled:   r[2] === 't' || r[2] === 'true',
-        policyName:   String(r[3] ?? ''),
-        roles:        String(r[4] ?? ''),
-        cmd:          String(r[5] ?? ''),
-        usingExpr:    String(r[6] ?? ''),
-        withCheckExpr:String(r[7] ?? ''),
-      })))
+      const res = await q(strategy.panels.advanced.query('rls'))
+      setPolicies(strategy.panels.advanced.mapPolicies(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadSequences = async () => {
     setLoading(true); setError('')
     try {
-      const res = await q(`SELECT sequence_schema, sequence_name,
-          data_type,
-          start_value::text, minimum_value::text, maximum_value::text,
-          increment::text, cycle_option,
-          NULL::text AS last_value
-        FROM information_schema.sequences
-        ORDER BY sequence_schema, sequence_name`)
-      setSequences(res.rows.map(r => {
-        const maxVal = String(r[5] ?? '')
-        const lastVal = r[8] ? String(r[8]) : null
-        const pct = lastVal && maxVal ? Number(lastVal) / Number(maxVal) : 0
-        return {
-          schemaName:   String(r[0] ?? ''),
-          sequenceName: String(r[1] ?? ''),
-          dataType:     String(r[2] ?? ''),
-          startValue:   String(r[3] ?? ''),
-          minValue:     String(r[4] ?? ''),
-          maxValue:     maxVal,
-          increment:    String(r[6] ?? ''),
-          cycleOption:  String(r[7] ?? ''),
-          lastValue:    lastVal,
-          nearExhaust:  pct > 0.9,
-        }
-      }))
+      const res = await q(strategy.panels.advanced.query('sequences'))
+      setSequences(strategy.panels.advanced.mapSequences(res.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
   const loadLargeObj = async () => {
     setLoading(true); setError('')
     try {
-      const summaryRes = await q(`SELECT
-          count(DISTINCT loid)::bigint,
-          COALESCE(sum(length(data))::bigint / 1024 / 1024, 0)::bigint,
-          count(DISTINCT loid) FILTER (WHERE lomowner <> 0)::bigint,
-          count(DISTINCT loid) FILTER (WHERE lomowner = 0)::bigint
-        FROM pg_largeobject
-        LEFT JOIN pg_largeobject_metadata ON pg_largeobject_metadata.oid = pg_largeobject.loid`)
-      if (summaryRes.rows.length > 0) {
-        const r = summaryRes.rows[0]
-        setLargeObjSummary({
-          totalCount:  Number(r[0] ?? 0),
-          totalSizeMb: Number(r[1] ?? 0),
-          ownedCount:  Number(r[2] ?? 0),
-          orphanCount: Number(r[3] ?? 0),
-        })
-      }
-      const toastRes = await q(`SELECT n.nspname, c.relname,
-          pg_total_relation_size(t.oid) / 1024 / 1024,
-          t.relname
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_class t ON t.oid = c.reltoastrelid
-        WHERE c.relkind = 'r' AND c.reltoastrelid <> 0
-          AND pg_total_relation_size(t.oid) > 1024 * 1024
-        ORDER BY pg_total_relation_size(t.oid) DESC
-        LIMIT 30`)
-      setToastTables(toastRes.rows.map(r => ({
-        schemaName:  String(r[0] ?? ''),
-        tableName:   String(r[1] ?? ''),
-        toastSizeMb: Number(r[2] ?? 0),
-        toastRelname:String(r[3] ?? ''),
-      })))
+      const summaryRes = await q(strategy.panels.advanced.query('largeObjects'))
+      const summary = strategy.panels.advanced.mapLargeObjects(summaryRes.rows)
+      if (summary) setLargeObjSummary(summary)
+      const toastRes = await q(strategy.panels.advanced.query('toastTables'))
+      setToastTables(strategy.panels.advanced.mapToastTables(toastRes.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 
@@ -283,12 +175,12 @@ export default function PgAdvancedPanel({ connectionId, schema, onClose, onRunSq
   }
 
   const dropExt = (name: string) => confirmAndRun(
-    `DROP EXTENSION IF EXISTS "${name}" CASCADE;`,
+    strategy.panels.advanced.dropExtension(name),
     `确认删除扩展 "${name}"？\n\nCASCADE 将删除所有依赖此扩展的对象，此操作不可逆。`
   )
 
   const installExt = (name: string) => {
-    if (onRunSql) { onRunSql(`CREATE EXTENSION IF NOT EXISTS "${name}";`); onClose() }
+    if (onRunSql) { onRunSql(strategy.panels.advanced.createExtension(name)); onClose() }
   }
 
   const refreshMatView = (schemaName: string, matViewName: string, concurrent: boolean, hasUnique: boolean) => {
@@ -296,9 +188,7 @@ export default function PgAdvancedPanel({ connectionId, schema, onClose, onRunSq
       window.alert('CONCURRENTLY 刷新需要物化视图上存在唯一索引，当前视图无唯一索引，请先创建。')
       return
     }
-    const sql = concurrent
-      ? `REFRESH MATERIALIZED VIEW CONCURRENTLY "${schemaName}"."${matViewName}";`
-      : `REFRESH MATERIALIZED VIEW "${schemaName}"."${matViewName}";`
+    const sql = strategy.panels.advanced.refreshMatView(schemaName, matViewName, concurrent)
     if (onRunSql) { onRunSql(sql); onClose() }
   }
 

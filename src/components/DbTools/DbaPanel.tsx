@@ -82,7 +82,7 @@ export default function DbaPanel({ connectionId, connType, onClose }: Props) {
   const hasTools = isMysqlFamily(connType)
   const activeTool = TOOL_TABS.find(t => t.key === tab)
   const advTools = toolsFor('advanced', connType as ConnType).filter(t => ADV_EMBEDDED.has(t.tool))
-  const advKeys = new Set(advTools.map(t => t.tool))
+  const advKeys = new Set<string>(advTools.map(t => t.tool))
   const activeAdv = advTools.find(t => t.tool === tab)
   const runSql = (sql: string) => window.dispatchEvent(new CustomEvent('dbterm:run-sql', { detail: { sql, connId: connectionId } }))
 

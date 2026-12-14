@@ -2,8 +2,11 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Users, ChevronRight, Shield, AlertTriangle } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectPgDbaToolStrategy } from './pgDbaToolStrategies'
 
 interface Props {
+  connType: ConnType
   connectionId: string
   onClose: () => void
   onRunSql?: (sql: string) => void
@@ -24,7 +27,8 @@ interface PgRole {
   members: string[]
 }
 
-export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded }: Props) {
+export default function PgRolesPanel({ connectionId, connType, onClose, onRunSql, embedded }: Props) {
+  const strategy = selectPgDbaToolStrategy(connType)!
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [roles, setRoles] = useState<PgRole[]>([])
@@ -57,35 +61,9 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
     setLoading(true); setError('')
     try {
       // Get roles with attributes
-      const rolesRes = await q(`SELECT r.rolname, r.rolsuper, r.rolcanlogin, r.rolcreaterole,
-          r.rolcreatedb, r.rolreplication, r.rolbypassrls,
-          r.rolconnlimit, r.rolvaliduntil::text,
-          COALESCE(array_to_string(ARRAY(
-            SELECT m.rolname FROM pg_auth_members am
-            JOIN pg_roles m ON m.oid = am.roleid
-            WHERE am.member = r.oid
-          ), ', '), ''),
-          COALESCE(array_to_string(ARRAY(
-            SELECT m.rolname FROM pg_auth_members am
-            JOIN pg_roles m ON m.oid = am.member
-            WHERE am.roleid = r.oid
-          ), ', '), '')
-        FROM pg_roles r
-        ORDER BY r.rolcanlogin DESC, r.rolname`)
+      const rolesRes = await q(strategy.panels.roles.listSql)
 
-      const list: PgRole[] = rolesRes.rows.map(r => ({
-        name:        String(r[0] ?? ''),
-        superuser:   r[1] === 't' || r[1] === 'true',
-        canLogin:    r[2] === 't' || r[2] === 'true',
-        createRole:  r[3] === 't' || r[3] === 'true',
-        createDb:    r[4] === 't' || r[4] === 'true',
-        replication: r[5] === 't' || r[5] === 'true',
-        bypassRls:   r[6] === 't' || r[6] === 'true',
-        connLimit:   Number(r[7] ?? -1),
-        validUntil:  r[8] ? String(r[8]) : null,
-        memberOf:    r[9] ? String(r[9]).split(', ').filter(Boolean) : [],
-        members:     r[10] ? String(r[10]).split(', ').filter(Boolean) : [],
-      }))
+      const list: PgRole[] = strategy.panels.roles.mapRoles(rolesRes.rows)
       setRoles(list)
       if (list.length > 0 && !selected) setSelected(list[0])
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
@@ -95,20 +73,19 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
 
   const generateSql = (): string => {
     if (sqlMode === 'grant') {
-      return `GRANT "${grantRole}" TO "${grantTarget}";`
+      return strategy.panels.roles.grant(grantRole, grantTarget)
     }
     if (sqlMode === 'revoke') {
-      return `REVOKE "${grantRole}" FROM "${grantTarget}";`
+      return strategy.panels.roles.revoke(grantRole, grantTarget)
     }
     if (sqlMode === 'create') {
-      const passClause = newPassword ? ` PASSWORD '***'` : ' NOLOGIN'
-      return `CREATE ROLE "${newRoleName}"${newPassword ? ' LOGIN' : passClause};`
+      return strategy.panels.roles.previewCreate(newRoleName, newPassword)
     }
     if (sqlMode === 'drop') {
-      return `DROP ROLE IF EXISTS "${dropTarget}";`
+      return strategy.panels.roles.drop(dropTarget)
     }
     if (sqlMode === 'password') {
-      return `ALTER ROLE "${grantTarget}" PASSWORD '***';`
+      return strategy.panels.roles.password(grantTarget, '***', true)
     }
     return ''
   }
@@ -194,7 +171,7 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
                     </button>
                     {!selected.superuser && (
                       <button onClick={() => confirmAndRun(
-                        `DROP ROLE IF EXISTS "${selected.name}";`,
+                        strategy.panels.roles.drop(selected.name),
                         `确认删除角色 "${selected.name}"？\n\n此操作不可逆。角色必须先放弃所有权限和对象所有权。`
                       )} style={{ fontSize: 11, padding: '3px 9px', borderRadius: 5, border: '1px solid rgba(220,38,38,0.4)', background: 'rgba(220,38,38,0.06)', color: 'var(--error)' }}>
                         删除角色
@@ -234,7 +211,7 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
                           <Shield size={10} color="var(--accent)" />
                           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, flex: 1 }}>{m}</span>
                           <button onClick={() => confirmAndRun(
-                            `REVOKE "${m}" FROM "${selected.name}";`,
+                            strategy.panels.roles.revoke(m, selected.name),
                             `确认从 "${selected.name}" 撤销角色 "${m}"？`
                           )} style={{ fontSize: 10, color: 'var(--error)', padding: '1px 5px', borderRadius: 3, border: '1px solid rgba(220,38,38,0.3)', background: 'rgba(220,38,38,0.06)' }}>
                             REVOKE
@@ -260,7 +237,7 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
                           <ChevronRight size={10} color="var(--text-muted)" />
                           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, flex: 1 }}>{m}</span>
                           <button onClick={() => confirmAndRun(
-                            `REVOKE "${selected.name}" FROM "${m}";`,
+                            strategy.panels.roles.revoke(selected.name, m),
                             `确认从 "${m}" 撤销角色 "${selected.name}" 成员权限？`
                           )} style={{ fontSize: 10, color: 'var(--error)', padding: '1px 5px', borderRadius: 3, border: '1px solid rgba(220,38,38,0.3)', background: 'rgba(220,38,38,0.06)' }}>
                             REVOKE
@@ -343,14 +320,14 @@ export default function PgRolesPanel({ connectionId, onClose, onRunSql, embedded
                 onClick={() => {
                   const sql = generateSql()
                   if (!sql) return
-                  let confirmMsg = `确认执行以下操作？\n\n${sql.replace(/PASSWORD '[^']*'/, "PASSWORD '***'")}`
+                  let confirmMsg = `确认执行以下操作？\n\n${strategy.panels.roles.maskPassword(sql)}`
                   if (sqlMode === 'create') confirmMsg += '\n\n创建角色后，请立即通过 GRANT 分配必要权限。'
                   if (!window.confirm(confirmMsg)) return
                   // Replace *** with actual password for execution
                   const realSql = sqlMode === 'password'
-                    ? `ALTER ROLE "${grantTarget}" PASSWORD '${newPassword.replace(/'/g, "''")}'`
+                    ? strategy.panels.roles.password(grantTarget, newPassword)
                     : sqlMode === 'create' && newPassword
-                      ? `CREATE ROLE "${newRoleName}" LOGIN PASSWORD '${newPassword.replace(/'/g, "''")}'`
+                      ? strategy.panels.roles.create(newRoleName, newPassword)
                       : sql
                   if (onRunSql) { onRunSql(realSql); onClose() }
                 }}

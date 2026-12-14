@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use sqlx::Row;
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -8,8 +8,19 @@ pub(super) struct CompareProgress {
     total: usize,
     table: String,
 }
-fn progress(report: &impl Fn(CompareProgress), stage: &'static str, completed: usize, total: usize, table: &str) {
-    report(CompareProgress { stage, completed, total, table: table.into() });
+fn progress(
+    report: &impl Fn(CompareProgress),
+    stage: &'static str,
+    completed: usize,
+    total: usize,
+    table: &str,
+) {
+    report(CompareProgress {
+        stage,
+        completed,
+        total,
+        table: table.into(),
+    });
 }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,8 +62,16 @@ fn collect_table_result(
     uncomparable_tables: &mut Vec<SchemaTableIssue>,
 ) {
     match result {
-        Ok(diff) if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.modified.is_empty() || diff.table_options.is_some() => {
-            changed_tables.push(SchemaTableDiff { table: table.to_string(), diff });
+        Ok(diff)
+            if !diff.added.is_empty()
+                || !diff.removed.is_empty()
+                || !diff.modified.is_empty()
+                || diff.table_options.is_some() =>
+        {
+            changed_tables.push(SchemaTableDiff {
+                table: table.to_string(),
+                diff,
+            });
         }
         Ok(_) => {}
         Err(reason) => uncomparable_tables.push(SchemaTableIssue {
@@ -87,7 +106,13 @@ async fn recheck(x: &mut Snapshot, s: &str) -> Result<(), String> {
 async fn capture(cfg: &ConnConfig, pwd: Option<&str>, s: &str) -> Result<Snapshot, String> {
     capture_progress(cfg, pwd, s, "source", &|_| {}).await
 }
-async fn capture_progress(cfg: &ConnConfig, pwd: Option<&str>, s: &str, stage: &'static str, report: &impl Fn(CompareProgress)) -> Result<Snapshot, String> {
+async fn capture_progress(
+    cfg: &ConnConfig,
+    pwd: Option<&str>,
+    s: &str,
+    stage: &'static str,
+    report: &impl Fn(CompareProgress),
+) -> Result<Snapshot, String> {
     progress(report, stage, 0, 0, "");
     let (mut conn, tunnel) = mysql_connect(cfg, pwd).await?;
     sqlx::query("SET SESSION lock_wait_timeout=5")
@@ -111,7 +136,10 @@ async fn capture_progress(cfg: &ConnConfig, pwd: Option<&str>, s: &str, stage: &
     }
     let mut tables = std::collections::BTreeMap::new();
     let mut bytes = 0usize;
-    let total = before.iter().filter(|(_, kind)| kind == "BASE TABLE").count();
+    let total = before
+        .iter()
+        .filter(|(_, kind)| kind == "BASE TABLE")
+        .count();
     let mut completed = 0;
     progress(report, stage, 0, total, "");
     for (name, kind) in &before {
@@ -172,7 +200,11 @@ fn compare(
     let mut changed_tables = Vec::new();
     let mut uncomparable_tables = Vec::new();
     let mut compared_tables = 0;
-    let total = src.tables.keys().filter(|n| dst.tables.contains_key(*n)).count();
+    let total = src
+        .tables
+        .keys()
+        .filter(|n| dst.tables.contains_key(*n))
+        .count();
     progress(report, "compare", 0, total, "");
     for (n, (sc, sd)) in &src.tables {
         if let Some((dc, dd)) = dst.tables.get(n) {
@@ -229,20 +261,56 @@ pub(super) async fn compare_configs(
 ) -> Result<SchemaSnapshotDiff, String> {
     compare_configs_progress(src, sp, ss, dst, dp, ds, |_| {}).await
 }
-pub(super) async fn compare_configs_progress(
-    src: &ConnConfig, sp: Option<&str>, ss: &str,
-    dst: &ConnConfig, dp: Option<&str>, ds: &str,
+pub(in crate::commands::db_extra) async fn compare_command(
+    src: &ConnConfig,
+    sp: Option<&str>,
+    ss: &str,
+    dst: &ConnConfig,
+    dp: Option<&str>,
+    ds: &str,
+    task_id: Option<&str>,
+    app: &tauri::AppHandle,
+) -> Result<SchemaSnapshotDiff, String> {
+    use tauri::Emitter;
+
+    compare_configs_progress(src, sp, ss, dst, dp, ds, |progress| {
+        if let Some(task_id) = task_id {
+            let _ = app.emit(&format!("schema_compare_progress_{task_id}"), progress);
+        }
+    })
+    .await
+}
+
+async fn compare_configs_progress(
+    src: &ConnConfig,
+    sp: Option<&str>,
+    ss: &str,
+    dst: &ConnConfig,
+    dp: Option<&str>,
+    ds: &str,
     report: impl Fn(CompareProgress),
 ) -> Result<SchemaSnapshotDiff, String> {
-    require_complete_schema_compare(struct_family(&src.conn_type))?;
-    require_complete_schema_compare(struct_family(&dst.conn_type))?;
+    super::ensure_complete_strategy(&src.conn_type)?;
+    super::ensure_complete_strategy(&dst.conn_type)?;
     let mut source = capture_progress(src, sp, ss, "source", &report).await?;
     let mut target = capture_progress(dst, dp, ds, "target", &report).await?;
     let result = compare(&source, ss, &target, ds, &report)?;
-    progress(&report, "verify", result.compared_tables, result.compared_tables, "");
+    progress(
+        &report,
+        "verify",
+        result.compared_tables,
+        result.compared_tables,
+        "",
+    );
     recheck(&mut source, ss).await?;
     recheck(&mut target, ds).await?;
-    progress(&report, "done", result.compared_tables, result.compared_tables, "");
+    progress(
+        &report,
+        "done",
+        result.compared_tables,
+        result.compared_tables,
+        "",
+    );
     Ok(result)
 }
 
@@ -252,33 +320,58 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
     async fn schema_progress_reports_113_tables_and_all_phases() {
-        let cfg = config(std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap());
+        let cfg = config(
+            std::env::var("DBTERM_TEST_MYSQL_PORT")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
         let (mut admin, _) = mysql_connect(&cfg, None).await.unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let source = format!("dbterm_progress_src_{suffix}");
         let target = format!("dbterm_progress_dst_{suffix}");
         for schema in [&source, &target] {
-            sqlx::query(&format!("CREATE DATABASE {}", q_mysql(schema))).execute(&mut admin).await.unwrap();
+            sqlx::query(&format!("CREATE DATABASE {}", q_mysql(schema)))
+                .execute(&mut admin)
+                .await
+                .unwrap();
             for i in 0..113 {
-                sqlx::query(&format!("CREATE TABLE {} (id INT PRIMARY KEY)", mysql_qualified(schema, &format!("table_{i:03}")))).execute(&mut admin).await.unwrap();
+                sqlx::query(&format!(
+                    "CREATE TABLE {} (id INT PRIMARY KEY)",
+                    mysql_qualified(schema, &format!("table_{i:03}"))
+                ))
+                .execute(&mut admin)
+                .await
+                .unwrap();
             }
         }
         let events = std::sync::Mutex::new(Vec::new());
-        let result = compare_configs_progress(&cfg, None, &source, &cfg, None, &target, |p| events.lock().unwrap().push(p)).await;
+        let result = compare_configs_progress(&cfg, None, &source, &cfg, None, &target, |p| {
+            events.lock().unwrap().push(p)
+        })
+        .await;
         // Drop both snapshots and remove fixtures before assertions.
         for schema in [&source, &target] {
-            sqlx::query(&format!("DROP DATABASE {}", q_mysql(schema))).execute(&mut admin).await.unwrap();
+            sqlx::query(&format!("DROP DATABASE {}", q_mysql(schema)))
+                .execute(&mut admin)
+                .await
+                .unwrap();
         }
         let result = result.unwrap();
         assert_eq!(result.compared_tables, 113);
         assert!(result.changed_tables.is_empty());
         let events = events.into_inner().unwrap();
         for stage in ["source", "target", "compare"] {
-            let phase: Vec<_> = events.iter().filter(|e| e.stage == stage && e.total == 113).collect();
+            let phase: Vec<_> = events
+                .iter()
+                .filter(|e| e.stage == stage && e.total == 113)
+                .collect();
             assert_eq!(phase.first().unwrap().completed, 0);
             assert_eq!(phase.last().unwrap().completed, 113);
             assert!(phase.windows(2).all(|p| p[0].completed <= p[1].completed));
-            assert!(phase.iter().any(|e| e.completed == 5 && !e.table.is_empty()));
+            assert!(phase
+                .iter()
+                .any(|e| e.completed == 5 && !e.table.is_empty()));
             assert_eq!(phase.last().unwrap().table, "table_112");
         }
         assert_eq!(events[events.len() - 2].stage, "verify");
@@ -292,13 +385,40 @@ mod tests {
         let mut changed = Vec::new();
         let mut issues = Vec::new();
         collect_table_result("first", Err("索引差异".into()), &mut changed, &mut issues);
-        collect_table_result("second", Ok(StructureDiff {
-            added: vec![], removed: vec![], modified: vec![], alter_sql: "".into(), danger_drops: vec![], table_options: None, alter_block_reason: None,
-        }), &mut changed, &mut issues);
-        collect_table_result("third", Ok(StructureDiff {
-            added: vec![ColumnInfo { name: "id".into(), data_type: "INT".into(), nullable: false, default_value: None, key: String::new() }],
-            removed: vec![], modified: vec![], alter_sql: "ALTER TABLE third ADD id INT".into(), danger_drops: vec![], table_options: None, alter_block_reason: None,
-        }), &mut changed, &mut issues);
+        collect_table_result(
+            "second",
+            Ok(StructureDiff {
+                added: vec![],
+                removed: vec![],
+                modified: vec![],
+                alter_sql: "".into(),
+                danger_drops: vec![],
+                table_options: None,
+                alter_block_reason: None,
+            }),
+            &mut changed,
+            &mut issues,
+        );
+        collect_table_result(
+            "third",
+            Ok(StructureDiff {
+                added: vec![ColumnInfo {
+                    name: "id".into(),
+                    data_type: "INT".into(),
+                    nullable: false,
+                    default_value: None,
+                    key: String::new(),
+                }],
+                removed: vec![],
+                modified: vec![],
+                alter_sql: "ALTER TABLE third ADD id INT".into(),
+                danger_drops: vec![],
+                table_options: None,
+                alter_block_reason: None,
+            }),
+            &mut changed,
+            &mut issues,
+        );
         assert_eq!(issues[0].table, "first");
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].table, "third");
@@ -309,40 +429,69 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
     async fn schema_snapshot_preserves_unicode_and_rejects_functional_index_mismatch() {
-        let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
+        let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
         let cfg = config(port);
         let (mut admin, _) = mysql_connect(&cfg, None).await.unwrap();
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let source = format!("dbterm_ddl_src_{suffix}");
         let target = format!("dbterm_ddl_dst_{suffix}");
         for schema in [&source, &target] {
-            sqlx::query(&format!("CREATE DATABASE {} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci", q_mysql(schema))).execute(&mut admin).await.unwrap();
+            sqlx::query(&format!(
+                "CREATE DATABASE {} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+                q_mysql(schema)
+            ))
+            .execute(&mut admin)
+            .await
+            .unwrap();
             sqlx::query(&format!("CREATE TABLE {} (`编号` INT PRIMARY KEY, `名称` VARCHAR(64) NOT NULL DEFAULT '你好🌍' COMMENT '中文备注', UNIQUE KEY `uk_name` ((NULLIF(`名称`,_utf8mb4'')))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='表说明'", mysql_qualified(schema, "demo"))).execute(&mut admin).await.unwrap();
         }
-        let equal = compare_configs(&cfg, None, &source, &cfg, None, &target).await.unwrap();
+        let equal = compare_configs(&cfg, None, &source, &cfg, None, &target)
+            .await
+            .unwrap();
         assert!(equal.database_definition.identical);
         assert!(equal.changed_tables.is_empty());
         assert_eq!(equal.compared_tables, 1);
-        let (_, raw) = mysql_schema_compare_read(&mut admin, &source, "demo").await.unwrap();
+        let (_, raw) = mysql_schema_compare_read(&mut admin, &source, "demo")
+            .await
+            .unwrap();
         assert!(raw.contains("`名称`"));
         assert!(raw.contains("COMMENT '中文备注'"));
         assert!(raw.contains("COMMENT='表说明'"));
         assert!(raw.contains("0xE4BDA0E5A5BDF09F8C8D"));
         assert!(raw.contains("((nullif(`名称`,_utf8mb4'')))"));
-        sqlx::query(&format!("ALTER TABLE {} DROP INDEX `uk_name`, ADD UNIQUE KEY `uk_name` (`名称`)", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
-        let mismatch = compare_configs(&cfg, None, &source, &cfg, None, &target).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE {} DROP INDEX `uk_name`, ADD UNIQUE KEY `uk_name` (`名称`)",
+            mysql_qualified(&target, "demo")
+        ))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let mismatch = compare_configs(&cfg, None, &source, &cfg, None, &target)
+            .await
+            .unwrap();
         assert_eq!(mismatch.changed_tables.len(), 1);
         assert!(mismatch.changed_tables[0].diff.table_options.is_some());
-        assert!(mismatch.changed_tables[0].diff.alter_block_reason.as_deref()
+        assert!(mismatch.changed_tables[0]
+            .diff
+            .alter_block_reason
+            .as_deref()
             .is_some_and(|reason| reason.contains("索引、约束或表选项不同")));
         sqlx::query(&format!("ALTER TABLE {} DROP INDEX `uk_name`, ADD UNIQUE KEY `uk_name` ((NULLIF(`名称`,_utf8mb4'')))", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
         sqlx::query(&format!("ALTER TABLE {} MODIFY COLUMN `名称` VARCHAR(64) NOT NULL DEFAULT '你好🌍' COMMENT '目标备注'", mysql_qualified(&target, "demo"))).execute(&mut admin).await.unwrap();
-        let changed = compare_configs(&cfg, None, &source, &cfg, None, &target).await.unwrap();
+        let changed = compare_configs(&cfg, None, &source, &cfg, None, &target)
+            .await
+            .unwrap();
         assert_eq!(changed.changed_tables.len(), 1);
         assert!(changed.alter_sql.contains("COMMENT '中文备注'"));
         assert!(changed.alter_sql.contains("DEFAULT 0xE4BDA0E5A5BDF09F8C8D"));
         for schema in [&source, &target] {
-            sqlx::query(&format!("DROP DATABASE {}", q_mysql(schema))).execute(&mut admin).await.unwrap();
+            sqlx::query(&format!("DROP DATABASE {}", q_mysql(schema)))
+                .execute(&mut admin)
+                .await
+                .unwrap();
         }
     }
     #[tokio::test]
@@ -423,10 +572,16 @@ mod tests {
         let index_diff = compare_configs(&cfg, None, &a, &cfg, None, &b)
             .await
             .unwrap();
-        let index_change = index_diff.changed_tables.iter().find(|change| change.table == "two")
+        let index_change = index_diff
+            .changed_tables
+            .iter()
+            .find(|change| change.table == "two")
             .expect("新增索引应出现在目标表差异中");
         assert!(index_change.diff.table_options.is_some());
-        assert!(index_change.diff.alter_block_reason.as_deref()
+        assert!(index_change
+            .diff
+            .alter_block_reason
+            .as_deref()
             .is_some_and(|reason| reason.contains("索引、约束或表选项不同")));
         sqlx::query(&format!(
             "ALTER TABLE {} DROP KEY idx_v",
@@ -435,9 +590,13 @@ mod tests {
         .execute(&mut admin)
         .await
         .unwrap();
-        sqlx::Executor::execute(&mut admin, sqlx::raw_sql(&format!(
-            "ALTER DATABASE {} COLLATE utf8mb4_bin", q_mysql(&b)
-        )))
+        sqlx::Executor::execute(
+            &mut admin,
+            sqlx::raw_sql(&format!(
+                "ALTER DATABASE {} COLLATE utf8mb4_bin",
+                q_mysql(&b)
+            )),
+        )
         .await
         .unwrap();
         assert!(

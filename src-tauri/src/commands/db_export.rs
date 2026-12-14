@@ -7,22 +7,62 @@
 // 取消：每 CANCEL_CHECK_INTERVAL 行检查 AtomicBool；取消后自动删除残留文件
 // 编码：UTF-8 / UTF-8 BOM / GBK（使用 encoding_rs）
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{BufWriter, Write};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
-use futures::TryStreamExt;
-use futures::StreamExt;
 use tauri::{State, Emitter};
-use crate::{models::ConnType, storage::StorageState};
+use crate::storage::StorageState;
 use crate::commands::sqlserver::SsPool;
 use crate::commands::duckdb::DuckPool;
 use crate::commands::driver::DriverRegistry;
 mod line_buffer;
 use line_buffer::ExportLineBuffer;
+mod strategies;
+use strategies::ExportStrategy;
 
 pub type ExportCancelMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+const MAX_CACHED_TEXT_EXPORT_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn cached_text_export_sessions() -> &'static Mutex<HashMap<String, StagedExport>> {
+    static SESSIONS: std::sync::OnceLock<Mutex<HashMap<String, StagedExport>>> =
+        std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedXlsxExport {
+    writer: Option<XlsxWriter>,
+    rows: u64,
+    staged: StagedExport,
+}
+
+fn cached_xlsx_export_sessions() -> &'static Mutex<HashMap<String, CachedXlsxExport>> {
+    static SESSIONS: std::sync::OnceLock<Mutex<HashMap<String, CachedXlsxExport>>> =
+        std::sync::OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn validate_cached_export_id(export_id: &str) -> Result<(), String> {
+    if export_id.is_empty()
+        || export_id.len() > 128
+        || !export_id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err("导出任务标识无效".into());
+    }
+    Ok(())
+}
+
+fn validate_cached_export_path(file_path: &str) -> Result<(), String> {
+    super::db_extra::validate_path(file_path)?;
+    let destination = std::path::Path::new(file_path);
+    if destination.parent().is_some_and(|dir| !dir.exists()) {
+        return Err("导出目录不存在".into());
+    }
+    Ok(())
+}
 
 /// Write into the destination directory; failure must never truncate an existing export.
 pub(crate) struct StagedExport {
@@ -76,6 +116,179 @@ pub fn write_export_bytes(file_path: String, data: Vec<u8>) -> Result<(), String
     let mut staged = StagedExport::new(&file_path)?;
     std::fs::write(&staged.path, data).map_err(|e| format!("写入导出文件失败: {e}"))?;
     staged.commit()
+}
+
+#[tauri::command]
+pub fn begin_cached_text_export(export_id: String, file_path: String) -> Result<(), String> {
+    validate_cached_export_path(&file_path)?;
+    validate_cached_export_id(&export_id)?;
+    let mut sessions = cached_text_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?;
+    if sessions.contains_key(&export_id) {
+        return Err("导出任务已存在".into());
+    }
+    sessions.insert(export_id, StagedExport::new(&file_path)?);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn append_cached_text_export(export_id: String, content: String) -> Result<(), String> {
+    if content.len() > MAX_CACHED_TEXT_EXPORT_CHUNK_BYTES {
+        return Err("导出数据块超过1MiB上限".into());
+    }
+    let mut sessions = cached_text_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?;
+    let staged = sessions
+        .get_mut(&export_id)
+        .ok_or_else(|| "导出任务不存在或已结束".to_string())?;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&staged.path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|error| format!("写入导出数据失败: {error}"))
+}
+
+#[tauri::command]
+pub fn finish_cached_text_export(export_id: String) -> Result<(), String> {
+    let mut staged = cached_text_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?
+        .remove(&export_id)
+        .ok_or_else(|| "导出任务不存在或已结束".to_string())?;
+    staged.commit()
+}
+
+#[tauri::command]
+pub fn abort_cached_text_export(export_id: String) -> Result<(), String> {
+    cached_text_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?
+        .remove(&export_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn begin_cached_xlsx_export(
+    export_id: String,
+    file_path: String,
+    columns: Vec<String>,
+) -> Result<(), String> {
+    begin_cached_xlsx_export_named(export_id, file_path, columns, "查询结果")
+}
+
+#[tauri::command]
+pub fn begin_cached_xlsx_multi_export(
+    export_id: String,
+    file_path: String,
+    columns: Vec<String>,
+) -> Result<(), String> {
+    begin_cached_xlsx_export_named(export_id, file_path, columns, "结果1")
+}
+
+fn begin_cached_xlsx_export_named(
+    export_id: String,
+    file_path: String,
+    columns: Vec<String>,
+    first_sheet_name: &str,
+) -> Result<(), String> {
+    validate_cached_export_path(&file_path)?;
+    validate_cached_export_id(&export_id)?;
+    if columns.len() > 16_384 {
+        return Err("Excel 每个工作表最多 16384 列，已停止导出".into());
+    }
+    let mut sessions = cached_xlsx_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?;
+    if sessions.contains_key(&export_id) {
+        return Err("导出任务已存在".into());
+    }
+    let staged = StagedExport::new(&file_path)?;
+    let file = std::fs::File::create(&staged.path)
+        .map_err(|error| format!("创建 XLSX 临时文件失败: {error}"))?;
+    let mut writer = XlsxWriter::new_with_first_sheet_name(file, first_sheet_name)?;
+    writer.write_header(&columns.into_iter().map(Some).collect::<Vec<_>>())?;
+    sessions.insert(
+        export_id,
+        CachedXlsxExport {
+            writer: Some(writer),
+            rows: 0,
+            staged,
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn append_cached_xlsx_sheet(
+    export_id: String,
+    sheet_name: String,
+    columns: Vec<String>,
+) -> Result<(), String> {
+    let mut sessions = cached_xlsx_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?;
+    let session = sessions
+        .get_mut(&export_id)
+        .ok_or_else(|| "导出任务不存在或已结束".to_string())?;
+    let writer = session
+        .writer
+        .as_mut()
+        .ok_or_else(|| "XLSX 导出任务已结束".to_string())?;
+    writer.start_next_sheet(
+        &sheet_name,
+        &columns.into_iter().map(Some).collect::<Vec<_>>(),
+    )
+}
+
+#[tauri::command]
+pub fn append_cached_xlsx_export(
+    export_id: String,
+    rows: Vec<Vec<String>>,
+) -> Result<(), String> {
+    let mut sessions = cached_xlsx_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?;
+    let session = sessions
+        .get_mut(&export_id)
+        .ok_or_else(|| "导出任务不存在或已结束".to_string())?;
+    let writer = session
+        .writer
+        .as_mut()
+        .ok_or_else(|| "XLSX 导出任务已结束".to_string())?;
+    for row in rows {
+        writer.write_row(&row.into_iter().map(Some).collect::<Vec<_>>())?;
+        session.rows += 1;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn finish_cached_xlsx_export(export_id: String) -> Result<u64, String> {
+    let mut session = cached_xlsx_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?
+        .remove(&export_id)
+        .ok_or_else(|| "导出任务不存在或已结束".to_string())?;
+    let writer = session
+        .writer
+        .take()
+        .ok_or_else(|| "XLSX 导出任务已结束".to_string())?;
+    writer.finish()?;
+    session.staged.commit()?;
+    std::fs::metadata(&session.staged.destination)
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("读取 XLSX 导出文件大小失败: {error}"))
+}
+
+#[tauri::command]
+pub fn abort_cached_xlsx_export(export_id: String) -> Result<(), String> {
+    cached_xlsx_export_sessions()
+        .lock()
+        .map_err(|_| "导出写入状态不可用".to_string())?
+        .remove(&export_id);
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -178,6 +391,7 @@ const CANCEL_CHECK_INTERVAL: u64 = 500; // 每 N 行检查取消标志
 const XLSX_MAX_ROWS: u64 = 1_048_576;
 const TEXT_EXPORT_FLUSH_BYTES: usize = 1024 * 1024;
 const XLSX_SHEET_FLUSH_BYTES: usize = 4 * 1024 * 1024;
+const XLSX_XML_CHUNK_BYTES: usize = 32 * 1024;
 
 // ── 事件 ──────────────────────────────────────────────────────────────────────
 
@@ -231,10 +445,11 @@ fn export_requires_readonly(config: &crate::models::ConnConfig) -> Result<bool, 
         Some(raw) => serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "导出连接扩展配置无效")?,
         None => serde_json::json!({}),
     };
+    let strategy = ExportStrategy::for_conn_type(&config.conn_type);
     Ok(config.read_only == Some(true)
-        || (config.conn_type == ConnType::Sqlite && (extra.get("sqliteReadonly").and_then(|v|v.as_bool()) == Some(true)
+        || (strategy == ExportStrategy::Sqlite && (extra.get("sqliteReadonly").and_then(|v|v.as_bool()) == Some(true)
             || extra.get("sqliteImmutable").and_then(|v|v.as_bool()) == Some(true)))
-        || (config.conn_type == ConnType::Duckdb && extra.get("duckAccessMode").and_then(|v|v.as_str()) == Some("read_only")))
+        || (strategy == ExportStrategy::Duckdb && extra.get("duckAccessMode").and_then(|v|v.as_str()) == Some("read_only")))
 }
 
 fn validate_export_readonly_sql(config: &crate::models::ConnConfig, sql: &str) -> Result<(), String> {
@@ -265,91 +480,25 @@ fn validate_export_readonly_sql(config: &crate::models::ConnConfig, sql: &str) -
     Ok(())
 }
 
-async fn open_conn(id: &str, storage: &State<'_, StorageState>, database: Option<&str>, sql: &str) -> Result<DbConn, String> {
-    let cfgs = storage.lock().unwrap().load()?;
-    let mut config = cfgs.into_iter().find(|c| c.id == id)
-        .ok_or_else(|| format!("连接不存在: {id}"))?;
-    validate_export_readonly_sql(&config,sql)?;
-    let selected_schema_path = prepare_export_target(&mut config, database)?;
-
-    let pwd = crate::keychain::get_password(id)?;
-    let pwd = pwd.as_deref().unwrap_or("");
-
-    match config.conn_type {
-        // 复用 query 模块的连接（带 SSH 隧道 / SSL / charset 等），与查询结果区走完全一致的连接，
-        // 避免导出走简化直连导致连到不同目标 / 取不到数据。
-        ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
-            let (conn, tun) = crate::commands::query::mysql_connect(&config, Some(pwd)).await?;
-            Ok(DbConn::MySql(conn, tun))
-        }
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
-            let (mut conn, tun) = crate::commands::query::pg_connect(&config, Some(pwd)).await?;
-            if let Some(path) = selected_schema_path {
-                // Apply after saved session initialization, on the exact session
-                // which streams untouched export SQL. Bound and quoted as one schema.
-                sqlx::query("SELECT set_config('search_path', $1, false)")
-                    .bind(path).execute(&mut conn).await
-                    .map_err(|e| format!("选择导出 schema 失败: {e}"))?;
-            }
-            Ok(DbConn::Pg(conn, tun))
-        }
-        ConnType::Sqlite => {
-            let conn = open_sqlite_export_connection(&config).await?;
-            Ok(DbConn::Sqlite(conn))
-        }
-        _ => Err("暂不支持此连接类型的流式导出".into()),
-    }
-}
-
-async fn open_sqlite_export_connection(config: &crate::models::ConnConfig) -> Result<sqlx::sqlite::SqliteConnection, String> {
-    use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
-    use std::str::FromStr;
-    let url = crate::commands::query::sqlite_url(config)?;
-    let opts = SqliteConnectOptions::from_str(&url)
-        .map_err(|e| format!("SQLite URL 解析失败: {e}"))?
-        .log_statements(log::LevelFilter::Off);
-    let mut conn=opts.connect().await.map_err(|e| format!("SQLite 连接失败: {e}"))?;
-    if export_requires_readonly(config)? {
-        sqlx::query("PRAGMA query_only=ON").execute(&mut conn).await
-            .map_err(|e| format!("设置导出只读会话失败: {e}"))?;
-    }
-    Ok(conn)
-}
-
 // ── 格式写入 ──────────────────────────────────────────────────────────────────
 
-fn sql_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-     .replace('\'', "\\'")
-     .replace('\0', "\\0")
-     .replace('\n', "\\n")
-     .replace('\r', "\\r")
-     .replace('\x1a', "\\Z")
-}
-
-/// SQL 导出时的标识符引号风格（按方言）。
 #[derive(Clone, Copy)]
-enum IdentQuote {
-    Backtick, // MySQL 系：`x`，内部 ` 翻倍
-    Double,   // PG/SQLite/DuckDB/Oracle 等：\"x\"，内部 \" 翻倍
-    Bracket,  // SQL Server：[x]，内部 ] 翻倍
+struct IdentQuote {
+    quote_identifier: fn(&str) -> String,
+    folds_ascii_case: bool,
 }
 
 impl IdentQuote {
-    fn from_conn(ct: &ConnType) -> Self {
-        match ct {
-            ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase | ConnType::ClickHouse => Self::Backtick,
-            ConnType::SqlServer => Self::Bracket,
-            _ => Self::Double,
-        }
+    fn new(quote_identifier: fn(&str) -> String, folds_ascii_case: bool) -> Self {
+        Self { quote_identifier, folds_ascii_case }
     }
-    /// 转义并加引号；内部引号字符翻倍，防止标识符借引号逃逸（导出写入、回放触发注入）。
-    fn quote(&self, s: &str) -> String {
-        match self {
-            Self::Backtick => format!("`{}`", s.replace('`', "``")),
-            Self::Double   => format!("\"{}\"", s.replace('"', "\"\"")),
-            Self::Bracket  => format!("[{}]", s.replace(']', "]]")),
-        }
+
+    fn quote(&self, identifier: &str) -> String {
+        (self.quote_identifier)(identifier)
+    }
+
+    fn folds_ascii_case(&self) -> bool {
+        self.folds_ascii_case
     }
 }
 
@@ -358,13 +507,13 @@ enum RowWriter<'a> {
     Jsonl,
     Json { wrote_any: bool },
     Md,
-    Sql { table: &'a str, quote: IdentQuote, mysql_escape: bool },
+    Sql { table: &'a str, quote: IdentQuote },
 }
 
 impl<'a> RowWriter<'a> {
     fn validate_columns(&self, cols: &[String]) -> Result<(),String> {
         if matches!(self,Self::Jsonl|Self::Json {..}|Self::Sql {..}) {
-            let fold=matches!(self,Self::Sql {quote:IdentQuote::Backtick|IdentQuote::Bracket,..});
+            let fold=matches!(self,Self::Sql {quote,..} if quote.folds_ascii_case());
             let mut seen=std::collections::HashSet::new();
             for column in cols {
                 let key=if fold {column.to_ascii_lowercase()} else {column.clone()};
@@ -446,34 +595,7 @@ impl<'a> RowWriter<'a> {
                 }
                 out.push('\n');
             }
-            Self::Sql { table, quote, mysql_escape } => {
-                // 按方言加引号；内部引号翻倍，防止标识符借引号逃逸（导出写入、回放触发注入）
-                out.push_str("INSERT INTO ");
-                out.push_str(&quote.quote(table));
-                out.push_str(" (");
-                for (idx, col) in cols.iter().enumerate() {
-                    if idx > 0 { out.push_str(", "); }
-                    out.push_str(&quote.quote(col));
-                }
-                out.push_str(") VALUES (");
-                for (idx, val) in vals.iter().enumerate() {
-                    if idx > 0 { out.push_str(", "); }
-                    match val {
-                        None => out.push_str("NULL"),
-                        Some(s) => {
-                            if s.starts_with("0x") && s.len() > 2 && s[2..].chars().all(|c| c.is_ascii_hexdigit()) {
-                                out.push_str(s);
-                            } else {
-                                out.push('\'');
-                                if *mysql_escape { out.push_str(&sql_escape(s)); }
-                                else { out.push_str(&s.replace('\'', "''")); }
-                                out.push('\'');
-                            }
-                        }
-                    }
-                }
-                out.push_str(");\n");
-            }
+            Self::Sql { .. } => return Err("SQL 导出需要数据库专属值编码".into()),
         }
         Ok(())
     }
@@ -549,15 +671,18 @@ struct XlsxWriter {
     row: u64,
     sheet: u32,
     max_rows_per_sheet: u64,
+    sheet_names: Vec<String>,
     header: Option<Vec<Option<String>>>,
     col_refs: Vec<String>,
-    row_buf: String,
+    xml_chunk_buf: String,
     sheet_buf: String,
+    #[cfg(test)]
+    max_sheet_buf_len: usize,
 }
 
-enum XlsxCell {
-    Text(String),
-    Number(String),
+enum XlsxCell<'a> {
+    Text(Cow<'a, str>),
+    Number(Cow<'a, str>),
 }
 
 impl XlsxWriter {
@@ -571,6 +696,18 @@ impl XlsxWriter {
     }
 
     fn new_with_row_limit(file: std::fs::File, max_rows_per_sheet: u64) -> Result<Self, String> {
+        Self::new_with_row_limit_and_first_sheet(file, max_rows_per_sheet, None)
+    }
+
+    fn new_with_first_sheet_name(file: std::fs::File, name: &str) -> Result<Self, String> {
+        Self::new_with_row_limit_and_first_sheet(file, XLSX_MAX_ROWS, Some(name.to_string()))
+    }
+
+    fn new_with_row_limit_and_first_sheet(
+        file: std::fs::File,
+        max_rows_per_sheet: u64,
+        first_sheet_name: Option<String>,
+    ) -> Result<Self, String> {
         if max_rows_per_sheet < 2 {
             return Err("Excel 每个工作表至少需要 2 行容量（表头 + 数据）".into());
         }
@@ -582,10 +719,13 @@ impl XlsxWriter {
             row: 0,
             sheet: 1,
             max_rows_per_sheet,
+            sheet_names: vec![first_sheet_name.unwrap_or_else(|| "查询结果1".into())],
             header: None,
             col_refs: Vec::new(),
-            row_buf: String::with_capacity(16 * 1024),
+            xml_chunk_buf: String::with_capacity(XLSX_XML_CHUNK_BYTES + 8),
             sheet_buf: String::with_capacity(XLSX_SHEET_FLUSH_BYTES + 64 * 1024),
+            #[cfg(test)]
+            max_sheet_buf_len: 0,
         })
     }
 
@@ -614,24 +754,41 @@ impl XlsxWriter {
     }
 
     fn rollover_sheet(&mut self) -> Result<(), String> {
+        let name = format!("查询结果{}", self.sheet + 1);
+        let header = self.header.clone().ok_or("XLSX 工作表缺少表头")?;
+        self.start_next_sheet(&name, &header)
+    }
+
+    fn start_next_sheet(&mut self, name: &str, header: &[Option<String>]) -> Result<(), String> {
+        validate_xlsx_sheet_name(name)?;
+        if self.sheet_names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            return Err(format!("XLSX 工作表名称重复: {name}"));
+        }
+        if header.len() > 16_384 {
+            return Err("Excel 每个工作表最多 16384 列，已停止导出".into());
+        }
         self.close_sheet()?;
         self.sheet += 1;
         self.row = 0;
+        self.header = None;
+        self.sheet_names.push(name.to_string());
         Self::start_sheet_file(&mut self.zip, self.sheet)?;
-        if let Some(header) = self.header.clone() {
-            self.write_row_raw(&header)?;
-        }
-        Ok(())
+        self.write_header(header)
     }
 
     fn write_row(&mut self, vals: &[Option<String>]) -> Result<(), String> {
-        let cells: Vec<Option<XlsxCell>> = vals.iter()
-            .map(|v| v.as_ref().map(|s| XlsxCell::Text(s.clone())))
-            .collect();
-        self.write_row_cells(&cells)
+        if self.row >= self.max_rows_per_sheet {
+            self.rollover_sheet()?;
+        }
+        self.write_cells_raw(
+            &vals
+                .iter()
+                .map(|value| value.as_deref().map(|text| XlsxCell::Text(Cow::Borrowed(text))))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    fn write_row_cells(&mut self, vals: &[Option<XlsxCell>]) -> Result<(), String> {
+    fn write_row_cells(&mut self, vals: &[Option<XlsxCell<'_>>]) -> Result<(), String> {
         if self.row >= self.max_rows_per_sheet {
             self.rollover_sheet()?;
         }
@@ -639,40 +796,128 @@ impl XlsxWriter {
     }
 
     fn write_row_raw(&mut self, vals: &[Option<String>]) -> Result<(), String> {
-        let cells: Vec<Option<XlsxCell>> = vals.iter()
-            .map(|v| v.as_ref().map(|s| XlsxCell::Text(s.clone())))
-            .collect();
-        self.write_cells_raw(&cells)
+        self.write_cells_raw(
+            &vals
+                .iter()
+                .map(|value| value.as_deref().map(|text| XlsxCell::Text(Cow::Borrowed(text))))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    fn write_cells_raw(&mut self, vals: &[Option<XlsxCell>]) -> Result<(), String> {
+    fn write_cells_raw(&mut self, vals: &[Option<XlsxCell<'_>>]) -> Result<(), String> {
         if vals.len()>16384 || self.header.as_ref().is_some_and(|header|header.len()!=vals.len()) {
             return Err("Excel 导出行与表头列数不一致或超过列数上限，已停止导出".into());
         }
         self.row += 1;
-        self.row_buf.clear();
-        write!(&mut self.row_buf, r#"<row r="{}">"#, self.row).map_err(|e| format!("写入 XLSX 失败: {e}"))?;
+        let row_number = self.row;
+        self.sheet_buf
+            .write_fmt(format_args!(r#"<row r="{}">"#, row_number))
+            .map_err(|e| format!("写入 XLSX 失败: {e}"))?;
+        self.flush_sheet_if_full()?;
         for (idx, val) in vals.iter().enumerate() {
             if let Some(cell_value) = val {
                 let col_ref = self.col_refs.get(idx).map(String::as_str).unwrap_or("");
                 match cell_value {
                     XlsxCell::Text(s) => {
-                        write!(&mut self.row_buf, r#"<c r="{col_ref}{}" t="inlineStr"><is><t xml:space="preserve">"#, self.row)
+                        self.sheet_buf
+                            .write_fmt(format_args!(r#"<c r="{col_ref}{row_number}" t="inlineStr"><is><t xml:space="preserve">"#))
                             .map_err(|e| format!("写入 XLSX 失败: {e}"))?;
-                        push_xml_text(&mut self.row_buf, s);
-                        self.row_buf.push_str("</t></is></c>");
+                        self.flush_sheet_if_full()?;
+                        self.append_xml_text_bounded(s)?;
+                        self.append_sheet_chunk("</t></is></c>")?;
                     }
                     XlsxCell::Number(s) => {
-                        write!(&mut self.row_buf, r#"<c r="{col_ref}{}"><v>{s}</v></c>"#, self.row)
+                        self.sheet_buf
+                            .write_fmt(format_args!(r#"<c r="{col_ref}{row_number}"><v>"#))
                             .map_err(|e| format!("写入 XLSX 失败: {e}"))?;
+                        self.flush_sheet_if_full()?;
+                        self.append_raw_text_bounded(s)?;
+                        self.append_sheet_chunk("</v></c>")?;
                     }
                 }
             }
         }
-        self.row_buf.push_str("</row>");
-        self.sheet_buf.push_str(&self.row_buf);
+        self.append_sheet_chunk("</row>")?;
+        Ok(())
+    }
+
+    fn append_sheet_chunk(&mut self, chunk: &str) -> Result<(), String> {
+        self.sheet_buf.push_str(chunk);
+        self.flush_sheet_if_full()
+    }
+
+    fn flush_sheet_if_full(&mut self) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.max_sheet_buf_len = self.max_sheet_buf_len.max(self.sheet_buf.len());
+        }
         if self.sheet_buf.len() >= XLSX_SHEET_FLUSH_BYTES {
             self.flush_sheet_buf()?;
+        }
+        Ok(())
+    }
+
+    fn append_xml_text_bounded(&mut self, text: &str) -> Result<(), String> {
+        if !text
+            .bytes()
+            .any(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"' | b'\'' | b'_' | 0..=31))
+            && !text.contains('\u{FFFE}')
+            && !text.contains('\u{FFFF}')
+        {
+            return self.append_raw_text_bounded(text);
+        }
+        self.xml_chunk_buf.clear();
+        for (index, ch) in text.char_indices() {
+            if ch == '_' {
+                let tail = &text.as_bytes()[index..];
+                if tail.len() >= 7
+                    && tail[1] == b'x'
+                    && tail[2..6].iter().all(u8::is_ascii_hexdigit)
+                    && tail[6] == b'_'
+                {
+                    self.xml_chunk_buf.push_str("_x005F_");
+                } else {
+                    self.xml_chunk_buf.push(ch);
+                }
+            } else {
+                match ch {
+                    '&' => self.xml_chunk_buf.push_str("&amp;"),
+                    '<' => self.xml_chunk_buf.push_str("&lt;"),
+                    '>' => self.xml_chunk_buf.push_str("&gt;"),
+                    '"' => self.xml_chunk_buf.push_str("&quot;"),
+                    '\'' => self.xml_chunk_buf.push_str("&apos;"),
+                    '\u{0}'..='\u{8}' | '\u{B}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => {
+                        write!(self.xml_chunk_buf, "_x{:04X}_", ch as u32)
+                            .expect("String write cannot fail");
+                    }
+                    _ => self.xml_chunk_buf.push(ch),
+                }
+            }
+            if self.xml_chunk_buf.len() >= XLSX_XML_CHUNK_BYTES {
+                let mut chunk = std::mem::take(&mut self.xml_chunk_buf);
+                self.append_sheet_chunk(&chunk)?;
+                chunk.clear();
+                self.xml_chunk_buf = chunk;
+            }
+        }
+        if !self.xml_chunk_buf.is_empty() {
+            let mut chunk = std::mem::take(&mut self.xml_chunk_buf);
+            self.append_sheet_chunk(&chunk)?;
+            chunk.clear();
+            self.xml_chunk_buf = chunk;
+        }
+        Ok(())
+    }
+
+    fn append_raw_text_bounded(&mut self, text: &str) -> Result<(), String> {
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + XLSX_XML_CHUNK_BYTES).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.append_sheet_chunk(&text[start..end])?;
+            start = end;
         }
         Ok(())
     }
@@ -738,10 +983,13 @@ impl XlsxWriter {
         self.zip.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
 <sheets>"#).map_err(|e| format!("写入 XLSX 失败: {e}"))?;
-        for sheet in 1..=self.sheet {
+        for (index, name) in self.sheet_names.iter().enumerate() {
+            let sheet = index + 1;
+            let mut escaped_name = String::with_capacity(name.len());
+            push_xml_text(&mut escaped_name, name);
             write!(
                 self.zip,
-                r#"<sheet name="查询结果{sheet}" sheetId="{sheet}" r:id="rId{sheet}"/>"#
+                r#"<sheet name="{escaped_name}" sheetId="{sheet}" r:id="rId{sheet}"/>"#
             ).map_err(|e| format!("写入 XLSX 失败: {e}"))?;
         }
         self.zip.write_all(b"</sheets></workbook>").map_err(|e| format!("写入 XLSX 失败: {e}"))?;
@@ -770,9 +1018,24 @@ impl XlsxWriter {
     }
 }
 
+fn validate_xlsx_sheet_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.encode_utf16().count() > 31
+        || name.starts_with('\'')
+        || name.ends_with('\'')
+        || name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '[' | ']' | ':' | '*' | '?' | '/' | '\\')
+        })
+    {
+        return Err("XLSX 工作表名称无效".into());
+    }
+    Ok(())
+}
+
 fn xlsx_sheet_options() -> zip::write::SimpleFileOptions {
     zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored)
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(1))
         .large_file(true)
 }
 
@@ -827,391 +1090,42 @@ fn push_xml_text(out: &mut String, s: &str) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum MySqlExportCellKind {
-    I8,
-    I16,
-    I32,
-    I64,
-    U8,
-    U16,
-    U32,
-    U64,
-    F32,
-    F64,
-    Date,
-    DateTime,
-    MySqlTime,
-    Json,
-    Text,
-    Bytes,
-    UncheckedText,
-    Unknown,
+// Compatibility entry points for table and schema exports in db_extra.
+pub(crate) fn mysql_export_values_checked(
+    row: &sqlx::mysql::MySqlRow,
+) -> Result<Vec<Option<String>>, String> {
+    ExportStrategy::mysql_export_values_checked(row)
 }
 
-fn mysql_export_cell_kinds(columns: &[sqlx::mysql::MySqlColumn]) -> Vec<MySqlExportCellKind> {
-    use sqlx::{Column, TypeInfo};
-    columns.iter().map(|col| {
-        let ty = col.type_info().name().to_ascii_uppercase();
-        match ty.as_str() {
-            "TINYINT" => MySqlExportCellKind::I8,
-            "SMALLINT" => MySqlExportCellKind::I16,
-            "MEDIUMINT" | "INT" | "INTEGER" => MySqlExportCellKind::I32,
-            "BIGINT" => MySqlExportCellKind::I64,
-            "TINYINT UNSIGNED" => MySqlExportCellKind::U8,
-            "SMALLINT UNSIGNED" => MySqlExportCellKind::U16,
-            "MEDIUMINT UNSIGNED" | "INT UNSIGNED" | "INTEGER UNSIGNED" => MySqlExportCellKind::U32,
-            "BIGINT UNSIGNED" => MySqlExportCellKind::U64,
-            "FLOAT" => MySqlExportCellKind::F32,
-            "DOUBLE" | "REAL" => MySqlExportCellKind::F64,
-            "DATE" => MySqlExportCellKind::Date,
-            "DATETIME" | "TIMESTAMP" => MySqlExportCellKind::DateTime,
-            "TIME" => MySqlExportCellKind::MySqlTime,
-            "CHAR" | "VARCHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT"
-            | "ENUM" | "SET" => MySqlExportCellKind::Text,
-            "JSON" => MySqlExportCellKind::Json,
-            "BINARY" | "VARBINARY" | "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB"
-            | "BIT" => MySqlExportCellKind::Bytes,
-            "DECIMAL" | "NEWDECIMAL" => MySqlExportCellKind::UncheckedText,
-            _ => MySqlExportCellKind::Unknown,
-        }
-    }).collect()
-}
-
-fn mysql_export_cell(row: &sqlx::mysql::MySqlRow, i: usize, kind: MySqlExportCellKind) -> Option<String> {
-    use sqlx::Row;
-    match kind {
-        MySqlExportCellKind::I8 => row.try_get::<Option<i8>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::I16 => row.try_get::<Option<i16>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::I32 => row.try_get::<Option<i32>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::I64 => row.try_get::<Option<i64>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::U8 => row.try_get::<Option<u8>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::U16 => row.try_get::<Option<u16>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::U32 => row.try_get::<Option<u32>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::U64 => row.try_get::<Option<u64>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::F32 => row.try_get::<Option<f32>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::F64 => row.try_get::<Option<f64>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::Date => row.try_get::<Option<chrono::NaiveDate>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::DateTime => row.try_get_unchecked::<Option<chrono::NaiveDateTime>, _>(i).ok().flatten().map(|v| v.to_string()),
-        MySqlExportCellKind::MySqlTime => row.try_get::<Option<sqlx::mysql::types::MySqlTime>, _>(i).ok().flatten().map(|v| v.to_string()),
-        // Native JSON has its own protocol type: String/Vec type checks reject it.
-        // Decode its UTF-8 text directly, without parsing into floating-point JSON
-        // values (which would round high-precision decimals or large integers).
-        MySqlExportCellKind::Json => row.try_get_unchecked::<Option<String>, _>(i).ok().flatten(),
-        MySqlExportCellKind::Text => row.try_get_unchecked::<Option<String>, _>(i).ok().flatten()
-            .or_else(|| row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().and_then(|b| String::from_utf8(b).ok())),
-        MySqlExportCellKind::Bytes => row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten()
-            .map(|b| String::from_utf8(b).unwrap_or_else(|e| format!("0x{}", hex::encode(e.into_bytes())))),
-        MySqlExportCellKind::UncheckedText => row.try_get_unchecked::<Option<String>, _>(i).ok().flatten()
-            .or_else(|| row.try_get_unchecked::<Option<Vec<u8>>, _>(i).ok().flatten().and_then(|b| String::from_utf8(b).ok())),
-        MySqlExportCellKind::Unknown => crate::commands::query::mysql_cell(row, i),
-    }
-}
-
-pub(crate) fn mysql_export_values_checked(row: &sqlx::mysql::MySqlRow) -> Result<Vec<Option<String>>,String> {
-    use sqlx::Row;
-    let kinds=mysql_export_cell_kinds(row.columns());
-    (0..kinds.len()).map(|i|mysql_export_cell_checked(row,i,kinds[i])).collect()
-}
-
-/// Never confuse a failed conversion with a genuine protocol NULL.
-fn mysql_export_cell_checked(row: &sqlx::mysql::MySqlRow, i: usize, kind: MySqlExportCellKind) -> Result<Option<String>, String> {
-    use sqlx::{Column, Row, TypeInfo, Decode, MySql, ValueRef};
-    let fail = || format!("列 {}（{}）无法无损导出，已停止且未发布文件", row.column(i).name(), row.column(i).type_info().name());
-    let raw = row.try_get_raw(i).map_err(|_| fail())?;
-    if raw.is_null() {
-        if matches!(kind, MySqlExportCellKind::Date | MySqlExportCellKind::DateTime)
-            && row.try_get_unchecked::<Vec<u8>, _>(i).is_ok() { return Err(fail()); }
-        return Ok(None);
-    }
-    if matches!(kind, MySqlExportCellKind::Bytes) {
-        let bytes = <&[u8] as Decode<MySql>>::decode(raw).map_err(|_| fail())?;
-        return Ok(Some(format!("0x{}", hex::encode(bytes))));
-    }
-    if row.column(i).type_info().name().eq_ignore_ascii_case("YEAR") {
-        return row.try_get_unchecked::<u16,_>(i).map(|v|Some(v.to_string())).map_err(|_|fail());
-    }
-    if row.column(i).type_info().name().eq_ignore_ascii_case("BOOLEAN") {
-        return row.try_get::<i8,_>(i).map(|v|Some(v.to_string()))
-            .or_else(|_| row.try_get::<u8,_>(i).map(|v|Some(v.to_string()))).map_err(|_|fail());
-    }
-    if matches!(kind, MySqlExportCellKind::Unknown) { return Err(fail()); }
-    mysql_export_cell(row,i,kind).map(Some).ok_or_else(fail)
-}
-
-/// SQL values must retain type information: display text cannot distinguish a BLOB
-/// from text beginning with `0x`, or a decode failure from a database NULL.
 pub(crate) fn mysql_sql_values(row: &sqlx::mysql::MySqlRow) -> Result<Vec<String>, String> {
-    use sqlx::{Column, Row, TypeInfo, ValueRef};
-    let kinds = mysql_export_cell_kinds(row.columns());
-    row.columns().iter().enumerate().map(|(i, col)| {
-        let fail = || format!("列 {}（{}）无法无损导出，已终止导出", col.name(), col.type_info().name());
-        if row.try_get_raw(i).map_err(|_| fail())?.is_null() {
-            // sqlx reports zero dates as NULL too. A direct bytes decode succeeds
-            // for a zero date but fails for a genuine protocol NULL.
-            if matches!(kinds[i], MySqlExportCellKind::Date | MySqlExportCellKind::DateTime)
-                && row.try_get_unchecked::<Vec<u8>, _>(i).is_ok() {
-                return Err(fail());
-            }
-            return Ok("NULL".into());
-        }
-        let kind = kinds[i];
-        // Raw result ENUM/SET text does not retain member identity (empty and
-        // comma-bearing members collide). Table exports use numeric projections.
-        if matches!(col.type_info().name(), "ENUM" | "SET") {
-            return Err(format!("列 {} 的 ENUM/SET 文本无法证明成员身份，请使用表 SQL 导出（内部序号/位图投影）或显式 CAST AS UNSIGNED 后导出", col.name()));
-        }
-        if matches!(kind, MySqlExportCellKind::Bytes) {
-            let bytes: Vec<u8> = row.try_get_unchecked(i).map_err(|_| fail())?;
-            if col.type_info().name().eq_ignore_ascii_case("BIT") {
-                if bytes.len() > 8 { return Err(fail()); }
-                let value = bytes.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
-                return Ok(value.to_string());
-            }
-            return Ok(format!("X'{}'", hex::encode(bytes)));
-        }
-        let value = if col.type_info().name().eq_ignore_ascii_case("BOOLEAN") {
-            row.try_get::<i8, _>(i).map(|n| n.to_string())
-                .or_else(|_| row.try_get::<u8, _>(i).map(|n| n.to_string())).map_err(|_| fail())?
-        } else if col.type_info().name().eq_ignore_ascii_case("YEAR") {
-            row.try_get_unchecked::<u16, _>(i).map(|n| n.to_string()).map_err(|_| fail())?
-        } else {
-            if matches!(kind, MySqlExportCellKind::Unknown) { return Err(fail()); }
-            mysql_export_cell(row, i, kind).ok_or_else(fail)?
-        };
-        if matches!(kind, MySqlExportCellKind::I8 | MySqlExportCellKind::I16 | MySqlExportCellKind::I32
-            | MySqlExportCellKind::I64 | MySqlExportCellKind::U8 | MySqlExportCellKind::U16
-            | MySqlExportCellKind::U32 | MySqlExportCellKind::U64 | MySqlExportCellKind::F32
-            | MySqlExportCellKind::F64 | MySqlExportCellKind::UncheckedText)
-            || matches!(col.type_info().name(), "YEAR" | "BOOLEAN") {
-            return Ok(value);
-        }
-        // Hex-encoded UTF-8 text is independent of NO_BACKSLASH_ESCAPES and
-        // preserves NUL, backslashes, quotes, empty strings, and literal "0x...".
-        Ok(format!("CONVERT(X'{}' USING utf8mb4)", hex::encode(value.as_bytes())))
-    }).collect()
+    ExportStrategy::mysql_sql_values(row)
 }
 
-pub(crate) async fn mysql_export_session_header(conn: &mut sqlx::mysql::MySqlConnection) -> Result<String, String> {
-    let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode").fetch_one(&mut *conn).await
-        .map_err(|e| format!("读取导出 SQL 模式失败: {e}"))?;
-    sqlx::query("SET time_zone = '+00:00'").execute(conn).await
-        .map_err(|e| format!("设置导出时区失败: {e}"))?;
-    Ok(format!("SET @DBTERM_OLD_SQL_MODE=@@SESSION.sql_mode;\nSET @DBTERM_OLD_TIME_ZONE=@@SESSION.time_zone;\nSET SQL_MODE=CONCAT(CONVERT(X'{}' USING utf8mb4), ',NO_AUTO_VALUE_ON_ZERO');\nSET TIME_ZONE='+00:00';\n", hex::encode(mode.as_bytes())))
+pub(crate) async fn mysql_export_session_header(
+    conn: &mut sqlx::mysql::MySqlConnection,
+) -> Result<String, String> {
+    ExportStrategy::mysql_export_session_header(conn).await
 }
 
-pub(crate) const MYSQL_EXPORT_SESSION_FOOTER: &str = "SET SQL_MODE=@DBTERM_OLD_SQL_MODE;\nSET TIME_ZONE=@DBTERM_OLD_TIME_ZONE;\n";
+pub(crate) const MYSQL_EXPORT_SESSION_FOOTER: &str = ExportStrategy::MYSQL_EXPORT_SESSION_FOOTER;
 
-/// Explicit columns include INVISIBLE data and omit server-generated values.
 pub(crate) async fn mysql_export_projection(
     conn: &mut sqlx::mysql::MySqlConnection,
     target: &str,
 ) -> Result<String, String> {
-    use sqlx::Row;
-    let rows = sqlx::query(&format!("SHOW FULL COLUMNS FROM {target}"))
-        .fetch_all(conn).await.map_err(|e| format!("读取导出列失败: {e}"))?;
-    let mut columns = Vec::new();
-    for row in rows {
-        let extra: String = row.try_get("Extra").map_err(|e| format!("读取导出列属性失败: {e}"))?;
-        let extra = extra.to_ascii_uppercase();
-        if extra.contains("VIRTUAL GENERATED") || extra.contains("STORED GENERATED")
-            || extra.contains("PERSISTENT GENERATED") { continue; }
-        let name: String = row.try_get("Field").map_err(|e| format!("读取导出列名称失败: {e}"))?;
-        let quoted = IdentQuote::Backtick.quote(&name);
-        // SHOW FULL COLUMNS may flag Type as binary/BLOB (notably ENUM/SET).
-        // Its documented textual metadata still requires valid UTF-8; never decode lossily.
-        let kind: String = row.try_get_unchecked("Type").map_err(|e| format!("读取导出列类型失败: {e}"))?;
-        let kind = kind.to_ascii_lowercase();
-        columns.push(if kind.starts_with("enum(") || kind.starts_with("set(") {
-            // Preserve ordinal/bitmask, including an empty member and ENUM zero.
-            format!("CAST({quoted} AS UNSIGNED) AS {quoted}")
-        } else { quoted });
-    }
-    if columns.is_empty() { return Err("表没有可导出的非生成列".into()); }
-    Ok(columns.join(", "))
+    ExportStrategy::mysql_export_projection(conn, target).await
 }
 
-fn mysql_xlsx_cell(row: &sqlx::mysql::MySqlRow, i: usize, kind: MySqlExportCellKind) -> Result<Option<XlsxCell>, String> {
-    let is_numeric = matches!(
-        kind,
-        MySqlExportCellKind::I8
-            | MySqlExportCellKind::I16
-            | MySqlExportCellKind::I32
-            | MySqlExportCellKind::I64
-            | MySqlExportCellKind::U8
-            | MySqlExportCellKind::U16
-            | MySqlExportCellKind::U32
-            | MySqlExportCellKind::U64
-            | MySqlExportCellKind::F32
-            | MySqlExportCellKind::F64
-            | MySqlExportCellKind::UncheckedText
-    );
-    Ok(mysql_export_cell_checked(row, i, kind)?.map(|v| {
-        if is_numeric && is_xlsx_number_literal(&v) {
-            XlsxCell::Number(v)
-        } else {
-            XlsxCell::Text(v)
-        }
-    }))
-}
-
-#[derive(Clone, Copy)]
-enum PgExportCellKind {
-    Bool,
-    I16,
-    I32,
-    I64,
-    F32,
-    F64,
-    Date,
-    DateTime,
-    Time,
-    DateTimeTz,
-    Text,
-    Bytes,
-    Unknown,
-}
-
-fn pg_export_cell_kinds(columns: &[sqlx::postgres::PgColumn]) -> Vec<PgExportCellKind> {
-    use sqlx::{Column, TypeInfo};
-    columns.iter().map(|col| {
-        match col.type_info().name().to_ascii_uppercase().as_str() {
-            "BOOL" | "BOOLEAN" => PgExportCellKind::Bool,
-            "INT2" | "SMALLINT" => PgExportCellKind::I16,
-            "INT4" | "INTEGER" => PgExportCellKind::I32,
-            "INT8" | "BIGINT" => PgExportCellKind::I64,
-            "FLOAT4" | "REAL" => PgExportCellKind::F32,
-            "FLOAT8" | "DOUBLE PRECISION" => PgExportCellKind::F64,
-            "DATE" => PgExportCellKind::Date,
-            "TIMESTAMP" => PgExportCellKind::DateTime,
-            "TIME" => PgExportCellKind::Time,
-            "TIMESTAMPTZ" => PgExportCellKind::DateTimeTz,
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "NUMERIC" | "DECIMAL"
-            | "JSON" | "JSONB" | "UUID" | "INET" | "CIDR" | "MACADDR" => PgExportCellKind::Text,
-            "BYTEA" => PgExportCellKind::Bytes,
-            _ => PgExportCellKind::Unknown,
-        }
-    }).collect()
-}
-
-fn pg_export_cell(row: &sqlx::postgres::PgRow, i: usize, kind: PgExportCellKind) -> Option<String> {
-    use sqlx::Row;
-    match kind {
-        PgExportCellKind::Bool => row.try_get::<Option<bool>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::I16 => row.try_get::<Option<i16>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::I32 => row.try_get::<Option<i32>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::I64 => row.try_get::<Option<i64>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::F32 => row.try_get::<Option<f32>, _>(i).ok().flatten().map(super::db_extra::fmt_f32),
-        PgExportCellKind::F64 => row.try_get::<Option<f64>, _>(i).ok().flatten().map(super::db_extra::fmt_f64),
-        PgExportCellKind::Date => row.try_get::<Option<chrono::NaiveDate>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::DateTime => row.try_get::<Option<chrono::NaiveDateTime>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::Time => row.try_get::<Option<chrono::NaiveTime>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::DateTimeTz => row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i).ok().flatten().map(|v| v.to_string()),
-        PgExportCellKind::Text => row.try_get::<Option<String>, _>(i).ok().flatten(),
-        PgExportCellKind::Bytes => row.try_get::<Option<Vec<u8>>, _>(i).ok().flatten().map(|b| format!("0x{}", hex::encode(b))),
-        PgExportCellKind::Unknown => crate::commands::query::pg_cell(row, i),
-    }
-}
-
-/// PostgreSQL SQL dumps use the simple-query text protocol: PostgreSQL's own
-/// output/input representation retains NUMERIC, arrays, UUID, JSON, and BYTEA.
-/// This helper must only receive rows fetched with raw_sql (not binary queries).
 pub(crate) fn pg_sql_values(row: &sqlx::postgres::PgRow) -> Result<Vec<String>, String> {
-    use sqlx::{Column, Row, TypeInfo, ValueRef};
-    row.columns().iter().enumerate().map(|(i, col)| {
-        if row.try_get_raw(i).map_err(|e| e.to_string())?.is_null() { return Ok("NULL".into()); }
-        if col.type_info().name().eq_ignore_ascii_case("MONEY") {
-            return Err(format!("列 {} 的 MONEY 值依赖服务器区域设置，暂不支持无损 SQL 导出", col.name()));
-        }
-        let text: String = row.try_get_unchecked(i)
-            .map_err(|e| format!("列 {} 无法无损导出: {e}", col.name()))?;
-        Ok(format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''")))
-    }).collect()
+    ExportStrategy::pg_sql_values(row)
 }
 
 pub(crate) async fn pg_prepare_sql_export(conn: &mut sqlx::postgres::PgConnection) -> Result<(), String> {
-    for statement in ["SET DateStyle='ISO, YMD'", "SET IntervalStyle='postgres'", "SET extra_float_digits=3"] {
-        sqlx::query(statement).execute(&mut *conn).await.map_err(|e| format!("设置 PostgreSQL 导出格式失败: {e}"))?;
-    }
-    Ok(())
-}
-
-/// SQLite's decimal parser is not always correctly rounded (e.g. tiny REALs).
-/// Rebuild the exact IEEE-754 value using an integer significand and powers of 2.
-/// Every intermediate value is exact, so import preserves all finite f64 bits.
-fn sqlite_real_literal(value: f64) -> String {
-    let bits = value.to_bits();
-    let fraction = bits & ((1u64 << 52) - 1);
-    let encoded_exponent = ((bits >> 52) & 0x7ff) as i32;
-    let (mantissa, mut exponent) = if encoded_exponent == 0 { (fraction, -1074) }
-        else { (fraction | (1u64 << 52), encoded_exponent - 1023 - 52) };
-    let sign = if bits >> 63 != 0 { "-" } else { "" };
-    let mut expression = format!("CAST({sign}{mantissa} AS REAL)");
-    while exponent != 0 {
-        let shift = exponent.unsigned_abs().min(32);
-        let factor = 1u64 << shift;
-        if exponent > 0 { expression.push_str(&format!(" * {factor}")); exponent -= shift as i32; }
-        else { expression.push_str(&format!(" / {factor}")); exponent += shift as i32; }
-    }
-    format!("({expression})")
-}
-
-pub(crate) fn sqlite_sql_values(row: &sqlx::sqlite::SqliteRow) -> Result<Vec<String>, String> {
-    use sqlx::{Column, Row, TypeInfo, ValueRef};
-    row.columns().iter().enumerate().map(|(i, col)| {
-        let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
-        if raw.is_null() { return Ok("NULL".into()); }
-        let err = |e| format!("列 {} 无法无损导出: {e}", col.name());
-        match raw.type_info().name() {
-            "INTEGER" | "INT" | "BOOLEAN" => row.try_get_unchecked::<i64, _>(i).map(|n| n.to_string()).map_err(err),
-            "REAL" | "FLOAT" => {
-                let value: f64 = row.try_get_unchecked(i).map_err(err)?;
-                if !value.is_finite() { return Err(format!("列 {} 包含非有限浮点数，暂不支持无损 SQL 导出", col.name())); }
-                Ok(sqlite_real_literal(value))
-            }
-            "BLOB" => row.try_get_unchecked::<Vec<u8>, _>(i).map(|b| format!("X'{}'", hex::encode(b))).map_err(err),
-            "TEXT" => row.try_get_unchecked::<String, _>(i).map(|text| format!("CAST(X'{}' AS TEXT)", hex::encode(text.as_bytes()))).map_err(err),
-            ty => Err(format!("列 {} 的类型 {ty} 暂不支持无损 SQL 导出", col.name())),
-        }
-    }).collect()
-}
-
-fn sqlserver_text_literal(text: &str) -> String {
-    let bytes = text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-    format!("CONVERT(nvarchar(max),0x{})", hex::encode(bytes))
+    ExportStrategy::pg_prepare_sql_export(conn).await
 }
 
 pub(crate) fn sqlserver_sql_values(row: &tiberius::Row) -> Result<Vec<String>, String> {
-    use tiberius::ColumnData as D;
-    row.cells().enumerate().map(|(i, (column, value))| {
-        macro_rules! scalar { ($v:expr) => { Ok($v.as_ref().map(ToString::to_string).unwrap_or_else(|| "NULL".into())) }; }
-        macro_rules! temporal { ($v:expr, $ty:ty, $sql_ty:expr) => {{
-            if $v.is_none() { return Ok("NULL".into()); }
-            let value = row.try_get::<$ty, _>(i).map_err(|e| format!("列 {} 无法无损导出: {e}", column.name()))?
-                .ok_or_else(|| format!("列 {} 解码丢失了非空值", column.name()))?;
-            Ok(format!("CONVERT({}, '{}', 127)", $sql_ty, value.to_string().replacen(' ', "T", 1).replace(' ', "")))
-        }}; }
-        if matches!(column.column_type(), tiberius::ColumnType::Money | tiberius::ColumnType::Money4) {
-            return Err(format!("列 {} 的 MONEY 值已被驱动转换为浮点数，暂不支持无损 SQL 导出", column.name()));
-        }
-        match value {
-            D::U8(v) => scalar!(v), D::I16(v) => scalar!(v), D::I32(v) => scalar!(v), D::I64(v) => scalar!(v),
-            D::F32(v) => { if v.is_some_and(|x| !x.is_finite()) { return Err("非有限浮点数无法无损导出".into()); } scalar!(v) }
-            D::F64(v) => { if v.is_some_and(|x| !x.is_finite()) { return Err("非有限浮点数无法无损导出".into()); } scalar!(v) }
-            D::Bit(v) => Ok(v.map(|x| if x { "1" } else { "0" }).unwrap_or("NULL").into()),
-            D::String(v) => Ok(v.as_ref().map(|x| sqlserver_text_literal(x)).unwrap_or_else(|| "NULL".into())),
-            D::Binary(v) => Ok(v.as_ref().map(|x| format!("0x{}", hex::encode(x))).unwrap_or_else(|| "NULL".into())),
-            D::Guid(v) => Ok(v.as_ref().map(|x| format!("'{x}'")).unwrap_or_else(|| "NULL".into())),
-            D::Numeric(v) => v.as_ref().map(|n| scaled_decimal(&n.value().to_string(), n.scale() as usize)).unwrap_or_else(|| Ok("NULL".into())),
-            D::Xml(v) => Ok(v.as_ref().map(|x| sqlserver_text_literal(&x.to_string())).unwrap_or_else(|| "NULL".into())),
-            D::DateTime(v) => temporal!(v, chrono::NaiveDateTime, "datetime"),
-            D::SmallDateTime(v) => temporal!(v, chrono::NaiveDateTime, "smalldatetime"),
-            D::Date(v) => temporal!(v, chrono::NaiveDate, "date"),
-            D::Time(v) => temporal!(v, chrono::NaiveTime, "time(7)"),
-            D::DateTime2(v) => temporal!(v, chrono::NaiveDateTime, "datetime2(7)"),
-            D::DateTimeOffset(v) => temporal!(v, chrono::DateTime<chrono::FixedOffset>, "datetimeoffset(7)"),
-        }
-    }).collect()
+    strategies::sqlserver::sqlserver_sql_values(row)
 }
 
 fn scaled_decimal(raw: &str, scale: usize) -> Result<String, String> {
@@ -1224,69 +1138,28 @@ fn scaled_decimal(raw: &str, scale: usize) -> Result<String, String> {
     Ok(format!("{sign}{}.{}", &digits[..pos], &digits[pos..]))
 }
 
-fn clickhouse_sql_value(value: &klickhouse::Value) -> Result<String, String> {
-    use klickhouse::Value as V;
-    macro_rules! decimal { ($n:expr, $scale:expr, $bits:expr) => {
-        Ok(format!("toDecimal{}('{}', {})", $bits, scaled_decimal(&$n.to_string(), *$scale)?, $scale))
-    }; }
-    match value {
-        V::Null => Ok("NULL".into()),
-        V::String(bytes) => Ok(format!("unhex('{}')", hex::encode(bytes))),
-        V::Int8(v) => Ok(v.to_string()), V::Int16(v) => Ok(v.to_string()), V::Int32(v) => Ok(v.to_string()), V::Int64(v) => Ok(v.to_string()),
-        V::UInt8(v) => Ok(v.to_string()), V::UInt16(v) => Ok(v.to_string()), V::UInt32(v) => Ok(v.to_string()), V::UInt64(v) => Ok(v.to_string()),
-        V::Int128(v) => Ok(format!("toInt128('{v}')")), V::Int256(v) => Ok(format!("toInt256('{v}')")),
-        V::UInt128(v) => Ok(format!("toUInt128('{v}')")), V::UInt256(v) => Ok(format!("toUInt256('{v}')")),
-        V::Float32(v) => Ok(format!("toFloat32('{v}')")), V::Float64(v) => Ok(format!("toFloat64('{v}')")),
-        V::Decimal32(scale, n) => decimal!(n, scale, 32), V::Decimal64(scale, n) => decimal!(n, scale, 64),
-        V::Decimal128(scale, n) => decimal!(n, scale, 128), V::Decimal256(scale, n) => decimal!(n, scale, 256),
-        V::Uuid(v) => Ok(format!("toUUID('{v}')")),
-        V::Enum8(v) => Ok(v.to_string()), V::Enum16(v) => Ok(v.to_string()),
-        V::Date(v) => Ok(format!("toDate({})", v.0)),
-        V::DateTime(v) => Ok(format!("toDateTime({}, '{}')", v.1, v.0)),
-        V::DateTime64(v) => {
-            if v.2 > 9 { return Err("DateTime64 精度不受支持".into()); }
-            let nanos = i64::try_from((v.1 as i64 as i128) * 10i128.pow(9 - v.2 as u32))
-                .map_err(|_| "DateTime64 超出无损纳秒导出范围".to_string())?;
-            Ok(format!("fromUnixTimestamp64Nano(toInt64('{nanos}'), '{}')", v.0))
-        }
-        V::Array(values) => Ok(format!("[{}]", values.iter().map(clickhouse_sql_value).collect::<Result<Vec<_>, _>>()?.join(", "))),
-        V::Tuple(values) => Ok(format!("tuple({})", values.iter().map(clickhouse_sql_value).collect::<Result<Vec<_>, _>>()?.join(", "))),
-        V::Map(keys, values) => {
-            if keys.len() != values.len() { return Err("Map 键值数量不一致".into()); }
-            let pairs = keys.iter().zip(values).map(|(k, v)| Ok(format!("{}, {}", clickhouse_sql_value(k)?, clickhouse_sql_value(v)?))).collect::<Result<Vec<_>, String>>()?;
-            Ok(format!("map({})", pairs.join(", ")))
-        }
-        V::Ipv4(v) => Ok(format!("toIPv4('{v}')")), V::Ipv6(v) => Ok(format!("toIPv6('{v}')")),
-        V::Point(_) | V::Ring(_) | V::Polygon(_) | V::MultiPolygon(_) => Err("地理类型暂不支持无损 SQL 导出".into()),
-    }
-}
-
 fn write_sql_literals(fmt: &RowWriter<'_>, out: &mut String, columns: &[String], values: &[String]) -> Result<(),String> {
     fmt.validate_columns(columns)?;
     if columns.len()!=values.len(){return Err("导出行与字段数量不一致，已停止导出".into());}
     if let RowWriter::Sql { table, quote, .. } = fmt {
-        let columns = columns.iter().map(|c| quote.quote(c)).collect::<Vec<_>>().join(", ");
-        out.push_str(&format!("INSERT INTO {} ({columns}) VALUES ({});\n", quote.quote(table), values.join(", ")));
+        push_sql_insert(out, table, *quote, columns, values);
     }
     Ok(())
 }
 
-fn pg_xlsx_cell(row: &sqlx::postgres::PgRow, i: usize, kind: PgExportCellKind) -> Option<XlsxCell> {
-    let is_numeric = matches!(
-        kind,
-        PgExportCellKind::I16
-            | PgExportCellKind::I32
-            | PgExportCellKind::I64
-            | PgExportCellKind::F32
-            | PgExportCellKind::F64
-    );
-    pg_export_cell(row, i, kind).map(|v| {
-        if is_numeric && is_xlsx_number_literal(&v) {
-            XlsxCell::Number(v)
-        } else {
-            XlsxCell::Text(v)
-        }
-    })
+fn push_sql_insert(
+    out: &mut String,
+    table: &str,
+    quote: IdentQuote,
+    columns: &[String],
+    values: &[String],
+) {
+    let columns = columns.iter().map(|c| quote.quote(c)).collect::<Vec<_>>().join(", ");
+    out.push_str(&format!(
+        "INSERT INTO {} ({columns}) VALUES ({});\n",
+        quote.quote(table),
+        values.join(", ")
+    ));
 }
 
 fn is_xlsx_number_literal(s: &str) -> bool {
@@ -1334,1012 +1207,33 @@ fn flush_text_export_buffer(ew: &mut EncodedWriter, out: &mut String) -> Result<
 
 // ── 流式导出核心 ──────────────────────────────────────────────────────────────
 
-async fn export_mysql(
-    conn: &mut sqlx::mysql::MySqlConnection,
-    sql: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
+fn check_export_progress(
+    rows: u64,
+    cancel: &AtomicBool,
     app: &tauri::AppHandle,
     event: &str,
     start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let session_header = if matches!(fmt, RowWriter::Sql { .. }) { Some(mysql_export_session_header(conn).await?) } else { None };
-    let mut stream = sqlx::query(sql).fetch(&mut *conn);
-    let mut cols: Option<Vec<String>> = None;
-    let mut cell_kinds: Vec<MySqlExportCellKind> = Vec::new();
-    let mut rows = 0u64;
-    let mut out = String::with_capacity(TEXT_EXPORT_FLUSH_BYTES + 64 * 1024);
-
-    if let Some(header) = &session_header { out.push_str(header); }
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            cell_kinds = mysql_export_cell_kinds(row.columns());
-            fmt.write_header_to(&mut out, &names)?;
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<String>> = (0..col_names.len())
-            .map(|i| mysql_export_cell_checked(&row, i, cell_kinds[i])).collect::<Result<_,_>>()?;
-
-        if let RowWriter::Sql { table, quote, .. } = fmt {
-            let values = mysql_sql_values(&row)?;
-            let columns = col_names.iter().map(|c| quote.quote(c)).collect::<Vec<_>>().join(", ");
-            out.push_str(&format!("INSERT INTO {} ({columns}) VALUES ({});\n", quote.quote(table), values.join(", ")));
-        } else {
-            fmt.write_row_to(&mut out, col_names, &vals)?;
-        }
-        rows += 1;
-
-        if out.len() >= TEXT_EXPORT_FLUSH_BYTES {
-            flush_text_export_buffer(ew, &mut out)?;
-        }
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
+) -> Result<(), String> {
+    if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
+    if rows % PROGRESS_INTERVAL == 0 {
+        let ms = start.elapsed().as_millis() as u64;
+        let _ = app.emit(
+            event,
+            ExportProgressEvt {
+                rows,
+                elapsed_ms: ms,
                 rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
+                file_bytes: 0,
+                done: false,
+                cancelled: false,
+                error: None,
+                phase: None,
+            },
+        );
     }
-    if session_header.is_some() { out.push_str(MYSQL_EXPORT_SESSION_FOOTER); }
-    flush_text_export_buffer(ew, &mut out)?;
-    Ok(rows)
-}
-
-async fn export_pg(
-    conn: &mut sqlx::postgres::PgConnection,
-    sql: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let sql_dump = matches!(fmt, RowWriter::Sql { .. });
-    if sql_dump { pg_prepare_sql_export(conn).await?; }
-    let mut stream = if sql_dump { sqlx::Executor::fetch(&mut *conn, sql) }
-        else { sqlx::query(sql).fetch(&mut *conn) };
-    let mut cols: Option<Vec<String>> = None;
-    let mut cell_kinds: Vec<PgExportCellKind> = Vec::new();
-    let mut rows = 0u64;
-    let mut out = String::with_capacity(TEXT_EXPORT_FLUSH_BYTES + 64 * 1024);
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            cell_kinds = pg_export_cell_kinds(row.columns());
-            fmt.write_header_to(&mut out, &names)?;
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<String>> = (0..col_names.len())
-            .map(|i| pg_export_cell(&row, i, cell_kinds[i])).collect();
-
-        if sql_dump {
-            let mut statement = String::new();
-            write_sql_literals(fmt, &mut statement, col_names, &pg_sql_values(&row)?)?;
-            out.push_str(&statement.replacen(") VALUES (", ") OVERRIDING SYSTEM VALUE VALUES (", 1));
-        }
-        else { fmt.write_row_to(&mut out, col_names, &vals)?; }
-        rows += 1;
-
-        if out.len() >= TEXT_EXPORT_FLUSH_BYTES {
-            flush_text_export_buffer(ew, &mut out)?;
-        }
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    flush_text_export_buffer(ew, &mut out)?;
-    Ok(rows)
-}
-
-async fn export_sqlite(
-    conn: &mut sqlx::sqlite::SqliteConnection,
-    sql: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let mut stream = sqlx::query(sql).fetch(&mut *conn);
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-    let mut out = String::with_capacity(TEXT_EXPORT_FLUSH_BYTES + 64 * 1024);
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            fmt.write_header_to(&mut out, &names)?;
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<String>> = (0..col_names.len())
-            .map(|i| crate::commands::query::sqlite_cell(&row, i)).collect();
-
-        if matches!(fmt, RowWriter::Sql { .. }) { write_sql_literals(fmt, &mut out, col_names, &sqlite_sql_values(&row)?)?; }
-        else { fmt.write_row_to(&mut out, col_names, &vals)?; }
-        rows += 1;
-
-        if out.len() >= TEXT_EXPORT_FLUSH_BYTES {
-            flush_text_export_buffer(ew, &mut out)?;
-        }
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    flush_text_export_buffer(ew, &mut out)?;
-    Ok(rows)
-}
-
-async fn export_xlsx_mysql(
-    conn: &mut sqlx::mysql::MySqlConnection,
-    sql: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let mut stream = sqlx::query(sql).fetch(&mut *conn);
-    let mut cols: Option<Vec<String>> = None;
-    let mut cell_kinds: Vec<MySqlExportCellKind> = Vec::new();
-    let mut rows = 0u64;
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            cell_kinds = mysql_export_cell_kinds(row.columns());
-            xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-            emit_export_phase(app, event, "writing");
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<XlsxCell>> = (0..col_names.len())
-            .map(|i| mysql_xlsx_cell(&row, i, cell_kinds[i])).collect::<Result<_,_>>()?;
-        xw.write_row_cells(&vals)?;
-        rows += 1;
-
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_xlsx_pg(
-    conn: &mut sqlx::postgres::PgConnection,
-    sql: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let mut stream = sqlx::query(sql).fetch(&mut *conn);
-    let mut cols: Option<Vec<String>> = None;
-    let mut cell_kinds: Vec<PgExportCellKind> = Vec::new();
-    let mut rows = 0u64;
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            cell_kinds = pg_export_cell_kinds(row.columns());
-            xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<XlsxCell>> = (0..col_names.len())
-            .map(|i| pg_xlsx_cell(&row, i, cell_kinds[i])).collect();
-        xw.write_row_cells(&vals)?;
-        rows += 1;
-
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_xlsx_sqlite(
-    conn: &mut sqlx::sqlite::SqliteConnection,
-    sql: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    use sqlx::{Row, Column};
-    let mut stream = sqlx::query(sql).fetch(&mut *conn);
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-
-    while let Some(row) = stream.try_next().await.map_err(|e| format!("查询失败: {e}"))? {
-        if cols.is_none() {
-            let names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
-            xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-            cols = Some(names);
-        }
-        let col_names = cols.as_ref().unwrap();
-        let vals: Vec<Option<String>> = (0..col_names.len())
-            .map(|i| crate::commands::query::sqlite_cell(&row, i)).collect();
-        xw.write_row(&vals)?;
-        rows += 1;
-
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_sqlserver(
-    id: &str,
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    ss_pool: &SsPool,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    use tiberius::QueryItem;
-    let entry_arc = crate::commands::sqlserver::get_entry(
-        id,
-        ss_pool,
-        config,
-        crate::keychain::get_password(id)?.as_deref(),
-    ).await?;
-    let mut entry = entry_arc.lock().await;
-    let mut stream = entry.client.simple_query(sql).await
-        .map_err(|e| format!("SQL Server 查询失败: {e}"))?;
-
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-    let mut identity_guard_written = false;
-    let mut buf = String::with_capacity(8 * 1024);
-
-    while let Some(item) = stream.try_next().await.map_err(|e| format!("SQL Server 读取失败: {e}"))? {
-        match item {
-            QueryItem::Metadata(meta) => {
-                if cols.is_none() {
-                    let names: Vec<String> = meta.columns().iter().map(|c| c.name().to_string()).collect();
-                    buf.clear();
-                    fmt.write_header_to(&mut buf, &names)?;
-                    ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-                    cols = Some(names);
-                }
-            }
-            QueryItem::Row(row) => {
-                if cols.is_none() {
-                    let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-                    buf.clear();
-                    fmt.write_header_to(&mut buf, &names)?;
-                    ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-                    cols = Some(names);
-                }
-                let col_names = cols.as_ref().unwrap();
-                let vals: Vec<Option<String>> = if matches!(fmt, RowWriter::Sql { .. }) { Vec::new() }
-                    else { (0..col_names.len()).map(|i| crate::commands::sqlserver::cell_to_string(&row, i)).collect() };
-                buf.clear();
-                if let RowWriter::Sql { table, quote, .. } = fmt {
-                    if !identity_guard_written {
-                        let target = quote.quote(table);
-                        let name_literals = col_names.iter().map(|name| sqlserver_text_literal(name)).collect::<Vec<_>>().join(", ");
-                        buf.push_str(&format!("DECLARE @DBTERM_HAS_IDENTITY bit = CASE WHEN EXISTS (SELECT 1 FROM sys.identity_columns WHERE object_id=OBJECT_ID({}) AND name IN ({name_literals})) THEN 1 ELSE 0 END;\nIF @DBTERM_HAS_IDENTITY=1 SET IDENTITY_INSERT {target} ON;\n", sqlserver_text_literal(&target)));
-                        identity_guard_written = true;
-                    }
-                    write_sql_literals(fmt, &mut buf, col_names, &sqlserver_sql_values(&row)?)?;
-                }
-                else { fmt.write_row_to(&mut buf, col_names, &vals)?; }
-                ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-                rows += 1;
-
-                if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-                if rows % PROGRESS_INTERVAL == 0 {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let _ = app.emit(event, ExportProgressEvt {
-                        rows, elapsed_ms: ms,
-                        rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                    });
-                }
-            }
-        }
-    }
-    if identity_guard_written {
-        if let RowWriter::Sql { table, quote, .. } = fmt {
-            ew.write_str(&format!("IF @DBTERM_HAS_IDENTITY=1 SET IDENTITY_INSERT {} OFF;\n", quote.quote(table))).map_err(|e| format!("写入失败: {e}"))?;
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_xlsx_sqlserver(
-    id: &str,
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    ss_pool: &SsPool,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    use tiberius::QueryItem;
-    let entry_arc = crate::commands::sqlserver::get_entry(
-        id,
-        ss_pool,
-        config,
-        crate::keychain::get_password(id)?.as_deref(),
-    ).await?;
-    let mut entry = entry_arc.lock().await;
-    let mut stream = entry.client.simple_query(sql).await
-        .map_err(|e| format!("SQL Server 查询失败: {e}"))?;
-
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-
-    while let Some(item) = stream.try_next().await.map_err(|e| format!("SQL Server 读取失败: {e}"))? {
-        match item {
-            QueryItem::Metadata(meta) => {
-                if cols.is_none() {
-                    let names: Vec<String> = meta.columns().iter().map(|c| c.name().to_string()).collect();
-                    xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-                    cols = Some(names);
-                }
-            }
-            QueryItem::Row(row) => {
-                if cols.is_none() {
-                    let names: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-                    xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-                    cols = Some(names);
-                }
-                let col_names = cols.as_ref().unwrap();
-                let vals: Vec<Option<String>> = (0..col_names.len())
-                    .map(|i| crate::commands::sqlserver::cell_to_string(&row, i)).collect();
-                xw.write_row(&vals)?;
-                rows += 1;
-
-                if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-                if rows % PROGRESS_INTERVAL == 0 {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let _ = app.emit(event, ExportProgressEvt {
-                        rows, elapsed_ms: ms,
-                        rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                    });
-                }
-            }
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_clickhouse_tcp(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    let client = crate::commands::clickhouse_tcp::connect(config, crate::keychain::get_password(&config.id)?.as_deref()).await?;
-    let mut stream = client.query_raw(sql).await
-        .map_err(|e| format!("ClickHouse 查询失败: {e}"))?;
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-    let mut buf = String::with_capacity(16 * 1024);
-
-    while let Some(block) = stream.next().await {
-        let block = block.map_err(|e| format!("ClickHouse 读取数据块失败: {e}"))?;
-        if cols.is_none() && !block.column_types.is_empty() {
-            let names: Vec<String> = block.column_types.keys().cloned().collect();
-            buf.clear();
-            fmt.write_header_to(&mut buf, &names)?;
-            ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-            cols = Some(names);
-        }
-        let Some(col_names) = cols.as_ref() else { continue };
-        for row_idx in 0..block.rows as usize {
-            let vals: Vec<Option<String>> = col_names.iter()
-                .map(|col| block.column_data.get(col)
-                    .and_then(|vals| vals.get(row_idx))
-                    .and_then(crate::commands::clickhouse_tcp::value_to_string))
-                .collect();
-            buf.clear();
-            if matches!(fmt, RowWriter::Sql { .. }) {
-                let values = col_names.iter().map(|col| {
-                    let value = block.column_data.get(col).and_then(|v| v.get(row_idx)).ok_or_else(|| format!("列 {col} 缺少数据"))?;
-                    clickhouse_sql_value(value)
-                }).collect::<Result<Vec<_>, String>>()?;
-                write_sql_literals(fmt, &mut buf, col_names, &values)?;
-            } else { fmt.write_row_to(&mut buf, col_names, &vals)?; }
-            ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-            rows += 1;
-            if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                return Err("已取消".into());
-            }
-            if rows % PROGRESS_INTERVAL == 0 {
-                let ms = start.elapsed().as_millis() as u64;
-                let _ = app.emit(event, ExportProgressEvt {
-                    rows, elapsed_ms: ms,
-                    rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                    file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                });
-            }
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_xlsx_clickhouse_tcp(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    let client = crate::commands::clickhouse_tcp::connect(config, crate::keychain::get_password(&config.id)?.as_deref()).await?;
-    let mut stream = client.query_raw(sql).await
-        .map_err(|e| format!("ClickHouse 查询失败: {e}"))?;
-    let mut cols: Option<Vec<String>> = None;
-    let mut rows = 0u64;
-
-    while let Some(block) = stream.next().await {
-        let block = block.map_err(|e| format!("ClickHouse 读取数据块失败: {e}"))?;
-        if cols.is_none() && !block.column_types.is_empty() {
-            let names: Vec<String> = block.column_types.keys().cloned().collect();
-            xw.write_header(&names.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-            cols = Some(names);
-        }
-        let Some(col_names) = cols.as_ref() else { continue };
-        for row_idx in 0..block.rows as usize {
-            let vals: Vec<Option<String>> = col_names.iter()
-                .map(|col| block.column_data.get(col)
-                    .and_then(|vals| vals.get(row_idx))
-                    .and_then(crate::commands::clickhouse_tcp::value_to_string))
-                .collect();
-            xw.write_row(&vals)?;
-            rows += 1;
-            if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                return Err("已取消".into());
-            }
-            if rows % PROGRESS_INTERVAL == 0 {
-                let ms = start.elapsed().as_millis() as u64;
-                let _ = app.emit(event, ExportProgressEvt {
-                    rows, elapsed_ms: ms,
-                    rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                    file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                });
-            }
-        }
-    }
-    Ok(rows)
-}
-
-fn json_value_to_string(v: &serde_json::Value) -> Option<String> {
-    if v.is_null() {
-        None
-    } else if let Some(s) = v.as_str() {
-        Some(s.to_string())
-    } else {
-        Some(v.to_string())
-    }
-}
-
-async fn clickhouse_http_request(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-) -> Result<(reqwest::RequestBuilder, Option<std::sync::Arc<crate::db_tunnel::DbTunnel>>), String> {
-    let password = crate::keychain::get_password(&config.id)?;
-    let port = config.port.unwrap_or(8123);
-    let tunnel = crate::commands::clickhouse::open_tunnel(config, port).await?;
-    let (host, port) = if let Some(t) = tunnel.as_ref() {
-        if config.use_ssl {
-            (config.host.as_deref().unwrap_or("127.0.0.1"), port)
-        } else { ("127.0.0.1", t.local_port) }
-    } else { (config.host.as_deref().unwrap_or("127.0.0.1"), port) };
-    let client = crate::commands::clickhouse::client_for_tunnel(config, tunnel.as_ref().filter(|_| config.use_ssl).map(|t| t.local_port))?;
-    let mut req = client
-        .post(crate::commands::clickhouse::base_url_at(config, host, port))
-        .header("X-ClickHouse-User", config.username.as_deref().unwrap_or("default"));
-    if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
-        req = req.header("X-ClickHouse-Key", p);
-    }
-    if let Some(db) = config.database.as_deref().filter(|s| !s.is_empty()) {
-        req = req.query(&[("database", db)]);
-    }
-    Ok((req.body(sql.to_string()), tunnel))
-}
-
-async fn export_clickhouse_http_rows(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    mut on_item: impl FnMut(&[String], Option<&[Option<String>]>) -> Result<(), String>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    let base = sql.trim().trim_end_matches(';');
-    let stream_sql = format!("SELECT * FROM ({base}) FORMAT JSONCompactEachRowWithNamesAndTypes");
-    let (request, _tunnel) = clickhouse_http_request(config, &stream_sql).await?;
-    let resp = request
-        .send().await
-        .map_err(|e| format!("ClickHouse 请求失败: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("ClickHouse 错误（HTTP {}）：{}", status.as_u16(), text.trim()));
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut pending = ExportLineBuffer::default();
-    let mut line_no = 0u64;
-    let mut rows = 0u64;
-    let mut cols: Vec<String> = Vec::new();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("ClickHouse 读取响应失败: {e}"))?;
-        pending.push(&chunk);
-        while let Some(line) = pending.next_line() {
-            let line = String::from_utf8_lossy(line).trim().to_string();
-            if line.is_empty() { continue; }
-            line_no += 1;
-            let arr: Vec<serde_json::Value> = serde_json::from_str(&line)
-                .map_err(|e| format!("解析 ClickHouse 流式行失败: {e}"))?;
-            if line_no == 1 {
-                cols = arr.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
-                on_item(&cols, None)?;
-            } else if line_no == 2 {
-                continue;
-            } else {
-                let vals: Vec<Option<String>> = arr.iter().map(json_value_to_string).collect();
-                on_item(&cols, Some(&vals))?;
-                rows += 1;
-                if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-                if rows % PROGRESS_INTERVAL == 0 {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let _ = app.emit(event, ExportProgressEvt {
-                        rows, elapsed_ms: ms,
-                        rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                    });
-                }
-            }
-        }
-    }
-    if !pending.remainder().is_empty() {
-        let line = String::from_utf8_lossy(pending.remainder()).trim().to_string();
-        if !line.is_empty() {
-            line_no += 1;
-            let arr: Vec<serde_json::Value> = serde_json::from_str(&line)
-                .map_err(|e| format!("解析 ClickHouse 流式行失败: {e}"))?;
-            if line_no == 1 {
-                cols = arr.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
-                on_item(&cols, None)?;
-            } else if line_no > 2 {
-                let vals: Vec<Option<String>> = arr.iter().map(json_value_to_string).collect();
-                on_item(&cols, Some(&vals))?;
-                rows += 1;
-            }
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_clickhouse_http(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    if let RowWriter::Sql { table, .. } = fmt {
-        if matches!(ew.encoding, Enc::Gbk) {
-            return Err("ClickHouse 原生 SQL 导出仅支持 UTF-8，请更改编码".into());
-        }
-        // Let ClickHouse serialize its native values; JSON display strings lose
-        // invalid UTF-8, large decimals, and nested type information.
-        let base = sql.trim().trim_end_matches(';');
-        let query = format!("SELECT * FROM ({base}) FORMAT SQLInsert");
-        let (request, _tunnel) = clickhouse_http_request(config, &query).await?;
-        let response = request
-            .query(&[("output_format_sql_insert_table_name", *table),
-                ("output_format_sql_insert_include_column_names", "1"),
-                ("output_format_sql_insert_quote_names", "1"),
-                ("output_format_sql_insert_max_batch_size", "1")])
-            .send().await.map_err(|e| format!("ClickHouse SQL 导出失败: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!("ClickHouse SQL 导出失败: {}", response.text().await.unwrap_or_default()));
-        }
-        let mut bytes = response.bytes_stream();
-        let mut rows = 0;
-        while let Some(chunk) = bytes.next().await {
-            if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
-            let chunk = chunk.map_err(|e| format!("ClickHouse SQL 导出读取失败: {e}"))?;
-            // SQLInsert emits one INSERT per line with batch size 1 below.
-            rows += chunk.iter().filter(|b| **b == b'\n').count() as u64;
-            ew.inner.write_all(&chunk).map_err(|e| format!("写入失败: {e}"))?;
-        }
-        return Ok(rows);
-    }
-    let mut buf = String::with_capacity(16 * 1024);
-    export_clickhouse_http_rows(
-        config,
-        sql,
-        |cols, vals| {
-            buf.clear();
-            if let Some(vals) = vals {
-                fmt.write_row_to(&mut buf, cols, vals)?;
-            } else {
-                fmt.write_header_to(&mut buf, cols)?;
-            }
-            ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))
-        },
-        cancel,
-        app,
-        event,
-        start,
-    ).await
-}
-
-async fn export_xlsx_clickhouse_http(
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    export_clickhouse_http_rows(
-        config,
-        sql,
-        |cols, vals| {
-            if let Some(vals) = vals {
-                xw.write_row(vals)
-            } else {
-                xw.write_header(&cols.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())
-            }
-        },
-        cancel,
-        app,
-        event,
-        start,
-    ).await
-}
-
-async fn duckdb_copy_to_path(
-    id: &str,
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    path: &str,
-    pool: &DuckPool,
-    registry: &DriverRegistry,
-    catalog: Option<String>,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(config,sql)?;
-    let lib_path = crate::commands::duckdb::get_duck_lib_path_pub(registry).await?;
-    let conn = crate::commands::duckdb::get_or_open_pub(id, config, pool, &lib_path).await?;
-    let path_esc = path.replace('\'', "''");
-    let base = sql.trim().trim_end_matches(';');
-    let copy_sql = format!("COPY ({base}) TO '{path_esc}' (FORMAT CSV, HEADER TRUE)");
-    tokio::task::spawn_blocking(move || {
-        let guard = conn.blocking_lock();
-        if let Some(catalog) = catalog {
-            crate::commands::duckdb::select_catalog_on_connection(&guard, &catalog)?;
-        }
-        crate::commands::duckdb::run_query_sync_pub(&guard, &copy_sql, 0).map(|r| r.rows_affected)
-    }).await.map_err(|e| format!("线程错误: {e}"))?
-}
-
-struct DuckDbTempCsv {
-    directory: std::path::PathBuf,
-    path: std::path::PathBuf,
-}
-
-impl DuckDbTempCsv {
-    fn new() -> Result<Self, String> {
-        for _ in 0..8 {
-            let directory = std::env::temp_dir().join(format!("dbterm-duck-export-{}", uuid::Uuid::new_v4().simple()));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&directory) {
-                Ok(()) => {
-                    return Ok(Self { path: directory.join("result.csv"), directory });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("创建 DuckDB 临时目录失败: {e}")),
-            }
-        }
-        Err("无法分配唯一 DuckDB 临时目录".into())
-    }
-}
-
-impl Drop for DuckDbTempCsv {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); }
-}
-
-async fn export_duckdb_via_temp_csv(
-    id: &str,
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    pool: &DuckPool,
-    registry: &DriverRegistry,
-    catalog: Option<String>,
-    _task_id: &str,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    if matches!(fmt, RowWriter::Sql { .. }) {
-        return Err("此驱动尚无无损 SQL 值编码器；请使用 CSV/JSON 导出或数据库原生备份工具".into());
-    }
-
-    let temp = DuckDbTempCsv::new()?;
-    let tmp = temp.path.to_string_lossy().into_owned();
-    duckdb_copy_to_path(id, config, sql, &tmp, pool, registry, catalog).await?;
-
-    let file = std::fs::File::open(&tmp).map_err(|e| format!("读取 DuckDB 临时导出失败: {e}"))?;
-    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(file);
-    let headers = rdr.headers().map_err(|e| format!("读取 DuckDB CSV 表头失败: {e}"))?
-        .iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let mut buf = String::with_capacity(16 * 1024);
-    fmt.write_header_to(&mut buf, &headers)?;
-    ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-
-    let mut rows = 0u64;
-    for rec in rdr.records() {
-        let rec = rec.map_err(|e| format!("读取 DuckDB CSV 行失败: {e}"))?;
-        let vals: Vec<Option<String>> = rec.iter().map(|s| {
-            if s.is_empty() { None } else { Some(s.to_string()) }
-        }).collect();
-        buf.clear();
-        fmt.write_row_to(&mut buf, &headers, &vals)?;
-        ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-        rows += 1;
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_xlsx_duckdb_via_temp_csv(
-    id: &str,
-    config: &crate::models::ConnConfig,
-    sql: &str,
-    pool: &DuckPool,
-    registry: &DriverRegistry,
-    catalog: Option<String>,
-    _task_id: &str,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    let temp = DuckDbTempCsv::new()?;
-    let tmp = temp.path.to_string_lossy().into_owned();
-    duckdb_copy_to_path(id, config, sql, &tmp, pool, registry, catalog).await?;
-
-    let file = std::fs::File::open(&tmp).map_err(|e| format!("读取 DuckDB 临时导出失败: {e}"))?;
-    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(file);
-    let headers = rdr.headers().map_err(|e| format!("读取 DuckDB CSV 表头失败: {e}"))?
-        .iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
-    xw.write_header(&headers)?;
-
-    let mut rows = 0u64;
-    for rec in rdr.records() {
-        let rec = rec.map_err(|e| format!("读取 DuckDB CSV 行失败: {e}"))?;
-        let vals: Vec<Option<String>> = rec.iter().map(|s| {
-            if s.is_empty() { None } else { Some(s.to_string()) }
-        }).collect();
-        xw.write_row(&vals)?;
-        rows += 1;
-        if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
-        }
-        if rows % PROGRESS_INTERVAL == 0 {
-            let ms = start.elapsed().as_millis() as u64;
-            let _ = app.emit(event, ExportProgressEvt {
-                rows, elapsed_ms: ms,
-                rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-            });
-        }
-    }
-    Ok(rows)
-}
-
-async fn export_oracle(
-    config: crate::models::ConnConfig,
-    sql: &str,
-    registry: &DriverRegistry,
-    schema: Option<String>,
-    ew: &mut EncodedWriter,
-    fmt: &mut RowWriter<'_>,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(&config,sql)?;
-    if matches!(fmt, RowWriter::Sql { .. }) {
-        return Err("此驱动尚无无损 SQL 值编码器；请使用 CSV/JSON 导出或数据库原生备份工具".into());
-    }
-
-    let password = crate::keychain::get_password(&config.id)?;
-    let mut buf = String::with_capacity(16 * 1024);
-    let mut rows = 0u64;
-    crate::commands::oracle::stream_query_rows_in_schema(
-        config,
-        sql.to_string(),
-        password,
-        registry,
-        schema,
-        |cols, vals| {
-            buf.clear();
-            if let Some(vals) = vals {
-                fmt.write_row_to(&mut buf, cols, vals)?;
-                ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-                rows += 1;
-                if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-                if rows % PROGRESS_INTERVAL == 0 {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let _ = app.emit(event, ExportProgressEvt {
-                        rows, elapsed_ms: ms,
-                        rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                    });
-                }
-            } else {
-                fmt.write_header_to(&mut buf, cols)?;
-                ew.write_str(&buf).map_err(|e| format!("写入失败: {e}"))?;
-            }
-            Ok(())
-        },
-    ).await?;
-    Ok(rows)
-}
-
-async fn export_xlsx_oracle(
-    config: crate::models::ConnConfig,
-    sql: &str,
-    registry: &DriverRegistry,
-    schema: Option<String>,
-    xw: &mut XlsxWriter,
-    cancel: &Arc<AtomicBool>,
-    app: &tauri::AppHandle,
-    event: &str,
-    start: Instant,
-) -> Result<u64, String> {
-    validate_export_readonly_sql(&config,sql)?;
-    let password = crate::keychain::get_password(&config.id)?;
-    let mut rows = 0u64;
-    crate::commands::oracle::stream_query_rows_in_schema(
-        config,
-        sql.to_string(),
-        password,
-        registry,
-        schema,
-        |cols, vals| {
-            if let Some(vals) = vals {
-                xw.write_row(vals)?;
-                rows += 1;
-                if rows % CANCEL_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
-                    return Err("已取消".into());
-                }
-                if rows % PROGRESS_INTERVAL == 0 {
-                    let ms = start.elapsed().as_millis() as u64;
-                    let _ = app.emit(event, ExportProgressEvt {
-                        rows, elapsed_ms: ms,
-                        rows_per_sec: if ms > 0 { rows * 1000 / ms } else { 0 },
-                        file_bytes: 0, done: false, cancelled: false, error: None, phase: None,
-                    });
-                }
-            } else {
-                xw.write_header(&cols.iter().map(|s| Some(s.clone())).collect::<Vec<_>>())?;
-            }
-            Ok(())
-        },
-    ).await?;
-    Ok(rows)
+    Ok(())
 }
 
 fn finish_text_export_result(
@@ -2504,50 +1398,53 @@ async fn db_stream_export_staged(
 
         let conn_type = storage.lock().unwrap().load().ok()
             .and_then(|cfgs| cfgs.into_iter().find(|c| c.id == id).map(|c| c.conn_type));
-        if matches!(conn_type, Some(ConnType::SqlServer)) {
+        let strategy = conn_type.as_ref()
+            .map(|conn_type| ExportStrategy::for_format(conn_type, "xlsx"))
+            .unwrap_or(ExportStrategy::Unsupported);
+        if strategy == ExportStrategy::SqlServer {
             let mut cfg = storage.lock().unwrap().load()?
                 .into_iter().find(|c| c.id == id)
                 .ok_or_else(|| format!("连接不存在: {id}"))?;
             let _ = prepare_native_export_target(&mut cfg, database.as_deref())?;
-            let result = export_xlsx_sqlserver(&id, &cfg, &sql, &ss_pool, &mut xw, &cancel, &app, &event, start).await;
+            let result = strategies::sqlserver::export_xlsx(&id, &cfg, &sql, &ss_pool, &mut xw, &cancel, &app, &event, start).await;
 
             return finish_xlsx_export_result(result, xw, &file_path, &app, &event, start);
         }
-        if matches!(conn_type, Some(ConnType::ClickHouse)) {
+        if strategy == ExportStrategy::ClickHouse {
             let mut cfg = storage.lock().unwrap().load()?
                 .into_iter().find(|c| c.id == id)
                 .ok_or_else(|| format!("连接不存在: {id}"))?;
             let _ = prepare_native_export_target(&mut cfg, database.as_deref())?;
             let result = if crate::commands::clickhouse_tcp::use_tcp(&cfg) {
-                export_xlsx_clickhouse_tcp(&cfg, &sql, &mut xw, &cancel, &app, &event, start).await
+                strategies::clickhouse::export_xlsx_tcp(&cfg, &sql, &mut xw, &cancel, &app, &event, start).await
             } else {
-                export_xlsx_clickhouse_http(&cfg, &sql, &mut xw, &cancel, &app, &event, start).await
+                strategies::clickhouse::export_xlsx_http(&cfg, &sql, &mut xw, &cancel, &app, &event, start).await
             };
 
             return finish_xlsx_export_result(result, xw, &file_path, &app, &event, start);
         }
-        if matches!(conn_type, Some(ConnType::Duckdb)) {
+        if strategy == ExportStrategy::Duckdb {
             let mut cfg = storage.lock().unwrap().load()?
                 .into_iter().find(|c| c.id == id)
                 .ok_or_else(|| format!("连接不存在: {id}"))?;
             let selected_target = prepare_native_export_target(&mut cfg, database.as_deref())?;
-            let result = export_xlsx_duckdb_via_temp_csv(
+            let result = strategies::duckdb::export_xlsx_via_temp_csv(
                 &id, &cfg, &sql, &duck_pool, &registry, selected_target, &task_id, &mut xw, &cancel, &app, &event, start
             ).await;
 
             return finish_xlsx_export_result(result, xw, &file_path, &app, &event, start);
         }
-        if matches!(conn_type, Some(ConnType::Oracle)) {
+        if strategy == ExportStrategy::Oracle {
             let mut cfg = storage.lock().unwrap().load()?
                 .into_iter().find(|c| c.id == id)
                 .ok_or_else(|| format!("连接不存在: {id}"))?;
             let selected_target = prepare_native_export_target(&mut cfg, database.as_deref())?;
-            let result = export_xlsx_oracle(cfg, &sql, &registry, selected_target, &mut xw, &cancel, &app, &event, start).await;
+            let result = strategies::oracle::export_xlsx(cfg, &sql, &registry, selected_target, &mut xw, &cancel, &app, &event, start).await;
 
             return finish_xlsx_export_result(result, xw, &file_path, &app, &event, start);
         }
 
-        let mut conn = match open_conn(&id, &storage, database.as_deref(), &sql).await {
+        let mut conn = match strategies::connections::open_conn(&id, &storage, database.as_deref(), &sql).await {
             Ok(c) => c,
             Err(e) => {
                 std::fs::remove_file(&file_path).ok();
@@ -2556,9 +1453,9 @@ async fn db_stream_export_staged(
         };
 
         let result = match &mut conn {
-            DbConn::MySql(c, _t) => export_xlsx_mysql(c, &sql, &mut xw, &cancel, &app, &event, start).await,
-            DbConn::Pg(c, _t)    => export_xlsx_pg(c, &sql, &mut xw, &cancel, &app, &event, start).await,
-            DbConn::Sqlite(c)    => export_xlsx_sqlite(c, &sql, &mut xw, &cancel, &app, &event, start).await,
+            DbConn::MySql(c, _t) => ExportStrategy::mysql_export_xlsx(c, &sql, &mut xw, &cancel, &app, &event, start).await,
+            DbConn::Pg(c, _t)    => ExportStrategy::pg_export_xlsx(c, &sql, &mut xw, &cancel, &app, &event, start).await,
+            DbConn::Sqlite(c)    => ExportStrategy::sqlite_export_xlsx(c, &sql, &mut xw, &cancel, &app, &event, start).await,
         };
 
 
@@ -2590,16 +1487,13 @@ async fn db_stream_export_staged(
     }
 
     // SQL 格式需按源连接方言选择标识符引号；查不到连接时回退双引号（更通用）
-    let (ident_quote, mysql_escape) = {
+    let ident_quote = {
         let ct = storage.lock().unwrap().load().ok()
             .and_then(|cfgs| cfgs.into_iter().find(|c| c.id == id).map(|c| c.conn_type));
-        match ct {
-            Some(ct) => (
-                IdentQuote::from_conn(&ct),
-                matches!(ct, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase),
-            ),
-            None => (IdentQuote::Double, false),
-        }
+        ct.as_ref()
+            .map(ExportStrategy::for_conn_type)
+            .unwrap_or(ExportStrategy::Unsupported)
+            .identifier_quote()
     };
 
     // 选择格式
@@ -2608,57 +1502,60 @@ async fn db_stream_export_staged(
         "jsonl"=> RowWriter::Jsonl,
         "json" => RowWriter::Json { wrote_any: false },
         "md"   => RowWriter::Md,
-        "sql"  => RowWriter::Sql { table: &insert_table, quote: ident_quote, mysql_escape },
+        "sql"  => RowWriter::Sql { table: &insert_table, quote: ident_quote },
         _      => RowWriter::Csv { sep: b',' },  // csv (default)
     };
 
     let conn_type = storage.lock().unwrap().load().ok()
         .and_then(|cfgs| cfgs.into_iter().find(|c| c.id == id).map(|c| c.conn_type));
-    if matches!(conn_type, Some(ConnType::SqlServer)) {
+    let strategy = conn_type.as_ref()
+        .map(|conn_type| ExportStrategy::for_format(conn_type, &format))
+        .unwrap_or(ExportStrategy::Unsupported);
+    if strategy == ExportStrategy::SqlServer {
         let mut cfg = storage.lock().unwrap().load()?
             .into_iter().find(|c| c.id == id)
             .ok_or_else(|| format!("连接不存在: {id}"))?;
         let _ = prepare_native_export_target(&mut cfg, database.as_deref())?;
-        let result = export_sqlserver(&id, &cfg, &sql, &ss_pool, &mut ew, &mut fmt, &cancel, &app, &event, start).await;
+        let result = strategies::sqlserver::export_text(&id, &cfg, &sql, &ss_pool, &mut ew, &mut fmt, &cancel, &app, &event, start).await;
 
         return finish_text_export_result(result, &mut ew, &mut fmt, &file_path, &app, &event, start);
     }
-    if matches!(conn_type, Some(ConnType::ClickHouse)) {
+    if strategy == ExportStrategy::ClickHouse {
         let mut cfg = storage.lock().unwrap().load()?
             .into_iter().find(|c| c.id == id)
             .ok_or_else(|| format!("连接不存在: {id}"))?;
         let _ = prepare_native_export_target(&mut cfg, database.as_deref())?;
         let result = if crate::commands::clickhouse_tcp::use_tcp(&cfg) {
-            export_clickhouse_tcp(&cfg, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await
+            strategies::clickhouse::export_text_tcp(&cfg, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await
         } else {
-            export_clickhouse_http(&cfg, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await
+            strategies::clickhouse::export_text_http(&cfg, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await
         };
 
         return finish_text_export_result(result, &mut ew, &mut fmt, &file_path, &app, &event, start);
     }
-    if matches!(conn_type, Some(ConnType::Duckdb)) {
+    if strategy == ExportStrategy::Duckdb {
         let mut cfg = storage.lock().unwrap().load()?
             .into_iter().find(|c| c.id == id)
             .ok_or_else(|| format!("连接不存在: {id}"))?;
         let selected_target = prepare_native_export_target(&mut cfg, database.as_deref())?;
-        let result = export_duckdb_via_temp_csv(
+        let result = strategies::duckdb::export_via_temp_csv(
             &id, &cfg, &sql, &duck_pool, &registry, selected_target, &task_id, &mut ew, &mut fmt, &cancel, &app, &event, start
         ).await;
 
         return finish_text_export_result(result, &mut ew, &mut fmt, &file_path, &app, &event, start);
     }
-    if matches!(conn_type, Some(ConnType::Oracle)) {
+    if strategy == ExportStrategy::Oracle {
         let mut cfg = storage.lock().unwrap().load()?
             .into_iter().find(|c| c.id == id)
             .ok_or_else(|| format!("连接不存在: {id}"))?;
         let selected_target = prepare_native_export_target(&mut cfg, database.as_deref())?;
-        let result = export_oracle(cfg, &sql, &registry, selected_target, &mut ew, &mut fmt, &cancel, &app, &event, start).await;
+        let result = strategies::oracle::export_text(cfg, &sql, &registry, selected_target, &mut ew, &mut fmt, &cancel, &app, &event, start).await;
 
         return finish_text_export_result(result, &mut ew, &mut fmt, &file_path, &app, &event, start);
     }
 
     // 建立 DB 连接
-    let mut conn = match open_conn(&id, &storage, database.as_deref(), &sql).await {
+    let mut conn = match strategies::connections::open_conn(&id, &storage, database.as_deref(), &sql).await {
         Ok(c) => c,
         Err(e) => {
             std::fs::remove_file(&file_path).ok();
@@ -2668,9 +1565,9 @@ async fn db_stream_export_staged(
 
     // 流式导出
     let result = match &mut conn {
-        DbConn::MySql(c, _t) => export_mysql(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
-        DbConn::Pg(c, _t)    => export_pg(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
-        DbConn::Sqlite(c)    => export_sqlite(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
+        DbConn::MySql(c, _t) => ExportStrategy::mysql_export_text(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
+        DbConn::Pg(c, _t)    => ExportStrategy::pg_export_text(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
+        DbConn::Sqlite(c)    => ExportStrategy::sqlite_export_text(c, &sql, &mut ew, &mut fmt, &cancel, &app, &event, start).await,
     };
 
 
@@ -2716,6 +1613,182 @@ mod archive_tests {
     use super::*;
     use std::io::{Read, Write};
 
+    #[test]
+    fn cached_text_export_commits_atomically_and_abort_keeps_destination() {
+        let path = std::env::temp_dir().join(format!(
+            "dbterm-cached-export-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, b"original").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let first = format!("cached{}", uuid::Uuid::new_v4().simple());
+        begin_cached_text_export(first.clone(), path.clone()).unwrap();
+        append_cached_text_export(first.clone(), "part one\n".into()).unwrap();
+        append_cached_text_export(first.clone(), "part two\n".into()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        finish_cached_text_export(first).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"part one\npart two\n");
+
+        let second = format!("cached{}", uuid::Uuid::new_v4().simple());
+        begin_cached_text_export(second.clone(), path.clone()).unwrap();
+        append_cached_text_export(second.clone(), "partial".into()).unwrap();
+        abort_cached_text_export(second).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"part one\npart two\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_text_export_rejects_oversized_chunks_without_corrupting_session() {
+        let path = std::env::temp_dir().join(format!(
+            "dbterm-cached-export-limit-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = path.to_string_lossy().into_owned();
+        let export_id = format!("cached{}", uuid::Uuid::new_v4().simple());
+        begin_cached_text_export(export_id.clone(), path.clone()).unwrap();
+        assert!(append_cached_text_export(
+            export_id.clone(),
+            "x".repeat(MAX_CACHED_TEXT_EXPORT_CHUNK_BYTES + 1)
+        )
+        .is_err());
+        append_cached_text_export(export_id.clone(), "complete".into()).unwrap();
+        finish_cached_text_export(export_id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_xlsx_export_streams_rows_and_abort_preserves_destination() {
+        let path = std::env::temp_dir().join(format!(
+            "dbterm-cached-xlsx-{}.xlsx",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, b"original").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let export_id = format!("xlsx{}", uuid::Uuid::new_v4().simple());
+        begin_cached_xlsx_export(
+            export_id.clone(),
+            path.clone(),
+            vec!["id".into(), "value".into()],
+        )
+        .unwrap();
+        append_cached_xlsx_export(
+            export_id.clone(),
+            vec![vec!["1".into(), "第一行".into()], vec!["2".into(), "第二行".into()]],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let file_bytes = finish_cached_xlsx_export(export_id).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), file_bytes);
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut workbook = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut workbook)
+            .unwrap();
+        assert!(workbook.contains(r#"name="查询结果""#));
+        let mut sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        assert!(sheet.contains("第一行"));
+        assert!(sheet.contains("第二行"));
+
+        let committed = std::fs::read(&path).unwrap();
+        let abort_id = format!("xlsx{}", uuid::Uuid::new_v4().simple());
+        begin_cached_xlsx_export(abort_id.clone(), path.clone(), vec!["id".into()]).unwrap();
+        append_cached_xlsx_export(abort_id.clone(), vec![vec!["partial".into()]]).unwrap();
+        abort_cached_xlsx_export(abort_id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_xlsx_export_streams_multiple_named_sheets() {
+        let path = std::env::temp_dir().join(format!(
+            "dbterm-cached-xlsx-multi-{}.xlsx",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = path.to_string_lossy().into_owned();
+        let export_id = format!("xlsx{}", uuid::Uuid::new_v4().simple());
+        begin_cached_xlsx_multi_export(
+            export_id.clone(),
+            path.clone(),
+            vec!["id".into()],
+        )
+        .unwrap();
+        append_cached_xlsx_export(export_id.clone(), vec![vec!["first".into()]]).unwrap();
+        append_cached_xlsx_sheet(
+            export_id.clone(),
+            "结果2".into(),
+            vec!["name".into()],
+        )
+        .unwrap();
+        append_cached_xlsx_export(export_id.clone(), vec![vec!["second".into()]]).unwrap();
+        finish_cached_xlsx_export(export_id).unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut workbook = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut workbook)
+            .unwrap();
+        assert!(workbook.contains(r#"name="结果1""#));
+        assert!(workbook.contains(r#"name="结果2""#));
+        let mut second_sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet2.xml")
+            .unwrap()
+            .read_to_string(&mut second_sheet)
+            .unwrap();
+        assert!(second_sheet.contains(">name<"));
+        assert!(second_sheet.contains(">second<"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn xlsx_large_cells_keep_xml_exact_while_sheet_buffer_stays_bounded() {
+        let path = std::env::temp_dir().join(format!(
+            "dbterm-xlsx-large-cell-{}.xlsx",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = XlsxWriter::new(file).unwrap();
+        writer
+            .write_header(&[Some("value".into()), Some("numeric".into())])
+            .unwrap();
+
+        let value = format!("{}😀<&_x0041_{}", "x".repeat(3 * 1024 * 1024), "y".repeat(3 * 1024 * 1024));
+        let number = "7".repeat(5 * 1024 * 1024);
+        writer
+            .write_row_cells(&[
+                Some(XlsxCell::Text(Cow::Borrowed(&value))),
+                Some(XlsxCell::Number(Cow::Borrowed(&number))),
+            ])
+            .unwrap();
+        assert!(writer.max_sheet_buf_len <= XLSX_SHEET_FLUSH_BYTES + 64 * 1024);
+        writer.finish().unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        assert!(sheet.contains(&format!(
+            "{}😀&lt;&amp;_x005F_x0041_{}",
+            "x".repeat(3 * 1024 * 1024),
+            "y".repeat(3 * 1024 * 1024)
+        )));
+        assert!(sheet.contains(&format!("<v>{number}</v>")));
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn export_route_config(kind: &str) -> crate::models::ConnConfig {
         serde_json::from_value(serde_json::json!({
             "id":"export-routing-test","name":"test only","type":kind,
@@ -2737,7 +1810,7 @@ mod archive_tests {
         for mode in ["global","sqliteReadonly","sqliteImmutable"] {
             config.read_only=Some(mode == "global");
             config.extra_json=Some(if mode == "global" { "{}".into() } else { serde_json::json!({mode:true}).to_string() });
-            let mut connection=open_sqlite_export_connection(&config).await.unwrap();
+            let mut connection=strategies::connections::open_sqlite_export_connection(&config).await.unwrap();
             let query_only:i64=sqlx::query_scalar("PRAGMA query_only").fetch_one(&mut connection).await.unwrap();
             let write=sqlx::query("CREATE TEMP TABLE export_bypass(v TEXT)").execute(&mut connection).await;
             connection.close().await.unwrap();
@@ -2837,8 +1910,8 @@ mod archive_tests {
 
     #[test]
     fn duckdb_temp_csv_paths_are_unique_and_cleanup_on_drop() {
-        let first = DuckDbTempCsv::new().unwrap();
-        let second = DuckDbTempCsv::new().unwrap();
+        let first = strategies::duckdb::DuckDbTempCsv::new().unwrap();
+        let second = strategies::duckdb::DuckDbTempCsv::new().unwrap();
         assert_ne!(first.directory, second.directory);
         assert_ne!(first.path, second.path);
         assert_eq!(first.path.parent(), Some(first.directory.as_path()));
@@ -2854,7 +1927,7 @@ mod archive_tests {
     fn duckdb_temp_csv_cleans_up_early_error_and_unwind() {
         let mut failed_directory = None;
         let result = (|| -> Result<(), String> {
-            let temp = DuckDbTempCsv::new()?;
+            let temp = strategies::duckdb::DuckDbTempCsv::new()?;
             failed_directory = Some(temp.directory.clone());
             std::fs::write(&temp.path, b"partial").unwrap();
             Err("simulated COPY error".into())
@@ -2863,7 +1936,7 @@ mod archive_tests {
         assert!(!failed_directory.unwrap().exists());
         let mut panic_directory = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let temp = DuckDbTempCsv::new().unwrap();
+            let temp = strategies::duckdb::DuckDbTempCsv::new().unwrap();
             panic_directory = Some(temp.directory.clone());
             std::fs::write(&temp.path, b"partial").unwrap();
             panic!("simulated export panic");
@@ -2876,60 +1949,12 @@ mod archive_tests {
     #[test]
     fn duckdb_temp_csv_directory_is_private() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = DuckDbTempCsv::new().unwrap();
+        let temp = strategies::duckdb::DuckDbTempCsv::new().unwrap();
         assert_eq!(std::fs::metadata(&temp.directory).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
-    fn unique_id(label: &str) -> String {
+    pub(super) fn unique_id(label: &str) -> String {
         format!("{label}-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))
-    }
-
-    #[tokio::test]
-    async fn sqlite_sql_export_round_trips_storage_classes_and_bytes() {
-        use sqlx::{Connection, Row};
-        let mut conn = sqlx::sqlite::SqliteConnection::connect(":memory:").await.unwrap();
-        sqlx::query("CREATE TABLE src(id INTEGER, value)").execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TABLE dst(id INTEGER, value)").execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO src VALUES (1,X'00ff415c27'),(2,'0xABCD'),(3,CAST(X'00615c27e4b8ad' AS TEXT)),(4,NULL),(5,9223372036854775807),(6,-9223372036854775808),(7,1.0),(8,1e-300),(9,-0.0),(10,X''),(11,'')")
-            .execute(&mut conn).await.unwrap();
-        let rows = sqlx::query("SELECT id,value FROM src ORDER BY id").fetch_all(&mut conn).await.unwrap();
-        for row in &rows {
-            let values = sqlite_sql_values(row).unwrap();
-            sqlx::query(&format!("INSERT INTO dst(id,value) VALUES ({})", values.join(","))).execute(&mut conn).await.unwrap();
-        }
-        let signature = |table: &str| format!("SELECT id,typeof(value),hex(value),quote(value) FROM {table} ORDER BY id");
-        let mut signatures = Vec::new();
-        for table in ["src", "dst"] {
-            let rows = sqlx::query(&signature(table)).fetch_all(&mut conn).await.unwrap();
-            signatures.push(rows.iter().map(|row| (row.get::<i64,_>(0),row.get::<String,_>(1),row.get::<String,_>(2),row.get::<String,_>(3))).collect::<Vec<_>>());
-        }
-        let real_source: f64 = sqlx::query_scalar("SELECT value FROM src WHERE id=8").fetch_one(&mut conn).await.unwrap();
-        let real_target: f64 = sqlx::query_scalar("SELECT value FROM dst WHERE id=8").fetch_one(&mut conn).await.unwrap();
-        assert_eq!(real_source.to_bits(), real_target.to_bits());
-        assert_eq!(signatures[0], signatures[1]);
-        let infinity = sqlx::query("SELECT 1e999 AS infinity").fetch_one(&mut conn).await.unwrap();
-        assert!(sqlite_sql_values(&infinity).is_err());
-    }
-
-    #[test]
-    fn clickhouse_sql_literals_preserve_bytes_small_decimals_and_nested_values() {
-        use klickhouse::Value as V;
-        assert_eq!(clickhouse_sql_value(&V::String(vec![0, 255, 39, 92])).unwrap(), "unhex('00ff275c')");
-        assert_eq!(clickhouse_sql_value(&V::String(Vec::new())).unwrap(), "unhex('')");
-        assert_eq!(clickhouse_sql_value(&V::Decimal64(6, 123)).unwrap(), "toDecimal64('0.000123', 6)");
-        assert_eq!(clickhouse_sql_value(&V::Decimal32(2, -5)).unwrap(), "toDecimal32('-0.05', 2)");
-        assert_eq!(clickhouse_sql_value(&V::Decimal128(0, i128::MIN)).unwrap(), format!("toDecimal128('{}', 0)", i128::MIN));
-        assert_eq!(clickhouse_sql_value(&V::UInt64(u64::MAX)).unwrap(), u64::MAX.to_string());
-        let nested = V::Map(vec![V::String(b"a".to_vec())], vec![V::Tuple(vec![V::Null,V::Array(vec![V::String(b"0xABCD".to_vec())])])]);
-        assert_eq!(clickhouse_sql_value(&nested).unwrap(), "map(unhex('61'), tuple(NULL, [unhex('307841424344')]))");
-        assert!(scaled_decimal("1", 77).is_err());
-    }
-
-    #[test]
-    fn sqlserver_unicode_literal_preserves_utf16_nul_quotes_and_astral_text() {
-        assert_eq!(sqlserver_text_literal(""), "CONVERT(nvarchar(max),0x)");
-        assert_eq!(sqlserver_text_literal("0xABCD"), "CONVERT(nvarchar(max),0x300078004100420043004400)");
-        assert_eq!(sqlserver_text_literal("中\0'\\😀"), "CONVERT(nvarchar(max),0x2d4e000027005c003dd800de)");
     }
 
     #[test]
@@ -3048,164 +2073,6 @@ mod archive_tests {
         db_cleanup_export_workspace(workspace).unwrap();
     }
 
-    #[tokio::test]
-    #[ignore = "requires DBTERM_EXPORT_TEST_URL pointing at disposable MySQL"]
-    async fn mysql_sql_export_preserves_enum_and_set_internal_members() {
-        use sqlx::{Connection,Column,Row};
-        let url=std::env::var("DBTERM_EXPORT_TEST_URL").unwrap();
-        let mut conn=sqlx::mysql::MySqlConnection::connect(&url).await.unwrap();
-        sqlx::query("SET sql_mode=''").execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_members_src(id INT PRIMARY KEY, s SET('','a'), e ENUM('','x','1','2'))").execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_members_dst LIKE dbterm_members_src").execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO dbterm_members_src VALUES(1,0,0),(2,1,1),(3,3,2),(4,NULL,NULL),(5,2,3),(6,3,4)").execute(&mut conn).await.unwrap();
-        let raw=sqlx::query("SELECT s,e FROM dbterm_members_src WHERE id=2").fetch_one(&mut conn).await.unwrap();
-        assert!(mysql_sql_values(&raw).is_err(), "ambiguous raw member text must fail rather than generate changed data");
-        let projection=mysql_export_projection(&mut conn,"dbterm_members_src").await.unwrap();
-        let rows=sqlx::query(&format!("SELECT {projection} FROM dbterm_members_src ORDER BY id")).fetch_all(&mut conn).await.unwrap();
-        let columns=rows[0].columns().iter().map(|c|IdentQuote::Backtick.quote(c.name())).collect::<Vec<_>>().join(",");
-        for row in rows {
-            let values=mysql_sql_values(&row).unwrap();
-            sqlx::query(&format!("INSERT INTO dbterm_members_dst ({columns}) VALUES({})",values.join(","))).execute(&mut conn).await.unwrap();
-        }
-        let mut signatures=Vec::new();
-        for table in ["dbterm_members_src","dbterm_members_dst"] {
-            let values:Vec<(i32,Option<u64>,Option<u64>)>=sqlx::query_as(&format!("SELECT id,CAST(s AS UNSIGNED),CAST(e AS UNSIGNED) FROM {table} ORDER BY id")).fetch_all(&mut conn).await.unwrap();
-            signatures.push(values);
-        }
-        assert_eq!(signatures[0],signatures[1],"export must preserve selected empty SET/ENUM members and error zero");
-    }
-
-    #[tokio::test]
-    #[ignore = "requires DBTERM_EXPORT_TEST_URL pointing at disposable MySQL"]
-    async fn mysql_json_export_round_trips_csv_sql_and_xlsx_without_number_rounding() {
-        use sqlx::{Connection, Row};
-        let mut conn=sqlx::mysql::MySqlConnection::connect(&std::env::var("DBTERM_EXPORT_TEST_URL").unwrap()).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_json_src(id INT PRIMARY KEY, extra JSON)").execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_json_dst LIKE dbterm_json_src").execute(&mut conn).await.unwrap();
-        let documents=[Some(r#"{"中文":"逗号,引号\"换行\n反斜杠\\","large":18446744073709551615,"decimal":0.12345678901234567890123456789}"#),Some("null"),None,Some(r#"[true,false,{},[],"",0]"#),Some(r#""字符串""#),Some("18446744073709551615")];
-        for (id,document) in documents.iter().enumerate() {
-            sqlx::query("INSERT INTO dbterm_json_src VALUES(?,CAST(? AS JSON))").bind(id as i32).bind(document).execute(&mut conn).await.unwrap();
-        }
-        let rows=sqlx::query("SELECT id,extra,CAST(extra AS CHAR CHARACTER SET utf8mb4) AS expected FROM dbterm_json_src ORDER BY id").fetch_all(&mut conn).await.unwrap();
-        let mut writer=RowWriter::Csv {sep:b','};
-        let columns=vec!["id".into(),"extra".into()];
-        let mut csv=String::new();
-        writer.write_header_to(&mut csv,&columns).unwrap();
-        for row in &rows {
-            let values=mysql_export_values_checked(row).expect("valid native JSON must export");
-            let expected:Option<String>=row.try_get(2).unwrap();
-            assert_eq!(values[1],expected,"preserve exact server JSON text, including decimal digits");
-            writer.write_row_to(&mut csv,&columns,&values[..2]).unwrap();
-            let kinds=mysql_export_cell_kinds(row.columns());
-            match mysql_xlsx_cell(row,1,kinds[1]).unwrap() {
-                Some(XlsxCell::Text(actual))=>assert_eq!(Some(actual),expected),
-                None=>assert!(expected.is_none()),
-                _=>panic!("JSON must remain text in Excel"),
-            }
-            let sql=mysql_sql_values(row).expect("JSON must also export as SQL");
-            sqlx::query(&format!("INSERT INTO dbterm_json_dst VALUES({},{})",sql[0],sql[1])).execute(&mut conn).await.unwrap();
-        }
-        let records=csv::Reader::from_reader(csv.as_bytes()).records().collect::<Result<Vec<_>,_>>().unwrap();
-        assert_eq!(records.len(),documents.len());
-        for (row,record) in rows.iter().zip(records) {
-            let expected:Option<String>=row.try_get(2).unwrap();
-            assert_eq!(&record[1],expected.as_deref().unwrap_or(""));
-        }
-        let source:Vec<Option<String>>=sqlx::query_scalar("SELECT CAST(extra AS CHAR CHARACTER SET utf8mb4) FROM dbterm_json_src ORDER BY id").fetch_all(&mut conn).await.unwrap();
-        let target:Vec<Option<String>>=sqlx::query_scalar("SELECT CAST(extra AS CHAR CHARACTER SET utf8mb4) FROM dbterm_json_dst ORDER BY id").fetch_all(&mut conn).await.unwrap();
-        assert_eq!(source,target);
-        assert_eq!(source[1].as_deref(),Some("null"));
-        assert_eq!(source[2],None);
-    }
-
-    #[tokio::test]
-    #[ignore = "requires DBTERM_EXPORT_TEST_URL pointing at disposable MySQL"]
-    async fn mysql_tabular_exports_never_silently_turn_decode_errors_into_null() {
-        use sqlx::{Connection,Row};
-        let url=std::env::var("DBTERM_EXPORT_TEST_URL").unwrap();
-        let mut conn=sqlx::mysql::MySqlConnection::connect(&url).await.unwrap();
-        sqlx::query("SET sql_mode=''").execute(&mut conn).await.unwrap();
-        let row=sqlx::query("SELECT CAST('0000-00-00' AS DATE) AS bad_date, NULL AS genuine_null, X'4142' AS raw, '0x4142' AS text").fetch_one(&mut conn).await.unwrap();
-        let kinds=mysql_export_cell_kinds(row.columns());
-        assert!(mysql_export_cell_checked(&row,0,kinds[0]).is_err());
-        assert!(mysql_export_values_checked(&row).is_err());
-        assert_eq!(mysql_export_cell_checked(&row,1,kinds[1]).unwrap(),None);
-        assert_eq!(mysql_export_cell_checked(&row,2,kinds[2]).unwrap().as_deref(),Some("0x4142"));
-        assert_eq!(mysql_export_cell_checked(&row,3,kinds[3]).unwrap().as_deref(),Some("0x4142"));
-        let spatial=sqlx::query("SELECT ST_GeomFromText('POINT(1 2)') AS geom").fetch_one(&mut conn).await.unwrap();
-        let kinds=mysql_export_cell_kinds(spatial.columns());
-        assert!(mysql_export_cell_checked(&spatial,0,kinds[0]).is_err());
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_tabular_year(y YEAR, b TINYINT(1))").execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO dbterm_tabular_year VALUES(2026,-1)").execute(&mut conn).await.unwrap();
-        let row=sqlx::query("SELECT * FROM dbterm_tabular_year").fetch_one(&mut conn).await.unwrap();
-        let kinds=mysql_export_cell_kinds(row.columns());
-        assert_eq!(mysql_export_cell_checked(&row,0,kinds[0]).unwrap().as_deref(),Some("2026"));
-        assert_eq!(mysql_export_cell_checked(&row,1,kinds[1]).unwrap().as_deref(),Some("-1"));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires disposable MySQL DBTERM_EXPORT_TEST_URL"]
-    async fn mysql_export_format_matrix_reads_back_typed_values() {
-        use sqlx::{Connection, Row, Column};
-        use calamine::Reader;
-        let mut conn=sqlx::mysql::MySqlConnection::connect(&std::env::var("DBTERM_EXPORT_TEST_URL").unwrap()).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_format_matrix (id INT PRIMARY KEY, ti TINYINT, si SMALLINT, mi MEDIUMINT, bi BIGINT, ui BIGINT UNSIGNED, deci DECIMAL(40,20), f FLOAT, d DOUBLE, txt LONGTEXT, raw LONGBLOB, bits BIT(64), dt DATETIME(6), day DATE, tm TIME(6), yr YEAR, e ENUM('','a,b','中文'), s SET('a','b'), extra JSON, empty_text TEXT, null_text TEXT)").execute(&mut conn).await.unwrap();
-        let text="中文😀,引号\"\t制表符\n换行\r\n反斜杠\\|管道 <tag> _x0041_";
-        let raw=vec![0u8,255,65,10,13,9];
-        sqlx::query("INSERT INTO dbterm_format_matrix VALUES(1,-128,-32768,-8388608,-9223372036854775808,18446744073709551615,12345678901234567890.12345678901234567890,1.25,-1.5e100,?,?,18446744073709551615,'2024-02-29 12:34:56.123456','2024-02-29','-837:59:59.123456',2026,'a,b','a,b',JSON_OBJECT('中文','a,b'),'',NULL)").bind(text).bind(&raw).execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO dbterm_format_matrix(id) VALUES(2)").execute(&mut conn).await.unwrap();
-        let rows=sqlx::query("SELECT * FROM dbterm_format_matrix ORDER BY id").fetch_all(&mut conn).await.unwrap();
-        let columns=rows[0].columns().iter().map(|c|c.name().to_string()).collect::<Vec<_>>();
-        let values=rows.iter().map(mysql_export_values_checked).collect::<Result<Vec<_>,_>>().unwrap();
-        let cell=|name:&str|values[0][columns.iter().position(|c|c==name).unwrap()].as_deref().unwrap();
-        assert_eq!(cell("bi"),"-9223372036854775808");
-        assert_eq!(cell("ui"),"18446744073709551615");
-        assert_eq!(cell("deci"),"12345678901234567890.12345678901234567890");
-        assert_eq!(cell("txt"),text);
-        assert_eq!(cell("raw"),"0x00ff410a0d09");
-        assert_eq!(cell("bits"),"0xffffffffffffffff");
-        assert_eq!(cell("dt"),"2024-02-29 12:34:56.123456");
-        assert_eq!(cell("tm"),"-837:59:59.123456");
-        assert_eq!(cell("e"),"a,b");
-        assert_eq!(cell("s"),"a,b");
-        for sep in [b',',b'\t'] {
-            let mut out=String::new();
-            let mut writer=RowWriter::Csv {sep};
-            writer.write_header_to(&mut out,&columns).unwrap();
-            for row in &values {writer.write_row_to(&mut out,&columns,row).unwrap();}
-            let mut reader=csv::ReaderBuilder::new().delimiter(sep).from_reader(out.as_bytes());
-            assert_eq!(reader.headers().unwrap().iter().collect::<Vec<_>>(),columns.iter().map(String::as_str).collect::<Vec<_>>());
-            let records=reader.records().collect::<Result<Vec<_>,_>>().unwrap();
-            assert_eq!(records.len(),values.len());
-            for (record,row) in records.iter().zip(&values) {for (actual,expected) in record.iter().zip(row) {assert_eq!(actual,expected.as_deref().unwrap_or(""));}}
-        }
-        for mut writer in [RowWriter::Json {wrote_any:false},RowWriter::Jsonl] {
-            let lines=matches!(writer,RowWriter::Jsonl);
-            let mut out=String::new();writer.write_header_to(&mut out,&columns).unwrap();
-            for row in &values {writer.write_row_to(&mut out,&columns,row).unwrap();}
-            writer.write_finish_to(&mut out);
-            let objects:Vec<serde_json::Value>=if lines {out.lines().map(|line|serde_json::from_str(line).unwrap()).collect()} else {serde_json::from_str(&out).unwrap()};
-            assert_eq!(objects.len(),values.len());
-            for (object,row) in objects.iter().zip(&values) {for (column,expected) in columns.iter().zip(row) {assert_eq!(&object[column],&expected.as_ref().map(|v|serde_json::Value::String(v.clone())).unwrap_or(serde_json::Value::Null));}}
-        }
-        let path=std::env::temp_dir().join(format!("{}.xlsx",unique_id("format-matrix")));
-        let mut writer=XlsxWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
-        writer.write_header(&columns.iter().map(|c|Some(c.clone())).collect::<Vec<_>>()).unwrap();
-        for row in &rows {let kinds=mysql_export_cell_kinds(row.columns());let cells=(0..kinds.len()).map(|i|mysql_xlsx_cell(row,i,kinds[i])).collect::<Result<Vec<_>,_>>().unwrap();writer.write_row_cells(&cells).unwrap();}
-        writer.finish().unwrap();
-        let mut workbook:calamine::Xlsx<_>=calamine::open_workbook(&path).unwrap();
-        let range=workbook.worksheet_range_at(0).unwrap().unwrap();
-        for (r,row) in values.iter().enumerate() {for (c,expected) in row.iter().enumerate() {
-            let actual=range.get_value(((r+1) as u32,c as u32)).unwrap_or(&calamine::Data::Empty);
-            match actual {calamine::Data::String(v)=>assert_eq!(Some(v),expected.as_ref(),"xlsx {r}/{c}"),calamine::Data::Float(v)=>assert_eq!(*v,expected.as_ref().unwrap().parse::<f64>().unwrap()),calamine::Data::Int(v)=>assert_eq!(*v,expected.as_ref().unwrap().parse::<i64>().unwrap()),calamine::Data::Empty=>assert!(expected.is_none()),other=>panic!("unexpected Excel cell {other:?}")}
-        }}
-        drop(workbook);std::fs::remove_file(path).unwrap();
-        let mut md=RowWriter::Md;let mut out=String::new();md.write_header_to(&mut out,&columns).unwrap();for row in &values {md.write_row_to(&mut out,&columns,row).unwrap();}
-        assert_eq!(out.lines().count(),4,"Markdown retains one physical row per record");
-        assert!(out.contains("12345678901234567890.12345678901234567890"));
-        assert!(out.contains("\\|管道"));
-    }
-
     #[test]
     fn tsv_export_preserves_tabs_newlines_quotes_and_unicode_when_read_back() {
         let columns=vec!["id".into(),"value".into()];
@@ -3237,12 +2104,12 @@ mod archive_tests {
     #[test]
     fn export_rejects_ambiguous_object_keys_but_preserves_positional_formats() {
         let columns=vec!["id".into(),"id".into()];
-        for mut writer in [RowWriter::Jsonl,RowWriter::Json {wrote_any:false},RowWriter::Sql {table:"t",quote:IdentQuote::Double,mysql_escape:false}] {
+        for mut writer in [RowWriter::Jsonl,RowWriter::Json {wrote_any:false},RowWriter::Sql {table:"t",quote:ExportStrategy::Postgres.identifier_quote()}] {
             let mut out=String::new();
             assert!(writer.write_header_to(&mut out,&columns).is_err());
             assert!(out.is_empty());
         }
-        let mut mysql=RowWriter::Sql {table:"t",quote:IdentQuote::Backtick,mysql_escape:true};
+        let mut mysql=RowWriter::Sql {table:"t",quote:ExportStrategy::Mysql.identifier_quote()};
         assert!(mysql.write_header_to(&mut String::new(),&["id".into(),"ID".into()]).is_err());
         let mut csv=RowWriter::Csv {sep:b','};
         let mut out=String::new();
@@ -3285,34 +2152,6 @@ mod archive_tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires disposable MySQL DBTERM_EXPORT_TEST_URL"]
-    async fn mysql_xlsx_large_ids_and_decimals_are_text_with_exact_digits() {
-        use sqlx::{Connection,Row};
-        let url=std::env::var("DBTERM_EXPORT_TEST_URL").unwrap();
-        let mut conn=sqlx::mysql::MySqlConnection::connect(&url).await.unwrap();
-        let row=sqlx::query("SELECT CAST(18446744073709551615 AS UNSIGNED) AS id,CAST(123456789012345.12345678 AS DECIMAL(23,8)) AS amount,CAST(123.5 AS DECIMAL(5,1)) AS ordinary").fetch_one(&mut conn).await.unwrap();
-        let kinds=mysql_export_cell_kinds(row.columns());
-        let cells=(0..kinds.len()).map(|i|mysql_xlsx_cell(&row,i,kinds[i])).collect::<Result<Vec<_>,_>>().unwrap();
-        assert!(matches!(&cells[0],Some(XlsxCell::Text(v)) if v=="18446744073709551615"));
-        assert!(matches!(&cells[1],Some(XlsxCell::Text(v)) if v=="123456789012345.12345678"));
-        assert!(matches!(&cells[2],Some(XlsxCell::Number(v)) if v=="123.5"));
-        let path=std::env::temp_dir().join(format!("{}.xlsx",unique_id("exact-ids")));
-        let mut writer=XlsxWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
-        writer.write_header(&[Some("id".into()),Some("amount".into()),Some("ordinary".into())]).unwrap();
-        writer.write_row_cells(&cells).unwrap();
-        writer.finish().unwrap();
-        let mut zip=zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-        let mut xml=String::new();
-        use std::io::Read;
-        zip.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
-        assert!(xml.contains("18446744073709551615</t>"));
-        assert!(xml.contains("123456789012345.12345678</t>"));
-        assert!(xml.contains("<v>123.5</v>"));
-        drop(zip);
-        std::fs::remove_file(path).unwrap();
-    }
-
     #[test]
     fn xlsx_text_preserves_controls_and_literal_ooxml_escape_sequences() {
         let mut out=String::new();
@@ -3331,54 +2170,6 @@ mod archive_tests {
         assert_eq!(writer.row,before);
         drop(writer);
         std::fs::remove_file(path).unwrap();
-    }
-
-    /// Opt-in integration test. Only an explicitly supplied disposable database is used.
-    #[tokio::test]
-    #[ignore = "requires DBTERM_EXPORT_TEST_URL pointing at a disposable MySQL 8 database"]
-    async fn mysql_sql_export_round_trips_typed_values() {
-        use sqlx::{Connection, Row};
-        let url = std::env::var("DBTERM_EXPORT_TEST_URL").expect("disposable MySQL URL required");
-        let mut conn = sqlx::mysql::MySqlConnection::connect(&url).await.unwrap();
-        sqlx::query("SET SQL_MODE='NO_BACKSLASH_ESCAPES,ANSI_QUOTES,NO_AUTO_VALUE_ON_ZERO'").execute(&mut conn).await.unwrap();
-        sqlx::query("SET time_zone = '+08:00'").execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_export_src (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, txt TEXT, raw VARBINARY(20), empty_raw BLOB, bits BIT(64), num BIGINT UNSIGNED, deci DECIMAL(30,10), day DATE, stamp TIMESTAMP(6), duration TIME(6), hidden VARCHAR(20) INVISIBLE, derived INT GENERATED ALWAYS AS (LENGTH(txt)) VIRTUAL)")
-            .execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO dbterm_export_src (id,txt,raw,empty_raw,bits,num,deci,day,stamp,duration,hidden) VALUES (0,CONVERT(X'307841424344005c2722e4b8ad' USING utf8mb4),X'0041ff5c27',X'',18446744073709551615,18446744073709551615,12345678901234567890.1234567890,'2024-02-29','2024-02-29 12:13:14.123456','-838:59:59.123456','invisible'),(1,'',NULL,NULL,0,0,0,NULL,NULL,NULL,NULL)")
-            .execute(&mut conn).await.unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_export_dst LIKE dbterm_export_src").execute(&mut conn).await.unwrap();
-        let header = mysql_export_session_header(&mut conn).await.unwrap();
-        let projection = mysql_export_projection(&mut conn, "dbterm_export_src").await.unwrap();
-        assert!(projection.contains("`hidden`"));
-        assert!(!projection.contains("derived"));
-        let rows = sqlx::query(&format!("SELECT {projection} FROM dbterm_export_src ORDER BY id")).fetch_all(&mut conn).await.unwrap();
-        let values = rows.iter().map(mysql_sql_values).collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(values[0][2], "X'0041ff5c27'");
-        assert_eq!(values[0][3], "X''");
-        assert_eq!(values[0][4], "18446744073709551615");
-        assert_eq!(values[1][2], "NULL");
-        sqlx::query("SET SQL_MODE='STRICT_ALL_TABLES';").execute(&mut conn).await.unwrap();
-        sqlx::query("SET time_zone = '-05:00'").execute(&mut conn).await.unwrap();
-        sqlx::raw_sql(&header).execute(&mut conn).await.unwrap();
-        for row in values {
-            sqlx::query(&format!("INSERT INTO dbterm_export_dst ({projection}) VALUES ({})", row.join(", "))).execute(&mut conn).await.unwrap();
-        }
-        let signature = |table: &str| format!("SELECT CONCAT_WS('|',id,COALESCE(HEX(txt),'NULL'),COALESCE(HEX(raw),'NULL'),COALESCE(HEX(empty_raw),'NULL'),bits+0,num,deci,COALESCE(CAST(day AS CHAR),'NULL'),COALESCE(CAST(stamp AS CHAR),'NULL'),COALESCE(CAST(duration AS CHAR),'NULL'),COALESCE(HEX(hidden),'NULL'),derived) FROM {table} ORDER BY id");
-        let source: Vec<String> = sqlx::query_scalar(&signature("dbterm_export_src")).fetch_all(&mut conn).await.unwrap();
-        let target: Vec<String> = sqlx::query_scalar(&signature("dbterm_export_dst")).fetch_all(&mut conn).await.unwrap();
-        assert_eq!(source, target);
-        let zero = sqlx::query("SELECT CAST('0000-00-00' AS DATE) AS zero_date").fetch_one(&mut conn).await.unwrap();
-        assert!(mysql_sql_values(&zero).is_err(), "zero date must never become NULL");
-        let spatial = sqlx::query("SELECT ST_GeomFromText('POINT(1 2)') AS geometry").fetch_one(&mut conn).await.unwrap();
-        assert!(mysql_sql_values(&spatial).is_err(), "unsupported types must never become NULL");
-        sqlx::raw_sql(MYSQL_EXPORT_SESSION_FOOTER).execute(&mut conn).await.unwrap();
-        let restored: String = sqlx::query_scalar("SELECT @@SESSION.time_zone").fetch_one(&mut conn).await.unwrap();
-        assert_eq!(restored, "-05:00");
-        assert_eq!(rows[0].columns().len(), 11);
-        sqlx::query("CREATE TEMPORARY TABLE dbterm_export_year (y YEAR, signed_flag TINYINT(1), unsigned_flag TINYINT(1) UNSIGNED)").execute(&mut conn).await.unwrap();
-        sqlx::query("INSERT INTO dbterm_export_year VALUES (0,-1,255)").execute(&mut conn).await.unwrap();
-        let year = sqlx::query("SELECT * FROM dbterm_export_year").fetch_one(&mut conn).await.unwrap();
-        assert_eq!(mysql_sql_values(&year).unwrap(), vec!["0", "-1", "255"]);
     }
 
     #[test]
@@ -3452,33 +2243,30 @@ mod archive_tests {
     }
 
     #[test]
-    fn stream_sql_writer_uses_dialect_quotes_and_escaping() {
+    fn stream_sql_writer_frames_encoded_literals_with_dialect_quotes() {
         let cols = vec!["na]me".to_string(), "payload".to_string()];
-        let vals = vec![Some("O'Reilly\\docs".to_string()), Some("0xABCD".to_string())];
+        let vals = vec!["'O''Reilly\\docs'".to_string(), "0xABCD".to_string()];
+        let mut sql = String::new();
 
-        let mut standard = RowWriter::Sql {
-            table: "users", quote: IdentQuote::Double, mysql_escape: false,
-        };
-        let mut pg_sql = String::new();
-        standard.write_row_to(&mut pg_sql, &cols, &vals).unwrap();
-        assert!(pg_sql.contains("INSERT INTO \"users\""));
-        assert!(pg_sql.contains("'O''Reilly\\docs'"));
-        assert!(pg_sql.contains("0xABCD"));
+        let standard = RowWriter::Sql { table: "users", quote: ExportStrategy::Postgres.identifier_quote() };
+        write_sql_literals(&standard, &mut sql, &cols, &vals).unwrap();
+        assert_eq!(sql, "INSERT INTO \"users\" (\"na]me\", \"payload\") VALUES ('O''Reilly\\docs', 0xABCD);\n");
 
-        let mut sqlserver = RowWriter::Sql {
-            table: "users", quote: IdentQuote::Bracket, mysql_escape: false,
-        };
-        let mut ss_sql = String::new();
-        sqlserver.write_row_to(&mut ss_sql, &cols, &vals).unwrap();
-        assert!(ss_sql.contains("[na]]me]"));
-        assert!(ss_sql.contains("'O''Reilly\\docs'"));
+        let sqlserver = RowWriter::Sql { table: "users", quote: ExportStrategy::SqlServer.identifier_quote() };
+        sql.clear();
+        write_sql_literals(&sqlserver, &mut sql, &cols, &vals).unwrap();
+        assert_eq!(sql, "INSERT INTO [users] ([na]]me], [payload]) VALUES ('O''Reilly\\docs', 0xABCD);\n");
 
-        let mut mysql = RowWriter::Sql {
-            table: "users", quote: IdentQuote::Backtick, mysql_escape: true,
-        };
-        let mut mysql_sql = String::new();
-        mysql.write_row_to(&mut mysql_sql, &cols, &vals).unwrap();
-        assert!(mysql_sql.contains("'O\\'Reilly\\\\docs'"));
+        let mysql = RowWriter::Sql { table: "users", quote: ExportStrategy::Mysql.identifier_quote() };
+        let mysql_vals = vec!["CONVERT(X'4f275265696c6c795c646f6373' USING utf8mb4)".into(), "X'abcd'".into()];
+        sql.clear();
+        write_sql_literals(&mysql, &mut sql, &cols, &mysql_vals).unwrap();
+        assert_eq!(sql, "INSERT INTO `users` (`na]me`, `payload`) VALUES (CONVERT(X'4f275265696c6c795c646f6373' USING utf8mb4), X'abcd');\n");
+
+        let clickhouse = RowWriter::Sql { table: "users", quote: ExportStrategy::ClickHouse.identifier_quote() };
+        sql.clear();
+        write_sql_literals(&clickhouse, &mut sql, &cols, &mysql_vals).unwrap();
+        assert_eq!(sql, "INSERT INTO `users` (`na]me`, `payload`) VALUES (CONVERT(X'4f275265696c6c795c646f6373' USING utf8mb4), X'abcd');\n");
     }
 
     #[test]
@@ -3517,20 +2305,24 @@ mod archive_tests {
     }
 
     #[test]
-    fn xlsx_writer_stores_large_worksheet_xml_without_cpu_heavy_compression() {
-        let id = unique_id("xlsx-fast-stored-sheet");
+    fn xlsx_writer_deflates_large_worksheet_xml_to_reduce_file_size() {
+        let id = unique_id("xlsx-deflated-sheet");
         let output = std::env::temp_dir().join(format!("{id}.xlsx"));
         let file = std::fs::File::create(&output).unwrap();
         let mut writer = XlsxWriter::new(file).unwrap();
 
         writer.write_header(&[Some("id".to_string())]).unwrap();
-        writer.write_row(&[Some("1".to_string())]).unwrap();
+        let repeated = "repeated-export-value-".repeat(200);
+        for _ in 0..32 {
+            writer.write_row(&[Some(repeated.clone())]).unwrap();
+        }
         writer.finish().unwrap();
 
         let file = std::fs::File::open(&output).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         let sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
-        assert_eq!(sheet.compression(), zip::CompressionMethod::Stored);
+        assert_eq!(sheet.compression(), zip::CompressionMethod::Deflated);
+        assert!(sheet.compressed_size() < sheet.size());
         std::fs::remove_file(output).ok();
     }
 
@@ -3542,7 +2334,9 @@ mod archive_tests {
         let mut writer = XlsxWriter::new(file).unwrap();
 
         writer.write_header(&[Some("amount".to_string())]).unwrap();
-        writer.write_row_cells(&[Some(XlsxCell::Number("12345.67".to_string()))]).unwrap();
+        writer
+            .write_row_cells(&[Some(XlsxCell::Number(Cow::Borrowed("12345.67")))])
+            .unwrap();
         writer.finish().unwrap();
 
         let file = std::fs::File::open(&output).unwrap();
@@ -3608,7 +2402,7 @@ mod archive_tests {
 
     #[test]
     fn test_ident_quote_double() {
-        let quote = IdentQuote::Double;
+        let quote = ExportStrategy::Postgres.identifier_quote();
         assert_eq!(quote.quote("tablename"), "\"tablename\"");
         assert_eq!(quote.quote("column"), "\"column\"");
         assert_eq!(quote.quote("test\"name"), "\"test\"\"name\""); // 双引号转义
@@ -3616,7 +2410,7 @@ mod archive_tests {
 
     #[test]
     fn test_ident_quote_backtick() {
-        let quote = IdentQuote::Backtick;
+        let quote = ExportStrategy::Mysql.identifier_quote();
         assert_eq!(quote.quote("tablename"), "`tablename`");
         assert_eq!(quote.quote("column"), "`column`");
         assert_eq!(quote.quote("test`name"), "`test``name`"); // 反引号转义
@@ -3624,7 +2418,7 @@ mod archive_tests {
 
     #[test]
     fn test_ident_quote_bracket() {
-        let quote = IdentQuote::Bracket;
+        let quote = ExportStrategy::SqlServer.identifier_quote();
         assert_eq!(quote.quote("tablename"), "[tablename]");
         assert_eq!(quote.quote("column"), "[column]");
         assert_eq!(quote.quote("test]name"), "[test]]name]"); // 方括号转义
@@ -3680,18 +2474,13 @@ mod archive_tests {
     fn test_row_writer_sql_pg() {
         let pg_writer = RowWriter::Sql {
             table: "users",
-            quote: IdentQuote::Double,
-            mysql_escape: false,
+            quote: ExportStrategy::Postgres.identifier_quote(),
         };
 
         match pg_writer {
-            RowWriter::Sql { table, quote, mysql_escape } => {
+            RowWriter::Sql { table, quote } => {
                 assert_eq!(table, "users");
-                assert!(!mysql_escape);
-                match quote {
-                    IdentQuote::Double => {},
-                    _ => panic!("Expected Double quote"),
-                }
+                assert_eq!(quote.quote("users"), "\"users\"");
             }
             _ => panic!("Expected SQL variant"),
         }
@@ -3701,18 +2490,13 @@ mod archive_tests {
     fn test_row_writer_sql_mysql() {
         let mysql_writer = RowWriter::Sql {
             table: "products",
-            quote: IdentQuote::Backtick,
-            mysql_escape: true,
+            quote: ExportStrategy::Mysql.identifier_quote(),
         };
 
         match mysql_writer {
-            RowWriter::Sql { table, quote, mysql_escape } => {
+            RowWriter::Sql { table, quote } => {
                 assert_eq!(table, "products");
-                assert!(mysql_escape);
-                match quote {
-                    IdentQuote::Backtick => {},
-                    _ => panic!("Expected Backtick quote"),
-                }
+                assert_eq!(quote.quote("products"), "`products`");
             }
             _ => panic!("Expected SQL variant"),
         }

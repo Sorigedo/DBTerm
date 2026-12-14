@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDbToolVisible } from '../src/components/DbTools/dbToolsCatalogStrategy.ts'
 
 const root = process.cwd()
 const frontendRoots = [
@@ -109,26 +110,6 @@ function extractToolCatalog() {
     }
   }
   return tools
-}
-
-function evalToolShow(expr, connType) {
-  const isMysql = ['mysql', 'mariadb', 'tidb', 'oceanBase'].includes(connType)
-  const isMysqlNative = ['mysql', 'mariadb'].includes(connType)
-  const isPg = ['postgres', 'kingBase', 'openGauss'].includes(connType)
-  const isCall = [...expr.matchAll(/is\(([^)]+)\)/g)].map((m) => {
-    return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1])
-  }).flat()
-
-  if (expr === 'any') return true
-  if (expr === 'isMysql') return isMysql
-  if (expr === 'isMysqlNative') return isMysqlNative
-  if (expr === 'isPg') return isPg
-  if (isCall.length > 0 && !expr.includes('=>')) return isCall.includes(connType)
-  if (expr.includes('isMysql(c)') && expr.includes('isPg(c)')) return isMysql || isPg
-  if (expr.includes('isMysql(c)')) return isMysql
-  if (expr.includes('isPg(c)')) return isPg
-  if (isCall.length > 0) return isCall.includes(connType)
-  return false
 }
 
 function extractSwitchCases(file) {
@@ -346,7 +327,7 @@ function main() {
     catalog.map((t) => [
       `${t.label} (${t.tool})`,
       t.cat,
-      ...connTypes.map((c) => evalToolShow(t.showExpr, c) ? '✓' : ''),
+      ...connTypes.map((c) => isDbToolVisible(c, t.tool) ? '✓' : ''),
     ]),
   ))
   report.push('')

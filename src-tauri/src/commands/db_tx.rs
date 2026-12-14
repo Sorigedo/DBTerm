@@ -17,22 +17,13 @@ use crate::{
     storage::StorageState,
     tracing_utils::Timer,
 };
-use super::duckdb::{DuckPool, DuckConnState, execute_retained, get_duck_lib_path_pub, get_or_open_pub};
-use super::sqlserver::{SsPool, SsEntry, get_entry as get_ss_entry, query_on_entry};
-use super::oracle::{OracleTxPool, oracle_begin_tx, oracle_exec_in_tx, oracle_commit_tx, oracle_rollback_tx};
+use super::oracle::OracleTxPool;
 use super::driver::DriverRegistry;
+mod strategy;
+use strategy::FinishOutcome;
+pub use strategy::TxConn;
 
 // ── 事务连接类型 ─────────────────────────────────────────────────────────────
-
-pub enum TxConn {
-    MySql(sqlx::mysql::MySqlConnection),
-    Pg(sqlx::postgres::PgConnection),
-    Sqlite(sqlx::sqlite::SqliteConnection),
-    // Native transactions retain dedicated handles; Oracle retains its separate transaction-pool ID.
-    Duckdb(Arc<AsyncMutex<DuckConnState>>),
-    SqlServer(Arc<AsyncMutex<SsEntry>>),
-    Oracle(String),
-}
 
 #[allow(dead_code)]
 pub struct ActiveTx {
@@ -81,176 +72,22 @@ async fn load_conn(
     Ok((config, password))
 }
 
-const CLIENT_TAG: &str = "/* DBTerm */";
-fn tag(s: &str) -> String { format!("{CLIENT_TAG} {s}") }
-
 /// Classify only. Execute the original text, never a reserialized AST.
 fn validate_manual_tx_sql(sql: &str, kind: &ConnType) -> Result<(), String> {
-    use sqlparser::{ast::Statement, dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect, MsSqlDialect, DuckDbDialect}, parser::Parser};
-    let mysql = matches!(kind, ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase);
-    // These comments contain executable MySQL/MariaDB statements but generic parsers skip them.
-    if mysql && (sql.contains("/*!") || sql.contains("/*M!")) {
-        return Err("手动事务中不支持可执行版本注释；已拒绝执行，请先明确提交或回滚".into());
-    }
-    let dialect: Box<dyn Dialect> = match kind {
-        ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => Box::new(MySqlDialect {}),
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => Box::new(PostgreSqlDialect {}),
-        ConnType::Sqlite => Box::new(SQLiteDialect {}),
-        ConnType::SqlServer => Box::new(MsSqlDialect {}),
-        ConnType::Duckdb => Box::new(DuckDbDialect {}),
-        _ => Box::new(GenericDialect {}),
-    };
-    let statements = Parser::parse_sql(dialect.as_ref(), sql)
-        .map_err(|e| format!("无法安全解析手动事务语句，已拒绝执行（原 SQL 未修改）: {e}"))?;
-    if statements.len() != 1 {
-        return Err("事务执行入口仅接受单条语句；请逐条执行，并使用事务按钮或独立 BEGIN/COMMIT/ROLLBACK 控制边界".into());
-    }
-    let statement = &statements[0];
-    if matches!(statement, Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }) {
-        return Err("请使用事务按钮或独立 BEGIN/COMMIT/ROLLBACK 控制边界，已拒绝在事务查询内隐式改变状态".into());
-    }
-    // MySQL/Oracle DDL implicitly commits. SQL Server dynamic commands may end a transaction.
-    if (mysql || matches!(kind, ConnType::Oracle | ConnType::SqlServer))
-        && !matches!(statement, Statement::Query(_) | Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) | Statement::Merge { .. }) {
-        return Err("当前手动事务仅支持查询与普通增删改；DDL、SET、存储程序及动态命令可能隐式提交，已拒绝执行。请先明确提交或回滚后单独执行原 SQL".into());
-    }
-    Ok(())
+    strategy::validate_manual_tx_sql(sql, kind)
 }
 
-// Reuse canonical connectors so transaction TLS/SSH/session policy cannot drift.
-use super::query::{mysql_connect as open_mysql, pg_connect as open_pg};
+#[cfg(test)]
+use strategy::FinishOutcome as PgFinishOutcome;
 
-// ── 执行任意查询并转换为 QueryResult ─────────────────────────────────────────
-
-async fn run_on_mysql(
-    conn: &mut sqlx::mysql::MySqlConnection,
-    sql: &str,
-) -> Result<QueryResult, String> {
-    let tagged = tag(sql);
-    let t0 = Instant::now();
-
-    if !crate::commands::query::is_query_stmt(sql) {
-        let affected = if crate::commands::query::needs_text_protocol(sql) {
-            use sqlx::Executor;
-            conn.execute(sqlx::raw_sql(&tagged)).await
-                .map(|r| r.rows_affected())
-                .map_err(|e| format!("{e}"))?
-        } else {
-            sqlx::query(&tagged).execute(&mut *conn).await
-                .map(|r| r.rows_affected())
-                .map_err(|e| format!("{e}"))?
-        };
-        return Ok(QueryResult {
-            columns: vec![], rows: vec![],
-            rows_affected: affected, execution_time_ms: t0.elapsed().as_millis() as u64,
-            truncated: false, is_select: false,
-        });
-    }
-
-    let (mut columns, rows) = super::query::collect_query_rows(
-        sqlx::query(&tagged).fetch(&mut *conn), super::query::mysql_cell,
-    ).await?;
-    if columns.is_empty() {
-        use sqlx::{Executor, Column};
-        columns = (&mut *conn).describe(&tagged).await
-            .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-    }
-    let row_count = rows.len() as u64;
-    Ok(QueryResult { columns, rows, rows_affected: row_count, execution_time_ms: t0.elapsed().as_millis() as u64, truncated: false, is_select: true })
+#[cfg(test)]
+async fn run_on_pg(conn: &mut sqlx::postgres::PgConnection, sql: &str) -> Result<QueryResult, String> {
+    strategy::postgres::execute(conn, sql).await
 }
 
-async fn mysql_exec_text(conn: &mut sqlx::mysql::MySqlConnection, sql: &str) -> Result<(), String> {
-    use sqlx::Executor;
-    conn.execute(sqlx::raw_sql(sql)).await
-        .map(|_| ())
-        .map_err(|e| format!("{e}"))
-}
-
-fn is_mysql_transaction_preamble(text: &str) -> bool {
-    let normalized = text.trim().trim_end_matches(';').split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
-    let text = normalized.as_str();
-    let safe_cleanup = matches!(text, "COMMIT" | "COMMIT WORK" | "ROLLBACK" | "ROLLBACK WORK");
-    let safe_session_setup = text.starts_with("SET ") || text.starts_with("USE ");
-    let safe_read = text.starts_with("SELECT ") || text == "SELECT";
-    let temporary_table = text.starts_with("CREATE TEMPORARY TABLE ")
-        || text.starts_with("DROP TEMPORARY TABLE ");
-    let temporary_stage_insert = text.starts_with("INSERT INTO TMP_PAYMENT_HISTORY_EXPECTED ")
-        || text.starts_with("INSERT INTO TMP_PAYMENT_HISTORY_EXPECTED(");
-    safe_cleanup || safe_session_setup || safe_read || temporary_table || temporary_stage_insert
-}
-
-async fn run_on_pg(
-    conn: &mut sqlx::postgres::PgConnection,
-    sql: &str,
-) -> Result<QueryResult, String> {
-    let tagged = tag(sql);
-    let t0 = Instant::now();
-
-    if !crate::commands::query::is_query_stmt(sql) {
-        let affected = sqlx::query(&tagged)
-            .execute(&mut *conn).await
-            .map(|r| r.rows_affected())
-            .map_err(|e| format!("{e}"))?;
-        return Ok(QueryResult {
-            columns: vec![], rows: vec![],
-            rows_affected: affected, execution_time_ms: t0.elapsed().as_millis() as u64,
-            truncated: false, is_select: false,
-        });
-    }
-
-    let (mut columns, rows) = super::query::collect_query_rows(
-        sqlx::query(&tagged).fetch(&mut *conn), super::query::pg_cell,
-    ).await?;
-    if columns.is_empty() {
-        use sqlx::{Executor, Column};
-        columns = (&mut *conn).describe(&tagged).await
-            .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-    }
-    Ok(QueryResult { columns, rows, rows_affected: 0, execution_time_ms: t0.elapsed().as_millis() as u64, truncated: false, is_select: true })
-}
-
-async fn open_sqlite(config: &ConnConfig) -> Result<sqlx::sqlite::SqliteConnection, String> {
-    use crate::commands::query::sqlite_url;
-    use sqlx::{ConnectOptions, Connection, sqlite::{SqliteConnectOptions, SqliteConnection}};
-    use std::str::FromStr;
-    let url = sqlite_url(config)?;
-    let opts = SqliteConnectOptions::from_str(&url)
-        .map_err(|e| format!("SQLite URL 解析失败: {e}"))?
-        .log_statements(log::LevelFilter::Off);
-    SqliteConnection::connect_with(&opts).await
-        .map_err(|e| format!("SQLite 连接失败: {e}"))
-}
-
-async fn run_on_sqlite(
-    conn: &mut sqlx::sqlite::SqliteConnection,
-    sql:  &str,
-) -> Result<QueryResult, String> {
-    let t0 = Instant::now();
-
-    if !crate::commands::query::is_query_stmt(sql) {
-        let affected = sqlx::query(sql)
-            .execute(&mut *conn).await
-            .map(|r| r.rows_affected())
-            .map_err(|e| format!("{e}"))?;
-        return Ok(QueryResult {
-            columns: vec![], rows: vec![], rows_affected: affected,
-            execution_time_ms: t0.elapsed().as_millis() as u64,
-            truncated: false, is_select: false,
-        });
-    }
-
-    let (mut columns, rows) = super::query::collect_query_rows(
-        sqlx::query(sql).fetch(&mut *conn), super::query::sqlite_cell,
-    ).await?;
-    if columns.is_empty() {
-        use sqlx::{Executor, Column};
-        columns = (&mut *conn).describe(sql).await
-            .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-    }
-    Ok(QueryResult { columns, rows, rows_affected: 0, execution_time_ms: t0.elapsed().as_millis() as u64, truncated: false, is_select: true })
+#[cfg(test)]
+async fn finish_pg_transaction(conn: &mut sqlx::postgres::PgConnection, commit: bool) -> Result<PgFinishOutcome, String> {
+    strategy::postgres::finish(conn, commit).await
 }
 
 // ── Tauri 命令 ────────────────────────────────────────────────────────────────
@@ -281,100 +118,20 @@ pub async fn db_begin_tx(
 
     let (mut config, password) = load_conn(&id, &storage).await?;
     let selected_schema = super::query::apply_selected_query_target(&mut config, database.as_deref())?;
-    let pwd = password.as_deref();
     let preamble = preamble.unwrap_or_default();
     // 只读连接：事务整体以 READ ONLY 起，写操作由引擎直接拒绝（最强保证）
     let read_only = config.read_only == Some(true);
-
-    let mut tunnel_guard = None;
-    let conn = match config.conn_type {
-        ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
-            if let Some(db) = database.as_deref().filter(|s| !s.is_empty()) {
-                config.database = Some(db.to_string());
-            }
-            let (mut c, tunnel) = open_mysql(&config, pwd).await?;
-            tunnel_guard = tunnel;
-            if let Some(db) = config.database.as_deref().filter(|s| !s.is_empty()) {
-                mysql_exec_text(&mut c, &format!("USE `{}`", db.replace('`', "``"))).await
-                    .map_err(|e| format!("切换数据库失败: {e}"))?;
-            }
-            for stmt in &preamble {
-                let text = super::query::strip_leading_comments(stmt)
-                    .trim()
-                    .trim_end_matches(';')
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_uppercase();
-                if !is_mysql_transaction_preamble(&text) {
-                    return Err("事务前置语句不在安全白名单中；仅支持 SET / USE / SELECT / 临时表 DDL / 指定临时审计表写入 / COMMIT / ROLLBACK".to_string());
-                }
-                mysql_exec_text(&mut c, stmt).await
-                    .map_err(|e| format!("事务前置语句失败: {e}"))?;
-            }
-            let begin = if read_only { "START TRANSACTION READ ONLY" } else { "BEGIN" };
-            mysql_exec_text(&mut c, begin).await
-                .map_err(|e| format!("BEGIN 失败: {e}"))?;
-            TxConn::MySql(c)
-        }
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
-            if !preamble.is_empty() { return Err("当前数据库不支持事务前置语句".to_string()); }
-            let (mut c, tunnel) = open_pg(&config, pwd).await?;
-            tunnel_guard = tunnel;
-            if let Some(schema) = database.as_deref().filter(|s| !s.is_empty()) {
-                let safe_schema = schema.replace('"', "\"\"");
-                sqlx::query(&format!("SET search_path TO \"{safe_schema}\"")).execute(&mut c).await
-                    .map_err(|e| format!("切换 schema 失败: {e}"))?;
-            }
-            let begin = if read_only { "BEGIN READ ONLY" } else { "BEGIN" };
-            sqlx::query(begin).execute(&mut c).await
-                .map_err(|e| format!("BEGIN 失败: {e}"))?;
-            TxConn::Pg(c)
-        }
-        ConnType::Sqlite => {
-            if !preamble.is_empty() { return Err("当前数据库不支持事务前置语句".to_string()); }
-            let mut c = open_sqlite(&config).await?;
-            if read_only {
-                // 只读：query_only 阻止任何写；用 DEFERRED BEGIN（不抢写锁）
-                sqlx::query("PRAGMA query_only=ON").execute(&mut c).await
-                    .map_err(|e| format!("设置只读失败: {e}"))?;
-                sqlx::query("BEGIN").execute(&mut c).await
-                    .map_err(|e| format!("BEGIN 失败: {e}"))?;
-            } else {
-                // BEGIN IMMEDIATE 立即获取写锁，避免 SQLITE_BUSY 在 COMMIT 时突发
-                sqlx::query("BEGIN IMMEDIATE").execute(&mut c).await
-                    .map_err(|e| format!("BEGIN IMMEDIATE 失败: {e}"))?;
-            }
-            TxConn::Sqlite(c)
-        }
-        ConnType::Duckdb => {
-            if !preamble.is_empty() { return Err("当前数据库不支持事务前置语句".to_string()); }
-            let lib_path = get_duck_lib_path_pub(&registry).await?;
-            // Dedicated native connection: ordinary pooled queries must not join this transaction.
-            let dedicated: DuckPool = Arc::new(AsyncMutex::new(HashMap::new()));
-            let handle = get_or_open_pub(&id, &config, &dedicated, &lib_path).await?;
-            if let Some(catalog) = selected_schema {
-                super::duckdb::select_retained_catalog(Arc::clone(&handle), catalog).await?;
-            }
-            execute_retained(Arc::clone(&handle), "BEGIN".into(), None).await
-                .map_err(|e| format!("BEGIN 失败: {e}"))?;
-            TxConn::Duckdb(handle)
-        }
-        ConnType::SqlServer => {
-            if !preamble.is_empty() { return Err("当前数据库不支持事务前置语句".to_string()); }
-            let dedicated_pool: SsPool = Arc::new(AsyncMutex::new(HashMap::new()));
-            let entry = get_ss_entry(&id, &dedicated_pool, &config, password.as_deref()).await?;
-            query_on_entry(&entry, "BEGIN TRANSACTION").await
-                .map_err(|e| format!("BEGIN TRANSACTION 失败: {e}"))?;
-            TxConn::SqlServer(entry)
-        }
-        ConnType::Oracle => {
-            if !preamble.is_empty() { return Err("当前数据库不支持事务前置语句".to_string()); }
-            oracle_begin_tx(id.clone(), config, password, &*registry, &oracle_tx_pool, selected_schema).await?;
-            TxConn::Oracle(id.clone())
-        }
-        _ => return Err("此连接类型不支持手动事务".to_string()),
-    };
+    let (conn, tunnel_guard) = strategy::begin(
+        &id,
+        config,
+        password,
+        database,
+        preamble,
+        read_only,
+        selected_schema,
+        &registry,
+        &oracle_tx_pool,
+    ).await?;
 
     // 二次检查：并发 begin 时避免覆盖（极小概率，但保持与池一致的语义）
     let mut guard = tx_state.lock().await;
@@ -420,14 +177,7 @@ async fn execute_transaction(id:String,sql:String,cancel_token:Option<String>,ro
         tokio::select!{biased; _=rx=>return Err("查询已取消；排队语句未执行，原事务保持不变".into()),guard=tx_arc.lock()=>guard}
     }else{tx_arc.lock().await};
 
-    let tx_kind = match &tx.conn {
-        TxConn::MySql(_) => ConnType::Mysql,
-        TxConn::Pg(_) => ConnType::Postgres,
-        TxConn::Sqlite(_) => ConnType::Sqlite,
-        TxConn::Duckdb(_) => ConnType::Duckdb,
-        TxConn::SqlServer(_) => ConnType::SqlServer,
-        TxConn::Oracle(_) => ConnType::Oracle,
-    };
+    let tx_kind = strategy::conn_type(&tx.conn);
     validate_manual_tx_sql(&sql, &tx_kind)?;
     // 只读事务沿用普通查询的 fail-closed 规则。SQL Server/ClickHouse/DuckDB
     // 依赖应用层保护，WITH/EXPLAIN 前缀不能绕过 DML 关键字检查。
@@ -438,21 +188,7 @@ async fn execute_transaction(id:String,sql:String,cancel_token:Option<String>,ro
 
     let (sql, limit_applied) = super::query::apply_query_row_limit(&sql, row_limit, &tx_kind);
     let pg_cancel=match &tx.conn{TxConn::Pg(conn)=>Some(conn.cancel_token()),_=>None};
-    let run = async {
-        match &mut tx.conn {
-            TxConn::MySql(conn)    => run_on_mysql(conn, &sql).await,
-            TxConn::Pg(conn)       => run_on_pg(conn, &sql).await,
-            TxConn::Sqlite(conn)   => run_on_sqlite(conn, &sql).await,
-            TxConn::Duckdb(handle) => {
-                execute_retained(Arc::clone(handle), sql.clone(), None).await
-            }
-            TxConn::SqlServer(entry) => query_on_entry(entry, &sql).await,
-            TxConn::Oracle(conn_id) => {
-                let conn_id = conn_id.clone();
-                oracle_exec_in_tx(&conn_id, sql, &oracle_tx_pool, Instant::now()).await
-            }
-        }
-    };
+    let run = strategy::execute(&mut tx.conn, sql, oracle_tx_pool);
     let mut cancelled = false;
     let result = if let Some(rx) = abort_rx {
         if let Some(token)=pg_cancel{
@@ -474,30 +210,12 @@ async fn execute_transaction(id:String,sql:String,cancel_token:Option<String>,ro
         if map.get(&id).is_some_and(|current| Arc::ptr_eq(current, &tx_arc)) { map.remove(&id); }
         drop(map);
         if let TxConn::Oracle(native_id) = &tx.conn {
-            if let Err(error) = oracle_rollback_tx(native_id, &oracle_tx_pool).await {
+            if let Err(error) = strategy::rollback_oracle(native_id, oracle_tx_pool).await {
                 return Err(format!("查询已取消；Oracle 回滚未确认: {error}；请核查数据库，勿重复写入"));
             }
         }
     }
     result.map(|mut result| { result.truncated = limit_applied; result })
-}
-
-enum PgFinishOutcome { Finished, RolledBack }
-
-async fn finish_pg_transaction(conn:&mut sqlx::postgres::PgConnection,commit:bool)->Result<PgFinishOutcome,String>{
-    if commit {
-        // PostgreSQL acknowledges COMMIT on an aborted transaction with ROLLBACK.
-        // SQLx QueryResult discards that command tag, so check before finalizing.
-        if let Err(error)=sqlx::query("SELECT 1").execute(&mut *conn).await {
-            if error.as_database_error().and_then(|e|e.code()).is_some_and(|code|code=="25P02") {
-                sqlx::query("ROLLBACK").execute(&mut *conn).await.map_err(|e|format!("失败事务回滚未确认: {e}"))?;
-                return Ok(PgFinishOutcome::RolledBack)
-            }
-            return Err(error.to_string())
-        }
-    }
-    sqlx::query(if commit{"COMMIT"}else{"ROLLBACK"}).execute(&mut *conn).await.map_err(|e|e.to_string())?;
-    Ok(PgFinishOutcome::Finished)
 }
 
 async fn finish_transaction(id: &str, state: &TxState, oracle: &OracleTxPool, commit: bool) -> Result<(), String> {
@@ -508,21 +226,14 @@ async fn finish_transaction(id: &str, state: &TxState, oracle: &OracleTxPool, co
     ensure_current_transaction(state, id, &expected).await?;
     let mut tx = expected.lock().await;
     let sql = if commit { "COMMIT" } else { "ROLLBACK" };
-    let mut confirmed_rollback=false;
-    let result = match &mut tx.conn {
-        TxConn::MySql(conn) => mysql_exec_text(conn, sql).await,
-        TxConn::Pg(conn) => finish_pg_transaction(conn,commit).await.map(|outcome|{confirmed_rollback=matches!(outcome,PgFinishOutcome::RolledBack);}),
-        TxConn::Sqlite(conn) => sqlx::query(sql).execute(conn).await.map(|_| ()).map_err(|e| e.to_string()),
-        TxConn::Duckdb(handle) => execute_retained(Arc::clone(handle), sql.into(), None).await.map(|_| ()),
-        TxConn::SqlServer(entry) => query_on_entry(entry, &format!("{sql} TRANSACTION")).await.map(|_| ()),
-        TxConn::Oracle(conn_id) => if commit { oracle_commit_tx(conn_id, oracle).await } else { oracle_rollback_tx(conn_id, oracle).await },
-    };
+    let result = strategy::finish(&mut tx.conn, commit, oracle).await;
+    let confirmed_rollback = matches!(&result, Ok(FinishOutcome::RolledBack));
     // Keep the old identity registered until its operation completes. Errors must
     // not permit another queued SQL statement to run on an uncertain connection.
     let mut map = state.lock().await;
     if map.get(id).is_some_and(|current| Arc::ptr_eq(current, &expected)) { map.remove(id); }
     if confirmed_rollback{return Err("DBTERM_TX_ROLLED_BACK:事务此前发生错误，PostgreSQL 已回滚，本次未提交任何变更".into())}
-    result.map_err(|e| format!("{sql} 未得到成功确认: {e}；结果不确定，请核查数据库，勿重复写入"))
+    result.map(|_| ()).map_err(|e| format!("{sql} 未得到成功确认: {e}；结果不确定，请核查数据库，勿重复写入"))
 }
 
 /// Roll back and release a connection's retained manual transaction before its
@@ -535,7 +246,7 @@ pub async fn cleanup_connection_transaction(id: &str, state: &TxState, oracle: &
     // Oracle transactions can be opened through the Oracle transaction path
     // independently of the generic transaction map.
     if oracle.contains(id)? {
-        oracle_rollback_tx(id, oracle).await?;
+        strategy::rollback_oracle(id, oracle).await?;
     }
     Ok(())
 }
@@ -590,7 +301,7 @@ async fn cleanup_stale_transactions(state: &TxState, oracle: Option<&OracleTxPoo
         // connection; never remove Oracle without access to the actual pool.
         if let TxConn::Oracle(native_id) = &tx.conn {
             let Some(pool) = oracle else { continue; };
-            if let Err(error) = oracle_rollback_tx(native_id, pool).await {
+            if let Err(error) = strategy::rollback_oracle(native_id, pool).await {
                 tracing::warn!("Oracle idle rollback unconfirmed: {error}");
             }
         }
@@ -609,6 +320,31 @@ pub async fn db_cleanup_stale_tx(tx_state: State<'_, TxState>, oracle_tx_pool: S
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::{duckdb::DuckConnState, sqlserver::SsEntry};
+    use crate::commands::query::{mysql_connect as open_mysql, pg_connect as open_pg};
+
+    #[test]
+    fn transaction_engine_selection_preserves_supported_database_groups() {
+        use crate::models::ConnType;
+        use super::strategy::{transaction_engine, TransactionEngine};
+
+        for kind in [ConnType::Mysql, ConnType::Mariadb, ConnType::Tidb, ConnType::OceanBase] {
+            assert_eq!(transaction_engine(&kind), Some(TransactionEngine::MySql));
+        }
+        for kind in [ConnType::Postgres, ConnType::KingBase, ConnType::OpenGauss] {
+            assert_eq!(transaction_engine(&kind), Some(TransactionEngine::Postgres));
+        }
+        assert_eq!(transaction_engine(&ConnType::Sqlite), Some(TransactionEngine::Sqlite));
+        assert_eq!(transaction_engine(&ConnType::Duckdb), Some(TransactionEngine::DuckDb));
+        assert_eq!(transaction_engine(&ConnType::SqlServer), Some(TransactionEngine::SqlServer));
+        assert_eq!(transaction_engine(&ConnType::Oracle), Some(TransactionEngine::Oracle));
+        assert_eq!(transaction_engine(&ConnType::Local), None);
+        assert_eq!(transaction_engine(&ConnType::Ssh), None);
+        assert_eq!(transaction_engine(&ConnType::Redis), None);
+        assert_eq!(transaction_engine(&ConnType::ClickHouse), None);
+        assert_eq!(transaction_engine(&ConnType::Mongodb), None);
+    }
+
     #[test]
     fn manual_tx_rejects_implicit_commit_controls_and_multiple_statements() {
         for sql in ["ALTER TABLE t ADD COLUMN c INT", "CREATE TEMPORARY TABLE x(id INT)", "SET autocommit=1", "COMMIT", "CALL p()", "EXECUTE prepared", "SELECT 1; COMMIT", "/*! COMMIT */ SELECT 1"] {
@@ -619,6 +355,36 @@ mod tests {
         }
         assert!(super::validate_manual_tx_sql("CREATE TABLE x(id INT)", &crate::models::ConnType::Postgres).is_ok());
         assert!(super::validate_manual_tx_sql("CREATE TABLE x(id INT)", &crate::models::ConnType::Sqlite).is_ok());
+    }
+
+    #[test]
+    fn manual_tx_validation_routes_each_engine_to_its_strategy() {
+        use crate::models::ConnType;
+
+        for kind in [ConnType::Mysql, ConnType::Mariadb, ConnType::Tidb, ConnType::OceanBase] {
+            assert!(strategy::validate_manual_tx_sql("SELECT 1", &kind).is_ok());
+            assert!(strategy::validate_manual_tx_sql("CREATE TABLE t(id INT)", &kind).is_err());
+            assert!(strategy::validate_manual_tx_sql("/*!40101 SET @x = 1 */ SELECT 1", &kind).is_err());
+        }
+
+        assert!(strategy::validate_manual_tx_sql("SELECT 1", &ConnType::Oracle).is_ok());
+        assert!(strategy::validate_manual_tx_sql("CREATE TABLE t(id INT)", &ConnType::Oracle).is_err());
+
+        assert!(strategy::validate_manual_tx_sql("SELECT 1", &ConnType::SqlServer).is_ok());
+        assert!(strategy::validate_manual_tx_sql("EXEC sp_executesql N'SELECT 1'", &ConnType::SqlServer).is_err());
+        assert!(strategy::validate_manual_tx_sql("EXECUTE (N'SELECT 1')", &ConnType::SqlServer).is_err());
+    }
+
+    #[test]
+    fn manual_tx_validation_preserves_non_implicit_commit_engine_rules() {
+        use crate::models::ConnType;
+
+        for kind in [ConnType::Postgres, ConnType::KingBase, ConnType::OpenGauss] {
+            assert!(strategy::validate_manual_tx_sql("CREATE TABLE t(id INT)", &kind).is_ok());
+            assert!(strategy::validate_manual_tx_sql("SET search_path TO app", &kind).is_ok());
+        }
+        assert!(strategy::validate_manual_tx_sql("CREATE TABLE t(id INT)", &ConnType::Sqlite).is_ok());
+        assert!(strategy::validate_manual_tx_sql("CREATE TABLE t(id INT)", &ConnType::Duckdb).is_ok());
     }
     use super::*;
 
@@ -633,7 +399,7 @@ mod tests {
             "CREATE TEMPORARY TABLE tmp_payment_history_source ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci AS SELECT x.* FROM source x",
             "INSERT INTO tmp_payment_history_expected (id, operation_no) SELECT x.id, x.operation_no FROM tmp_payment_history_source x WHERE x.blocking_reason = ''",
         ] {
-            assert!(is_mysql_transaction_preamble(sql), "should allow: {sql}");
+            assert!(strategy::mysql::is_transaction_preamble(sql), "should allow: {sql}");
         }
         for sql in [
             "CREATE TABLE permanent_table (id INT)",
@@ -642,7 +408,7 @@ mod tests {
             "UPDATE mc_order_payment SET state = 'DONE'",
             "DELETE FROM mc_order_payment",
         ] {
-            assert!(!is_mysql_transaction_preamble(sql), "should reject: {sql}");
+            assert!(!strategy::mysql::is_transaction_preamble(sql), "should reject: {sql}");
         }
     }
     use std::time::{Duration, Instant};
@@ -720,7 +486,7 @@ mod tests {
     async fn empty_sqlite_transaction_result_preserves_column_names() {
         use sqlx::Connection;
         let mut conn = sqlx::SqliteConnection::connect(":memory:").await.unwrap();
-        let result = run_on_sqlite(&mut conn, "SELECT 1 AS value WHERE 0").await.unwrap();
+        let result = strategy::sqlite::execute(&mut conn, "SELECT 1 AS value WHERE 0").await.unwrap();
         assert_eq!(result.columns, vec!["value"]);
         assert!(result.rows.is_empty());
         assert!(result.is_select);
@@ -728,9 +494,9 @@ mod tests {
 
     #[test]
     fn test_tag_sql() {
-        assert_eq!(tag("SELECT 1"), "/* DBTerm */ SELECT 1");
-        assert_eq!(tag("BEGIN"), "/* DBTerm */ BEGIN");
-        assert_eq!(tag(""), "/* DBTerm */ ");
+        assert_eq!(strategy::tag("SELECT 1"), "/* DBTerm */ SELECT 1");
+        assert_eq!(strategy::tag("BEGIN"), "/* DBTerm */ BEGIN");
+        assert_eq!(strategy::tag(""), "/* DBTerm */ ");
     }
 
     #[test]

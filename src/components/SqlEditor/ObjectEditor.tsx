@@ -64,7 +64,7 @@ import { requireProdConfirm } from '../../stores/confirmStore'
 import EnvWatermark from '../common/EnvWatermark'
 import { notifySchemaChanged } from '../../utils/schemaRefresh'
 import { qid } from '../../utils/objectEditor'
-import { tableRef, dialectFamily } from '../../utils/sqlDialect'
+import { selectObjectEditorStrategy } from './objectEditorStrategy'
 import { sqlHighlight } from '../../utils/sqlHighlight'
 import { isModEvent, modLabel, matchShortcut, displayShortcutStr, SHORTCUT_DEFS } from '../../utils/shortcuts'
 import { registerObjectSave, unregisterObjectSave } from '../../utils/objectSaveRegistry'
@@ -130,6 +130,7 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
   const appColorScheme = useSettingsStore((s) => s.appColorScheme)
   const connections = useAppStore((s) => s.connections)
   const envConn = connections.find((c) => c.id === connectionId)
+  const objectStrategy = useMemo(() => selectObjectEditorStrategy(connType), [connType])
   const connName = envConn?.name ?? connectionId
   const isDark = appColorScheme === 'dark'
     || (appColorScheme === 'system' && typeof window !== 'undefined'
@@ -391,7 +392,7 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
         replacedExisting = true
       }
       if (sqliteViewReplace && draft) {
-        await invoke('execute_query', { id: connectionId, sql: `DROP VIEW IF EXISTS ${qid(connType, draft.name)}` })
+        await invoke('execute_query', { id: connectionId, sql: objectStrategy.objectDeleteSql(draft.objType, draft.name)! })
         replacedExisting = true
       }
       await invoke('execute_query', { id: connectionId, sql: execSql, database: targetSchema || undefined })
@@ -421,7 +422,7 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
     } finally {
       setSaving(false)
     }
-  }, [ddl, saving, connectionId, currentSchema, draft, tabId, setTabDirty, envConn, connType])
+  }, [ddl, saving, connectionId, currentSchema, draft, tabId, setTabDirty, envConn, connType, objectStrategy])
 
   // 注册保存句柄：关闭确认弹窗的「保存并关闭」会调用它
   useEffect(() => {
@@ -556,36 +557,15 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
     const st = useAppStore.getState()
     const newTabId = st.openQueryTab(connectionId)
     if (currentSchema) st.setPendingSchema(newTabId, currentSchema)
-    // schema 限定 + 方言化（mssql TOP / oracle FETCH FIRST·FROM DUAL·BEGIN-END / mssql EXEC）
-    const ref = tableRef(connType, currentSchema, name)
-    const fam = dialectFamily(connType)
-    const isOracle = connType === 'oracle'
     if (draft.objType === 'view') {
-      const sql = fam === 'mssql' ? `SELECT TOP 100 * FROM ${ref};`
-        : isOracle ? `SELECT * FROM ${ref} FETCH FIRST 100 ROWS ONLY;`
-        : `SELECT * FROM ${ref} LIMIT 100;`
-      st.setPendingFill(newTabId, sql)
+      st.setPendingFill(newTabId, objectStrategy.viewDataPreview(currentSchema, name))
       return
     }
     // 函数/存过：用 snippet 模板，${/* 参数 类型 */} 为可输入即替换的占位（类 IDE 入参提示），Tab 跳下一个
     const params = parseRoutineParams(ddl, draft.objType)
-    const args = params.map((p) => p.mode === 'OUT'
-      ? `@_out_${p.name}`
-      : `\${/* ${p.name} ${p.type} */}`).join(', ')
-    let tpl: string
-    if (draft.objType === 'function') {
-      tpl = isOracle
-        ? `SELECT ${ref}(${args}) AS 返回值 FROM DUAL;`
-        : `SELECT ${ref}(${args}) AS 返回值;`
-    } else if (isOracle) {
-      tpl = `BEGIN\n  ${ref}(${args});\nEND;`
-    } else if (fam === 'mssql') {
-      tpl = `EXEC ${ref} ${args};`
-    } else {
-      tpl = `CALL ${ref}(${args});`
-    }
+    const tpl = objectStrategy.routineInvocationSnippet(draft.objType, currentSchema, name, params)
     st.setPendingSnippet(newTabId, tpl)
-  }, [draft, ddl, connType, connectionId, currentSchema])
+  }, [draft, ddl, connType, connectionId, currentSchema, objectStrategy])
 
   // 参数弹窗「执行」
   const runWithParams = useCallback(async () => {

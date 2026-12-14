@@ -28,6 +28,7 @@ import BackupPanel from '../DbTools/BackupPanel'
 import MigrationWizard from '../DbTools/MigrationWizard'
 import DataDictPanel from '../DbTools/DataDictPanel'
 import DataDiffPanel from '../DbTools/DataDiffPanel'
+import { supportsDataDiff } from '../DbTools/dataDiffState'
 import StructureDiffPanel from '../DbTools/StructureDiffPanel'
 import { toast } from '../../stores/toastStore'
 import { onSchemaChanged, notifySchemaChanged, onOpenDbTool } from '../../utils/schemaRefresh'
@@ -36,7 +37,8 @@ import ViewWizard from '../DbTools/ViewWizard'
 import RoutineWizard from '../DbTools/RoutineWizard'
 import { openEditObject, prettyViewDdl, prettyRoutineDdl } from '../../utils/objectEditor'
 import { normalizeMysqlDdlForDisplay } from '../../utils/mysqlDdlDisplay'
-import { qid, tableRef, supportsShowStatements, supportsMyMaintenance, supportsOptimizeTable, checkTableSql, previewSelect, buildIndexSql, MIGRATABLE_DB_TYPES } from '../../utils/sqlDialect'
+import { tableRef, supportsMyMaintenance, supportsOptimizeTable, checkTableSql, buildIndexSql, MIGRATABLE_DB_TYPES } from '../../utils/sqlDialect'
+import { selectSchemaBrowserStrategy } from './schemaBrowserStrategy'
 import { toolsFor } from '../DbTools/dbToolsCatalog'
 import { useDbToolsStore } from '../../stores/dbToolsStore'
 import { clampIntoViewport } from '../../utils/menuClamp'
@@ -428,8 +430,8 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
     setPendingFill(tabId, sql)
   }
   // 标识符引号 / 表引用：走共享方言层（按 connType 选 backtick/双引号/方括号），禁止本地写死反引号
+  const schemaStrategy = selectSchemaBrowserStrategy(connType)
   const tref = (name: string) => tableRef(connType, schema, name)
-  const localRef = (name: string) => qid(connType, name)
 
   function openTableData(name: string) {
     // 打开表数据：独立的数据网格标签页（每张表一个 tab）
@@ -522,12 +524,11 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
       const fails: string[] = []
       for (const name of dropList) {
         try {
-          if (category === 'views') {
-            await invoke('execute_query', { id: connectionId, sql: `DROP VIEW ${tref(name)};` })
-          } else if (category === 'functions') {
-            await invoke('execute_query', { id: connectionId, sql: `DROP FUNCTION ${tref(name)};` })
-          } else if (category === 'procedures') {
-            await invoke('execute_query', { id: connectionId, sql: `DROP PROCEDURE ${tref(name)};` })
+          if (category === 'views' || category === 'functions' || category === 'procedures') {
+            const kind = category === 'views' ? 'view' : category === 'functions' ? 'function' : 'procedure'
+            const sql = schemaStrategy.dropObject(kind, schema, name)
+            if (!sql) throw new Error(`${catLabel}删除不受支持`)
+            await invoke('execute_query', { id: connectionId, sql })
           } else {
             await invoke('db_drop_table', { id: connectionId, schema, table: name })
           }
@@ -817,10 +818,11 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           setDetailDdl(displayed)
         }
       } else if (activeTab === 'cols') {
-        if (supportsShowStatements(connType)) {
+        const columnDetailSql = schemaStrategy.columnDetailSql(schema, tableName)
+        if (columnDetailSql !== null) {
           // MySQL 系：SHOW FULL COLUMNS（含排序规则/注释等丰富列），行为与改前一致
           const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
-            id: connectionId, sql: `SHOW FULL COLUMNS FROM ${tref(tableName)}`,
+            id: connectionId, sql: columnDetailSql,
           })
           const cols = res.columns ?? []
           const rows = res.rows ?? []
@@ -1144,7 +1146,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
                     </button>
                   )}
                   {/* 数据对比 D1：后端已验证无损标量解码和快照的数据库 */}
-                  {['mysql', 'mariadb', 'tidb', 'oceanBase', 'postgres', 'kingBase', 'openGauss', 'sqlite'].includes(connType) && (
+                  {supportsDataDiff(connType) && (
                     <button className="sb-ctx-item" onClick={() => { setToolsDropOpen(false); setDataDiffOpen(true) }}>
                       <GitCompare size={12} /> 数据对比 (D1)
                     </button>
@@ -1363,7 +1365,6 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
       {ctxMenu && (() => {
         const name   = ctxMenu.tableName
         const isView = category === 'views'
-        const rkind  = category === 'functions' ? 'FUNCTION' : 'PROCEDURE'
         const rlabel = category === 'functions' ? '函数' : '存储过程'
         if (isRoutine) return createPortal(
           <div ref={ctxRef} className="db-ctx-menu"
@@ -1379,11 +1380,11 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
               <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Pencil size={12} strokeWidth={1.8} />编辑{rlabel}</span>
               <span className="ctx-item__shortcut">双击</span>
             </button>
-            <button onClick={() => { fillQuery(category === 'functions' ? `SELECT ${localRef(name)}();` : `CALL ${localRef(name)}();`); closeMenu() }}>
+            <button onClick={() => { fillQuery(schemaStrategy.routineCallPreview(category === 'functions' ? 'function' : 'procedure', name)); closeMenu() }}>
               <Terminal size={12} strokeWidth={1.8} />在查询页{category === 'functions' ? '调用函数' : '调用'}
             </button>
-            {supportsShowStatements(connType) && (
-              <button onClick={() => { fillQuery(`SHOW CREATE ${rkind} ${localRef(name)};`); closeMenu() }}>
+            {schemaStrategy.routineDefinitionPreview(category === 'functions' ? 'function' : 'procedure', name) && (
+              <button onClick={() => { fillQuery(schemaStrategy.routineDefinitionPreview(category === 'functions' ? 'function' : 'procedure', name)!); closeMenu() }}>
                 <Terminal size={12} strokeWidth={1.8} />在查询页查看定义
               </button>
             )}
@@ -1415,7 +1416,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
             <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}><Table2 size={12} strokeWidth={1.8} />打开{isView ? '视图' : '表'}数据</span>
             <span className="ctx-item__shortcut">{isView ? `${modLabel()}-双击` : '双击'}</span>
           </button>
-          <button onMouseEnter={() => setSbSub(null)} onClick={() => { fillQuery(`${previewSelect(connType, localRef(name), 100)};`); closeMenu() }}>
+          <button onMouseEnter={() => setSbSub(null)} onClick={() => { fillQuery(schemaStrategy.tablePreview(name)); closeMenu() }}>
             <Terminal size={12} strokeWidth={1.8} />查询此{isView ? '视图' : '表'}
           </button>
           <button onMouseEnter={() => setSbSub(null)} onClick={() => { setInfoTarget(name); closeMenu() }}>
@@ -1744,7 +1745,7 @@ export default function SchemaBrowser({ connectionId, connType, schema, category
           onClose={() => setPastePreset(null)} />
       )}
       {dataDiffOpen && (
-        <DataDiffPanel connectionId={connectionId} connType={connType} schema={schema} onClose={() => setDataDiffOpen(false)} />
+        <DataDiffPanel connectionId={connectionId} schema={schema} onClose={() => setDataDiffOpen(false)} />
       )}
       {structDiffOpen && (
         <StructureDiffPanel connectionId={connectionId} schema={schema} table={[...selected][0] ?? ''} onClose={() => setStructDiffOpen(false)} />

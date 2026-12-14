@@ -2,6 +2,38 @@
 use super::*;
 use bson::{doc, Document};
 
+#[test]
+fn mongo_native_support_boundary_keeps_mongodb_identity_and_driver_config() {
+    let conn_type = crate::models::ConnType::Mongodb;
+    assert_eq!(serde_json::to_value(&conn_type).unwrap(), "mongodb");
+    assert_eq!(conn_type.default_port(), 27017);
+
+    let config = ConnConfig {
+        id: "mongo-support-matrix".into(),
+        name: "MongoDB support matrix".into(),
+        conn_type,
+        host: Some("127.0.0.1".into()),
+        port: Some(27017),
+        username: None,
+        database: None,
+        file_path: None,
+        ssh_key_path: None,
+        use_ssl: false,
+        created_at: 0,
+        updated_at: 0,
+        color: None,
+        extra_json: Some(r#"{"mongoUri":"mongodb://localhost/?directConnection=true","authMechanism":"SCRAM-SHA-256"}"#.into()),
+        read_only: None,
+        env_label: None,
+    };
+    let driver_cfg = MongoConnCfg::from_config(&config);
+    assert_eq!(
+        driver_cfg.mongo_uri,
+        "mongodb://localhost/?directConnection=true"
+    );
+    assert_eq!(driver_cfg.auth_mechanism, "SCRAM-SHA-256");
+}
+
 #[tokio::test]
 #[ignore = "requires disposable loopback DBTERM_TEST_MONGO_PORT; no saved connections"]
 async fn isolated_mongo_real_connection_cache_crud_and_release() {

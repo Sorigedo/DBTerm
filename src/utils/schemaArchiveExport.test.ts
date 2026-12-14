@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 const source=readFileSync(new URL('./schemaArchiveExport.ts',import.meta.url),'utf8')
-const backend=readFileSync(new URL('../../src-tauri/src/commands/db_extra.rs',import.meta.url),'utf8')
+const tableExport=readFileSync(new URL('../../src-tauri/src/commands/db_table_export/export.rs',import.meta.url),'utf8')
+const mysqlExport=readFileSync(new URL('../../src-tauri/src/commands/db_table_export/strategies/mysql.rs',import.meta.url),'utf8')
+const mysqlQuery=readFileSync(new URL('../../src-tauri/src/commands/db_table_export/strategies/query/mysql.rs',import.meta.url),'utf8')
 
 test('MySQL archive object SQL comes with session context from one backend request',()=>{
   assert.match(source,/get_mysql_archive_object_sql/)
@@ -12,12 +14,25 @@ test('MySQL archive object SQL comes with session context from one backend reque
 })
 
 test('table DDL header and row stream retain one backend MySQL session',()=>{
-  const tableExport=backend.slice(backend.indexOf('pub async fn db_export_table('),backend.indexOf('pub async fn db_export_database('))
-  assert.equal((tableExport.match(/mysql_export_session\.as_mut\(\)/g)||[]).length,4)
-  assert.match(tableExport,/mysql_export_session_header\(&mut \*conn\)/)
-  const ddlRead=tableExport.indexOf('format!("SHOW CREATE TABLE')
-  assert.ok(tableExport.indexOf('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')<ddlRead)
-  assert.ok(tableExport.indexOf('锁定导出表定义失败')<ddlRead)
+  assert.equal((tableExport.match(/strategies::open_mysql_export_session\(/g)||[]).length,1)
+  const snapshot=tableExport.indexOf('strategies::prepare_mysql_sql_export(')
+  const ddlRead=tableExport.indexOf('strategies::mysql_read_create_table(')
+  const sessionHeader=tableExport.indexOf('strategies::mysql_session_header(')
+  const rowStream=tableExport.indexOf('let mysql_conn = mysql_export_session.as_mut()')
+  assert.ok(snapshot >= 0 && snapshot < ddlRead && ddlRead < sessionHeader && sessionHeader < rowStream)
+  assert.match(tableExport,/let mut mysql_export_session = if strategy == ExportStrategy::Mysql/)
+  assert.match(tableExport,/strategies::prepare_mysql_sql_export\([\s\S]*?mysql_export_session\.as_mut\(\)/)
+  assert.match(tableExport,/strategies::mysql_read_create_table\(&mut \*conn/)
+  assert.match(tableExport,/strategies::mysql_session_header\(&mut \*conn/)
+  assert.match(tableExport,/mysql_conn,\s*&duck_pool/)
+
+  const snapshotPlan=mysqlExport.slice(mysqlExport.indexOf('fn snapshot_plan('),mysqlExport.indexOf('pub async fn read_create_table('))
+  const isolation=snapshotPlan.indexOf('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+  const consistentSnapshot=snapshotPlan.indexOf('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+  const ddlLock=snapshotPlan.indexOf('SELECT * FROM {table_ref} LIMIT 0')
+  assert.ok(isolation >= 0 && isolation < consistentSnapshot && consistentSnapshot < ddlLock)
+  assert.match(mysqlQuery,/let conn = mysql_conn\.ok_or\("MySQL 导出会话不存在"\)/)
+  assert.match(mysqlQuery,/sqlx::query\(&sql\)\.fetch\(conn\)/)
 })
 
 test('routine creation database collation cannot silently change during archive replay',()=>{

@@ -1,23 +1,13 @@
 ﻿import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { X, GitBranch, RefreshCw, AlertTriangle } from 'lucide-react'
+import { selectTxMonitorStrategy, type TxEntry } from './txMonitorStrategy'
 
 interface Props {
   connectionId: string
   connType: string
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
-}
-
-interface TxEntry {
-  pid: string
-  user: string
-  db: string
-  startTime: string
-  elapsed: number
-  state: string
-  info: string
-  lockWait: boolean
 }
 
 function fmtSecs(n: number): string {
@@ -32,7 +22,7 @@ export default function TxMonitorPanel({ connectionId, connType, onClose, embedd
   const [error, setError] = useState('')
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [killing, setKilling] = useState<string | null>(null)
-  const isPg = ['postgres', 'kingBase', 'openGauss'].includes(connType)
+  const txStrategy = selectTxMonitorStrategy(connType)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const pendingRead = useRef<{ key: string; promise: Promise<void> } | null>(null)
@@ -49,40 +39,10 @@ export default function TxMonitorPanel({ connectionId, connType, onClose, embedd
       setLoading(true)
       try {
         const { invoke } = await import('@tauri-apps/api/core')
-      const sql = isPg
-        ? `SELECT \
-             pid::text, usename, datname, \
-             to_char(xact_start, 'YYYY-MM-DD HH24:MI:SS') AS xact_start, \
-             EXTRACT(EPOCH FROM (NOW() - xact_start))::int AS elapsed, \
-             state, left(query, 200) AS query, \
-             wait_event IS NOT NULL AS lock_wait \
-           FROM pg_stat_activity \
-           WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() \
-           ORDER BY elapsed DESC NULLS LAST LIMIT 50`
-        : `SELECT \
-             trx_mysql_thread_id, \
-             (SELECT user FROM information_schema.PROCESSLIST WHERE ID = trx_mysql_thread_id LIMIT 1) AS user, \
-             (SELECT db   FROM information_schema.PROCESSLIST WHERE ID = trx_mysql_thread_id LIMIT 1) AS db, \
-             DATE_FORMAT(trx_started, '%Y-%m-%d %H:%i:%s') AS trx_started, \
-             TIMESTAMPDIFF(SECOND, trx_started, NOW()) AS elapsed, \
-             trx_state, \
-             LEFT(trx_query, 200) AS trx_query, \
-             trx_wait_started IS NOT NULL AS lock_wait \
-           FROM information_schema.INNODB_TRX \
-           ORDER BY elapsed DESC LIMIT 50`
         const res = await invoke<{ columns: string[]; rows: (string | null)[][] }>('execute_query', {
-          id: connectionId, sql,
+          id: connectionId, sql: txStrategy.sql,
         })
-        const list: TxEntry[] = res.rows.map(r => ({
-          pid:       String(r[0] ?? ''),
-          user:      String(r[1] ?? ''),
-          db:        String(r[2] ?? ''),
-          startTime: String(r[3] ?? ''),
-          elapsed:   Number(r[4]) || 0,
-          state:     String(r[5] ?? ''),
-          info:      String(r[6] ?? ''),
-          lockWait:  r[7] === 'true' || r[7] === '1',
-        }))
+        const list = txStrategy.mapRows(res.rows)
         setTxs(list)
         setError('')
       } catch (e) {

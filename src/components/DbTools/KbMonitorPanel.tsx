@@ -2,9 +2,12 @@
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Info, AlertTriangle, Database, Activity, Shield } from 'lucide-react'
+import type { ConnType } from '../../types'
+import { selectKbMonitorPanelStrategy } from './productPanelStrategies'
 
 interface Props {
   connectionId: string
+  connType: ConnType
   onClose: () => void
   embedded?: boolean   // 嵌入 DBA 面板作为 tab 时为 true：去掉模态外壳，只渲染内容
 }
@@ -42,7 +45,8 @@ interface ActiveConn {
   query: string
 }
 
-export default function KbMonitorPanel({ connectionId, onClose, embedded }: Props) {
+export default function KbMonitorPanel({ connectionId, connType, onClose, embedded }: Props) {
+  const strategy = selectKbMonitorPanelStrategy(connType)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [kesInfo, setKesInfo] = useState<KesInfo | null>(null)
@@ -70,41 +74,38 @@ export default function KbMonitorPanel({ connectionId, onClose, embedded }: Prop
   const load = async () => {
     setLoading(true); setError('')
     try {
+      if (!strategy) throw new Error('当前连接类型不支持金仓监控面板')
       // 版本/兼容模式
-      const verRes = await q(`SELECT version()`)
+      const verRes = await q(strategy.versionSql)
       const versionStr = String(verRes.rows[0]?.[0] ?? '')
 
       // 兼容模式检测（金仓特有配置项）
-      let compatMode = 'PostgreSQL 原生模式'
+      let compatValue = ''
       try {
-        const cmRes = await q(`SHOW enable_oracle_compatible_syntax`)
-        const cmVal = String(cmRes.rows[0]?.[0] ?? '')
-        if (cmVal === 'on' || cmVal === 'true') compatMode = 'Oracle 兼容模式'
+        const cmRes = await q(strategy.compatModeSql)
+        compatValue = String(cmRes.rows[0]?.[0] ?? '')
       } catch {
         // 不支持此 GUC 则保留默认值
       }
 
       // 编码
-      const encRes = await q(`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()`)
+      const encRes = await q(strategy.encodingSql)
       const encoding = String(encRes.rows[0]?.[0] ?? '—')
 
       // 连接数
-      const connRes = await q(`SELECT setting::int FROM pg_settings WHERE name = 'max_connections'`)
+      const connRes = await q(strategy.maxConnectionsSql)
       const maxConns = parseInt(String(connRes.rows[0]?.[0] ?? '0'), 10)
-      const curConnRes = await q(`SELECT count(*) FROM pg_stat_activity WHERE state IS NOT NULL`)
+      const curConnRes = await q(strategy.currentConnectionsSql)
       const currentConns = parseInt(String(curConnRes.rows[0]?.[0] ?? '0'), 10)
 
       // 数据库大小（优先用 sys_database_size，降级 pg_database_size）
-      const sizeRes = await tryQ(
-        `SELECT sys_size_pretty(sys_database_size(current_database()))`,
-        `SELECT pg_size_pretty(pg_database_size(current_database()))`,
-      )
+      const sizeRes = await tryQ(...strategy.databaseSizeSql)
       const dbSize = String(sizeRes.rows[0]?.[0] ?? '—')
 
       // 启动时间
       let uptime = '—'
       try {
-        const uptRes = await q(`SELECT now() - pg_postmaster_start_time()`)
+        const uptRes = await q(strategy.uptimeSql)
         const raw = String(uptRes.rows[0]?.[0] ?? '')
         uptime = raw.split('.')[0] ?? raw
       } catch { /* ignore */ }
@@ -112,91 +113,21 @@ export default function KbMonitorPanel({ connectionId, onClose, embedded }: Prop
       // 授权信息（金仓可能有 sys_license 视图，降级处理）
       let licenseInfo = '—'
       try {
-        const licRes = await q(`SELECT * FROM sys_license LIMIT 1`)
+        const licRes = await q(strategy.licenseSql)
         licenseInfo = licRes.rows[0]?.join(' | ') ?? '已授权'
       } catch {
         licenseInfo = '（该实例未暴露授权视图）'
       }
 
-      setKesInfo({ versionStr, compatMode, encoding, maxConns, currentConns, dbSize, uptime, licenseInfo })
+      setKesInfo(strategy.mapOverview(versionStr, compatValue, encoding, String(maxConns), String(currentConns), dbSize, uptime, licenseInfo))
 
       // 数据库统计（优先 sys_stat_database，降级 pg_stat_database）
-      const statRes = await tryQ(
-        `SELECT datname,
-          numbackends,
-          xact_commit,
-          xact_rollback,
-          blks_read,
-          blks_hit,
-          CASE WHEN (blks_read + blks_hit) > 0
-            THEN round(blks_hit::numeric * 100 / (blks_read + blks_hit), 2)::text || '%'
-            ELSE '—' END AS hit_rate,
-          deadlocks,
-          temp_files
-         FROM sys_stat_database
-         WHERE datname NOT IN ('template0','template1')
-         ORDER BY xact_commit DESC
-         LIMIT 20`,
-        `SELECT datname,
-          numbackends,
-          xact_commit,
-          xact_rollback,
-          blks_read,
-          blks_hit,
-          CASE WHEN (blks_read + blks_hit) > 0
-            THEN round(blks_hit::numeric * 100 / (blks_read + blks_hit), 2)::text || '%'
-            ELSE '—' END AS hit_rate,
-          deadlocks,
-          temp_files
-         FROM pg_stat_database
-         WHERE datname NOT IN ('template0','template1')
-         ORDER BY xact_commit DESC
-         LIMIT 20`,
-      )
-      setDbStats(statRes.rows.map(r => ({
-        datname:      String(r[0] ?? ''),
-        numBackends:  parseInt(String(r[1] ?? '0'), 10),
-        xactCommit:   parseInt(String(r[2] ?? '0'), 10),
-        xactRollback: parseInt(String(r[3] ?? '0'), 10),
-        blksRead:     parseInt(String(r[4] ?? '0'), 10),
-        blksHit:      parseInt(String(r[5] ?? '0'), 10),
-        hitRate:      String(r[6] ?? '—'),
-        deadlocks:    parseInt(String(r[7] ?? '0'), 10),
-        tempFiles:    parseInt(String(r[8] ?? '0'), 10),
-      })))
+      const statRes = await tryQ(...strategy.databaseStatsSql)
+      setDbStats(strategy.mapDbStats(statRes.rows))
 
       // 当前活跃连接（优先 sys_stat_activity，降级 pg_stat_activity）
-      const sessRes = await tryQ(
-        `SELECT pid, usename,
-          COALESCE(application_name, '') AS application,
-          COALESCE(state, '?') AS state,
-          COALESCE(wait_event_type || ':' || wait_event, '') AS wait_event,
-          COALESCE(extract(epoch from (now() - query_start))::int::text || 's', '') AS duration,
-          LEFT(COALESCE(query,''), 80) AS query
-         FROM sys_stat_activity
-         WHERE state IS NOT NULL
-         ORDER BY query_start DESC NULLS LAST
-         LIMIT 50`,
-        `SELECT pid, usename,
-          COALESCE(application_name, '') AS application,
-          COALESCE(state, '?') AS state,
-          COALESCE(wait_event_type || ':' || wait_event, '') AS wait_event,
-          COALESCE(extract(epoch from (now() - query_start))::int::text || 's', '') AS duration,
-          LEFT(COALESCE(query,''), 80) AS query
-         FROM pg_stat_activity
-         WHERE state IS NOT NULL
-         ORDER BY query_start DESC NULLS LAST
-         LIMIT 50`,
-      )
-      setActiveConns(sessRes.rows.map(r => ({
-        pid:         parseInt(String(r[0] ?? '0'), 10),
-        usename:     String(r[1] ?? ''),
-        application: String(r[2] ?? ''),
-        state:       String(r[3] ?? ''),
-        waitEvent:   String(r[4] ?? ''),
-        duration:    String(r[5] ?? ''),
-        query:       String(r[6] ?? ''),
-      })))
+      const sessRes = await tryQ(...strategy.sessionsSql)
+      setActiveConns(strategy.mapSessions(sessRes.rows))
     } catch (e) { setError(String(e)) } finally { setLoading(false) }
   }
 

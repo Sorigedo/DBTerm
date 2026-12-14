@@ -68,23 +68,35 @@ pub async fn db_insert_drafts(
     validate_drafts(&schema, &table, &rows)?;
     let (config, password) = load_conn(&id, &storage).await?;
     writable(&config)?;
-    match config.conn_type {
-        ConnType::Mysql | ConnType::Mariadb | ConnType::Tidb | ConnType::OceanBase => {
+    let engine = super::table_ops::engine_for(&config.conn_type);
+    if !super::table_ops::supports(engine, super::table_ops::TableOperation::DraftInsert) {
+        return Err("此连接类型不支持新增行事务".into());
+    }
+    match engine {
+        super::table_ops::TableEngine::Mysql => {
             mysql_drafts(&config, password.as_deref(), &schema, &table, &rows).await
         }
-        ConnType::Postgres | ConnType::KingBase | ConnType::OpenGauss => {
+        super::table_ops::TableEngine::Postgres => {
             pg_drafts(&config, password.as_deref(), &schema, &table, &rows).await
         }
-        ConnType::Sqlite => sqlite_drafts(&config, &schema, &table, &rows).await,
-        ConnType::Duckdb => duck_drafts(&id, &config, &schema, &table, rows, &registry).await,
-        ConnType::SqlServer => ss_drafts(&id, &config, &schema, &table, rows, ss_schema.as_deref()).await,
-        ConnType::Oracle => {
+        super::table_ops::TableEngine::Sqlite => {
+            sqlite_drafts(&config, &schema, &table, &rows).await
+        }
+        super::table_ops::TableEngine::Duckdb => {
+            duck_drafts(&id, &config, &schema, &table, rows, &registry).await
+        }
+        super::table_ops::TableEngine::SqlServer => {
+            ss_drafts(&id, &config, &schema, &table, rows, ss_schema.as_deref()).await
+        }
+        super::table_ops::TableEngine::Oracle => {
             super::super::oracle::insert_drafts_impl(
                 config, password, schema, table, rows, &registry,
             )
             .await
         }
-        _ => Err("此连接类型不支持新增行事务".into()),
+        super::table_ops::TableEngine::ClickHouse | super::table_ops::TableEngine::Other => {
+            Err("此连接类型不支持新增行事务".into())
+        }
     }
 }
 fn insert_sql(row: &InsertDraft, target: &str, mysql: bool, pg: bool) -> String {
@@ -239,7 +251,12 @@ async fn pg_drafts(
         q_dq(table)
     );
     let mut total = 0;
-    let types=super::pg_write_types::target_types(&mut tx,if schema.is_empty(){"public"}else{schema},table).await?;
+    let types = super::pg_write_types::target_types(
+        &mut tx,
+        if schema.is_empty() { "public" } else { schema },
+        table,
+    )
+    .await?;
     for row in rows {
         let types = row
             .columns
@@ -365,12 +382,17 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires explicitly disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
     async fn real_mysql_insert_commit_disconnect_checks_complete_batch_and_unknown_receipt() {
-        crate::commands::query::commit_disconnect_tests::assert_mysql_batch_commit_faults(true, |config, db| async move {
-            let rows = [("1","a"),("2","b")].map(|(id,value)| InsertDraft {
-                columns: vec!["id".into(),"v".into()], values: vec![Some(id.into()),Some(value.into())],
-            });
-            mysql_drafts(&config, None, &db, "t", &rows).await
-        }).await;
+        crate::commands::query::commit_disconnect_tests::assert_mysql_batch_commit_faults(
+            true,
+            |config, db| async move {
+                let rows = [("1", "a"), ("2", "b")].map(|(id, value)| InsertDraft {
+                    columns: vec!["id".into(), "v".into()],
+                    values: vec![Some(id.into()), Some(value.into())],
+                });
+                mysql_drafts(&config, None, &db, "t", &rows).await
+            },
+        )
+        .await;
     }
     #[tokio::test]
     #[ignore = "requires explicitly disposable DBTERM_DRAFT_MYSQL_URL"]
@@ -458,15 +480,68 @@ mod tests {
             ],
         )
         .await;
-        let rejected=pg_drafts(&cfg,None,&schema,"t",&[row(&["id"],&[Some("3")]),row(&["id"],&[Some("1")])]).await;
-        let rollback_count:i64=sqlx::query_scalar(&format!("SELECT count(*) FROM {}.t WHERE id=3",q_dq(&schema))).fetch_one(&mut admin).await.unwrap();
-        assert!(rejected.is_err());assert_eq!(rollback_count,0);
-        sqlx::query(&format!("CREATE DOMAIN {}.positive AS INT CHECK(VALUE>0)",q_dq(&schema))).execute(&mut admin).await.unwrap();
-        sqlx::query(&format!("CREATE TABLE {}.typed(id INT PRIMARY KEY,n {}.positive,a INT[],v VARCHAR(3))",q_dq(&schema),q_dq(&schema))).execute(&mut admin).await.unwrap();
-        pg_drafts(&cfg,None,&schema,"typed",&[row(&["id","n","a","v"],&[Some("1"),Some("2"),Some("{1,2}"),Some("001")])]).await.unwrap();
-        let oversized=pg_drafts(&cfg,None,&schema,"typed",&[row(&["id","v"],&[Some("2"),Some("long")])]).await;
-        let domain=pg_drafts(&cfg,None,&schema,"typed",&[row(&["id","n"],&[Some("3"),Some("-1")])]).await;
-        assert!(oversized.is_err());assert!(domain.is_err());
+        let rejected = pg_drafts(
+            &cfg,
+            None,
+            &schema,
+            "t",
+            &[row(&["id"], &[Some("3")]), row(&["id"], &[Some("1")])],
+        )
+        .await;
+        let rollback_count: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {}.t WHERE id=3",
+            q_dq(&schema)
+        ))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert!(rejected.is_err());
+        assert_eq!(rollback_count, 0);
+        sqlx::query(&format!(
+            "CREATE DOMAIN {}.positive AS INT CHECK(VALUE>0)",
+            q_dq(&schema)
+        ))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE {}.typed(id INT PRIMARY KEY,n {}.positive,a INT[],v VARCHAR(3))",
+            q_dq(&schema),
+            q_dq(&schema)
+        ))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        pg_drafts(
+            &cfg,
+            None,
+            &schema,
+            "typed",
+            &[row(
+                &["id", "n", "a", "v"],
+                &[Some("1"), Some("2"), Some("{1,2}"), Some("001")],
+            )],
+        )
+        .await
+        .unwrap();
+        let oversized = pg_drafts(
+            &cfg,
+            None,
+            &schema,
+            "typed",
+            &[row(&["id", "v"], &[Some("2"), Some("long")])],
+        )
+        .await;
+        let domain = pg_drafts(
+            &cfg,
+            None,
+            &schema,
+            "typed",
+            &[row(&["id", "n"], &[Some("3"), Some("-1")])],
+        )
+        .await;
+        assert!(oversized.is_err());
+        assert!(domain.is_err());
         let actual: Vec<(i32, String, Option<bool>)> = sqlx::query_as(&format!(
             "SELECT id,n::text,b FROM {}.t ORDER BY id",
             q_dq(&schema)

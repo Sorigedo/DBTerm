@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { X, RefreshCw, Archive, AlertTriangle, Clock } from 'lucide-react'
+import { selectLockHistoryStrategy } from './lockHistoryStrategy'
 
 interface Props {
   connectionId: string
@@ -40,17 +41,11 @@ export default function LockHistoryPanel({ connectionId, connType, onClose, embe
   //   MariaDB 无此表（仍用 information_schema.INNODB_LOCK_WAITS）。
   // 死锁归档基于 SHOW ENGINE INNODB STATUS 采样：
   //   TiDB / OceanBase 无 InnoDB 引擎，不支持该语句，且 perf_schema.data_lock_waits 也不存在。
-  const lockWaitsUnsupported = connType === 'mariadb' || connType === 'tidb' || connType === 'oceanBase'
-  const lockWaitsReason = connType === 'mariadb'
-    ? 'MariaDB 没有 performance_schema.data_lock_waits 表（该表为 MySQL 8.0 引入）。可改用 information_schema.INNODB_LOCK_WAITS 查看锁等待。'
-    : connType === 'tidb'
-      ? 'TiDB 无 performance_schema，请改用 information_schema.DATA_LOCK_WAITS / CLUSTER_TIDB_TRX 查看锁等待与事务。'
-      : 'OceanBase（MySQL 模式）无 performance_schema.data_lock_waits 表。可改用 gv$ 系列视图查看锁等待。'
-  // 死锁采样依赖 SHOW ENGINE INNODB STATUS：MariaDB 支持（仍是 InnoDB），TiDB/OceanBase 不支持。
-  const deadlockUnsupported = connType === 'tidb' || connType === 'oceanBase'
-  const deadlockReason = connType === 'tidb'
-    ? 'TiDB 不支持 SHOW ENGINE INNODB STATUS。可查询 information_schema.DEADLOCKS / CLUSTER_DEADLOCKS 获取死锁信息。'
-    : 'OceanBase 不支持 SHOW ENGINE INNODB STATUS（无 InnoDB 引擎）。'
+  const strategy = selectLockHistoryStrategy(connType)
+  const lockWaitsUnsupported = !strategy.lockWaits.supported
+  const lockWaitsReason = strategy.lockWaits.reason ?? ''
+  const deadlockUnsupported = !strategy.deadlocks.supported
+  const deadlockReason = strategy.deadlocks.reason ?? ''
   const [tab, setTab] = useState<'waits' | 'deadlocks'>('waits')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -86,21 +81,7 @@ export default function LockHistoryPanel({ connectionId, connType, onClose, embe
       type R = { columns: string[]; rows: (string | null)[][] }
       const res = await invoke<R>('execute_query', {
         id: connectionId,
-        sql: `SELECT
-          r.THREAD_ID  AS waiting_thread,
-          r.SQL_TEXT   AS waiting_query,
-          COALESCE(TIMESTAMPDIFF(SECOND, r.TIMER_START / 1000000000000, SYSDATE(6)), 0) AS waiting_secs,
-          b.THREAD_ID  AS blocking_thread,
-          b.SQL_TEXT   AS blocking_query,
-          w.OBJECT_SCHEMA,
-          w.OBJECT_NAME,
-          w.LOCK_TYPE
-        FROM performance_schema.data_lock_waits w
-        JOIN performance_schema.events_statements_current r
-          ON r.THREAD_ID = w.REQUESTING_ENGINE_LOCK_ID
-        JOIN performance_schema.events_statements_current b
-          ON b.THREAD_ID = w.BLOCKING_ENGINE_LOCK_ID
-        LIMIT 50`,
+        sql: strategy.lockWaits.sql,
       })
       setLockWaits(res.rows.map(r => ({
         waitingThread:  Number(r[0] ?? 0),
@@ -132,7 +113,7 @@ export default function LockHistoryPanel({ connectionId, connType, onClose, embe
         type R = { columns: string[]; rows: (string | null)[][] }
         const res = await invoke<R>('execute_query', {
           id: connectionId,
-          sql: 'SHOW ENGINE INNODB STATUS',
+          sql: strategy.deadlocks.sql,
         })
         const text = String(res.rows[0]?.[2] ?? res.rows[0]?.[1] ?? '')
         const section = extractDeadlockSection(text)
