@@ -23,8 +23,10 @@ import { qid, tableRef as dialectTableRef } from '../../utils/sqlDialect'
 import { queueTableExport } from '../../utils/exportTasks'
 import { tableDataLiteral } from './tableDataSql'
 import { insertTableDrafts } from './tableDrafts'
-import { validateGridBudget, editableGridExtra, encodeGridText, parseGridText, planGridPaste, mergeGridEdits, groupGridEdits, type GridEdit, type GridValue, type GridSelection } from './tableClipboard'
-import { selectTableBrowserStrategy, type TableBrowserMetaResult } from './tableBrowserStrategy'
+import { calculateTableVirtualRange } from './tableVirtualization'
+import { validateGridBudget, editableGridExtra, encodeGridText, parseGridText, planGridPaste, mergeGridEdits, groupGridEdits, supportsAtomicGridEdit, type GridEdit, type GridValue, type GridSelection } from './tableClipboard'
+import TableTemporalInput from './TableTemporalInput'
+import { temporalKind, selectTableBrowserStrategy, type TableBrowserMetaResult } from './tableBrowserStrategy'
 
 interface Props {
   connectionId: string
@@ -55,6 +57,8 @@ const PAGE_SIZES = [50, 100, 200, 500] as const
 type PageSize = typeof PAGE_SIZES[number]
 const TB_DEFAULT_COL_WIDTH = 160
 const TB_MIN_COL_WIDTH = 56
+const TB_GRID_ROW_HEIGHT = 26
+const TB_GRID_OVERSCAN = 10
 
 export default function TableBrowser({ connectionId, connType, schema, table, ssSchema, onClose, embedded, active = true }: Props) {
   const userShortcuts = useSettingsStore(s => s.shortcuts)
@@ -120,6 +124,8 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   const [searchText, setSearchText]   = useState('')
   const [matchIdx, setMatchIdx]       = useState(0)
   const tableWrapRef                  = useRef<HTMLDivElement>(null)
+  const [gridViewport, setGridViewport] = useState({ scrollTop: 0, height: 480 })
+  const gridScrollRaf = useRef<number | null>(null)
   // 行内编辑（双击单元格）
   const [editCell, setEditCell]       = useState<{ ri: number; ci: number } | null>(null)
   const [editVal, setEditVal]         = useState('')
@@ -139,13 +145,18 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   // 单元格矩形区域选择（锚点 a + 焦点 f）：鼠标在单元格上划过即框选，整行用最左窄边 gutter 选
   const [cellSel, setCellSel] = useState<{ a: { ri: number; ci: number }; f: { ri: number; ci: number } } | null>(null)
   const cellDragRef = useRef(false)
+  const selectionRafRef = useRef<number | null>(null)
+  const pendingRowDragFocusRef = useRef<number | null>(null)
+  const pendingCellDragFocusRef = useRef<{ ri: number; ci: number } | null>(null)
   const [selectedColumns, setSelectedColumns] = useState<number[]>([])
   const columnAnchor = useRef<number | null>(null)
-  const [pasteEdits, setPasteEdits] = useState<GridEdit[]>([])
-  const [pasteSaving, setPasteSaving] = useState(false)
-  const [pasteBlocked, setPasteBlocked] = useState(false)
-  const pasteBusy = useRef(false)
-  const pasteEditsRef = useRef(pasteEdits); pasteEditsRef.current = pasteEdits
+  const [stagedEdits, setStagedEdits] = useState<GridEdit[]>([])
+  const [stagedSaving, setStagedSaving] = useState(false)
+  const [stagedBlocked, setStagedBlocked] = useState(false)
+  const stagedBusy = useRef(false)
+  const stagedEditsRef = useRef(stagedEdits); stagedEditsRef.current = stagedEdits
+  const editSession = useRef(0)
+  const stagedEditSession = useRef(-1)
   const dataEpoch = useRef(0)
   const loadedOwner = useRef(String())
   const metadataOwner = useRef(String())
@@ -154,21 +165,34 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   const mountedRef = useRef(true)
   useEffect(() => { mountedRef.current=true;return () => { mountedRef.current = false } }, [])
   useEffect(()=>{setDraftRows([]);setDraftBlocked(false);setCommitErr('')},[connectionId,schema,table,ssSchema])
-  useEffect(() => { pasteEditsRef.current=[];setPasteEdits([]);setPasteBlocked(false);setSelectedColumns([]);columnAnchor.current=null }, [contextKey])
-  const pasteMap = useMemo(()=>new Map(pasteEdits.map(e=>[`${e.ri}:${e.ci}`,e])),[pasteEdits])
-  function navigationAllowed(){if(draftBusy.current||committing){toast.warning('新增正在确认或提交，请等待操作完成');return false}if(pasteEditsRef.current.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return false}return true}
+  useEffect(() => {
+    stagedEditsRef.current=[]
+    setStagedEdits([])
+    setStagedBlocked(false)
+    setSelectedColumns([])
+    columnAnchor.current=null
+    tableWrapRef.current?.scrollTo({ top: 0, left: 0 })
+    setGridViewport(previous => ({ ...previous, scrollTop: 0 }))
+  }, [contextKey])
+  const stagedMap = useMemo(()=>new Map(stagedEdits.map(e=>[`${e.ri}:${e.ci}`,e])),[stagedEdits])
+  function navigationAllowed(){if(draftBusy.current||committing){toast.warning('新增正在确认或提交，请等待操作完成');return false}if(stagedEditsRef.current.length||stagedBusy.current){toast.warning('请先保存或撤销暂存修改');return false}return true}
   function setPage(value: React.SetStateAction<number>){if(navigationAllowed())setPageRaw(value)}
   function setPageSize(value: React.SetStateAction<PageSize>){if(navigationAllowed())setPageSizeRaw(value)}
   function setSortCol(value: React.SetStateAction<string|null>){if(navigationAllowed())setSortColRaw(value)}
   function setSortDir(value: React.SetStateAction<SortDir>){if(navigationAllowed())setSortDirRaw(value)}
   function setFilters(value: React.SetStateAction<Record<string,ColFilter>>){if(navigationAllowed())setFiltersRaw(value)}
   function setAppliedWhere(value: React.SetStateAction<string>){if(navigationAllowed())setAppliedWhereRaw(value)}
+  const selectedColumnSet = useMemo(() => new Set(selectedColumns), [selectedColumns])
+  const cellSelectionBounds = useMemo(() => cellSel ? {
+    r0: Math.min(cellSel.a.ri, cellSel.f.ri),
+    r1: Math.max(cellSel.a.ri, cellSel.f.ri),
+    c0: Math.min(cellSel.a.ci, cellSel.f.ci),
+    c1: Math.max(cellSel.a.ci, cellSel.f.ci),
+  } : null, [cellSel])
   const cellInSel = (ri: number, ci: number) => {
-    if (selectedColumns.includes(ci)) return true
-    if (!cellSel) return false
-    const r0 = Math.min(cellSel.a.ri, cellSel.f.ri), r1 = Math.max(cellSel.a.ri, cellSel.f.ri)
-    const c0 = Math.min(cellSel.a.ci, cellSel.f.ci), c1 = Math.max(cellSel.a.ci, cellSel.f.ci)
-    return ri >= r0 && ri <= r1 && ci >= c0 && ci <= c1
+    if (selectedColumnSet.has(ci)) return true
+    const bounds = cellSelectionBounds
+    return bounds !== null && ri >= bounds.r0 && ri <= bounds.r1 && ci >= bounds.c0 && ci <= bounds.c1
   }
   // 行右键菜单 / 行详情
   const [rowCtx, setRowCtx]           = useState<{ x: number; y: number; ri: number; ci: number } | null>(null)
@@ -221,7 +245,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }, [connectionId, tableRef, JSON.stringify(filters), appliedWhere])
 
   const fetchData = useCallback(async () => {
-    if (draftBusy.current || pasteBusy.current || pasteEditsRef.current.length) { toast.warning('请先保存或撤销粘贴修改，再刷新或切换数据'); return }
+    if (draftBusy.current || stagedBusy.current || stagedEditsRef.current.length) { toast.warning('请先保存或撤销暂存修改，再刷新或切换数据'); return }
     const epoch = ++dataEpoch.current
     const owner = contextRef.current
     setLoading(true)
@@ -348,7 +372,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     tableAddRow:   () => { if (visible() && columns.length) addDraftRow() },
     tableDelRow:   () => { if (visible() && selectedRows.size) askDeleteRows([...selectedRows]) },
     tableExport:   () => { if (visible()) { setExportOpen(true); setCopyOpen(false); setTblMenuOpen(false) } },
-    tableCommit:   () => { if (!visible()) return; if (pasteEdits.length) savePastedCells(); else if (draftRows.length) commitDrafts() },
+    tableCommit:   () => { if (!visible()) return; if (stagedEditsRef.current.length) saveStagedEdits(); else if (draftRows.length) commitDrafts() },
     tableNextPage: () => { if (visible() && (page + 1) * pageSize < (totalCount ?? Infinity)) setPage(p => p + 1) },
     tablePrevPage: () => { if (visible() && page > 0) setPage(p => p - 1) },
     tableRowDetail: () => { if (visible() && selectedRows.size) setDetailRow([...selectedRows][0]) },
@@ -389,7 +413,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }, [rowCtx])
 
   function handleHeaderClick(col: string) {
-    if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
+    if(committing||draftBusy.current||stagedEdits.length||stagedBusy.current){toast.warning('请先保存或撤销暂存修改');return}
     // 三态循环：无序 → 升序 → 降序 → 无序（无序即不带 ORDER BY，按主键自然序）
     if (sortCol !== col) {
       setSortCol(col); setSortDir('asc')
@@ -503,6 +527,9 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     setDraftRows(prev => prev.filter((_, i) => i !== idx))
   }
   function sqlLiteral(value: string | null): string { return tableDataLiteral(value,connType) }
+  function pickerKind(col: string) {
+    return temporalKind(connType, colMeta[col]?.type)
+  }
   function isTemporalColumn(col: string): boolean {
     const type = (colMeta[col]?.type ?? '').toLowerCase()
     return /\b(date|time|timestamp|year)\b|datetime2?|datetimeoffset|smalldatetime/.test(type)
@@ -551,6 +578,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   const pkCols = explicitPk.length > 0 ? explicitPk
     : idFallback.length > 0           ? idFallback
     : columns  // 全行定位
+  const supportsManualBatchEdit = supportsAtomicGridEdit(connType) && explicitPk.length > 0
 
   function gridSelection(): GridSelection | null {
     if (selectedColumns.length) return { rows: rows.map((_, ri) => ri), columns: [...selectedColumns].sort((a,b) => a-b) }
@@ -558,7 +586,28 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     if (!sel) return null
     return { rows: Array.from({ length: Math.abs(sel.a.ri-sel.f.ri)+1 },(_,i)=>Math.min(sel.a.ri,sel.f.ri)+i), columns: Array.from({ length: Math.abs(sel.a.ci-sel.f.ci)+1 },(_,i)=>Math.min(sel.a.ci,sel.f.ci)+i) }
   }
-  function gridValue(ri:number,ci:number):GridValue{const staged=pasteMap.get(`${ri}:${ci}`);return staged?staged.newValue:rows[ri]?.[ci]??null}
+  function gridValue(ri:number,ci:number):GridValue{const staged=stagedMap.get(`${ri}:${ci}`);return staged?staged.newValue:rows[ri]?.[ci]??null}
+  function stageCellEdit(ri:number,ci:number,newValue:GridValue):boolean {
+    const column=columns[ci]
+    if(!supportsManualBatchEdit||explicitPk.includes(column))return false
+    if(loadedOwner.current!==contextRef.current||metadataOwner.current!==JSON.stringify([connectionId,schema,table,ssSchema])){toast.warning('当前数据或字段信息尚未加载完成');return true}
+    if(loading||stagedBusy.current||stagedSaving||draftRows.length){toast.warning('请先结束当前加载或新增操作');return true}
+    if(stagedBlocked){toast.warning('上次保存结果需要核验，请撤销暂存并刷新后重新操作');return true}
+    const previous=stagedEditsRef.current
+    const existing=previous.find(edit=>edit.ri===ri&&edit.ci===ci)
+    const currentValue=existing?existing.newValue:rows[ri]?.[ci]??null
+    if((currentValue??'')===(newValue??''))return true
+    const pkValues=existing?.pkValues??explicitPk.map(key=>rows[ri]?.[columns.indexOf(key)]??null)
+    if(pkValues.some(value=>value===null)){toast.warning('目标行主键为空，不能暂存修改');return true}
+    const edit:GridEdit={ri,ci,oldValue:existing?.oldValue??rows[ri]?.[ci]??null,newValue,pkValues:[...pkValues]}
+    try {
+      const merged=validateGridBudget(mergeGridEdits(previous,[edit]))
+      stagedEditsRef.current=merged
+      setStagedEdits(merged)
+      toast.success(merged.some(item=>item.ri===ri&&item.ci===ci)?`已暂存修改，共 ${merged.length} 项待保存`:'已恢复原值，暂存修改已移除')
+    } catch(error) { toast.warning(String(error instanceof Error?error.message:error)) }
+    return true
+  }
   function copyGridSelection(clipboardData?: DataTransfer): boolean {
     const selection = gridSelection(); if (!selection?.rows.length) return false
     const values = selection.rows.map(ri=>selection.columns.map(ci=>gridValue(ri,ci)))
@@ -572,14 +621,14 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
       if(loadedOwner.current!==contextRef.current)throw new Error('当前数据尚未加载完成，请等待刷新')
       if(metadataOwner.current!==JSON.stringify([connectionId,schema,table,ssSchema]))throw new Error('字段元数据尚未加载完成')
       if(readOnly) throw new Error('当前连接为只读，不能粘贴赋值')
-      if(loading||pasteBusy.current||pasteSaving||savingCell||draftRows.length||editCell) throw new Error('请先结束当前编辑、加载或新增操作')
-      if(!['mysql','mariadb','tidb','oceanBase','postgres','kingBase','openGauss','sqlite'].includes(connType)) throw new Error('当前数据库尚不支持原子批量粘贴保存，未暂存任何修改')
-      if(pasteBlocked) throw new Error('上次保存结果需要核验，请撤销暂存并刷新后重新操作')
+      if(loading||stagedBusy.current||stagedSaving||savingCell||draftRows.length||editCell) throw new Error('请先结束当前编辑、加载或新增操作')
+      if(!supportsAtomicGridEdit(connType)) throw new Error('当前数据库尚不支持原子批量修改保存，未暂存任何修改')
+      if(stagedBlocked) throw new Error('上次保存结果需要核验，请撤销暂存并刷新后重新操作')
       const selection=capturedSelection===undefined?gridSelection():capturedSelection;if(!selection)throw new Error('请先选择目标单元格或列')
       const values=parseGridText(text)
       const meta=Object.fromEntries(Object.entries(colMeta).map(([name,m])=>[name,{nullable:m.nullable==='YES',editable:editableGridExtra(m.extra)}]))
       const planned=planGridPaste({rows,columns,keys:explicitPk,meta,selection,values})
-      const merged=validateGridBudget(mergeGridEdits(pasteEditsRef.current,planned));if(merged.length>10000)throw new Error('累计暂存超过 10000 个单元格，请先保存');pasteEditsRef.current=merged;setPasteEdits(merged);toast.success('已暂存粘贴，点击「保存修改」后一次性提交')
+      const merged=validateGridBudget(mergeGridEdits(stagedEditsRef.current,planned));if(merged.length>10000)throw new Error('累计暂存超过 10000 个单元格，请先保存');stagedEditsRef.current=merged;setStagedEdits(merged);toast.success('粘贴内容已暂存，点击「保存修改」后一次性提交')
     }catch(error){toast.warning(String(error instanceof Error?error.message:error))}
   }
   function selectColumn(e: React.MouseEvent, ci: number) {
@@ -588,32 +637,35 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     else if(e.metaKey||e.ctrlKey){setSelectedColumns(prev=>prev.includes(ci)?prev.filter(c=>c!==ci):[...prev,ci]);columnAnchor.current=ci}
     else {setSelectedColumns([ci]);columnAnchor.current=ci}
   }
-  async function savePastedCells() {
-    if(pasteBusy.current||!pasteEdits.length||pasteBlocked||readOnly)return
-    pasteBusy.current=true;setPasteSaving(true)
-    const owner=contextRef.current,epoch=dataEpoch.current,edits=pasteEdits.map(e=>({...e,pkValues:[...e.pkValues]}));let dispatched=false
+  async function saveStagedEdits() {
+    const pending=stagedEditsRef.current
+    if(stagedBusy.current||!pending.length||stagedBlocked||readOnly)return
+    stagedBusy.current=true;setStagedSaving(true)
+    const owner=contextRef.current,epoch=dataEpoch.current,edits=pending.map(e=>({...e,pkValues:[...e.pkValues]}));let dispatched=false
     try{
-      if(!(await requireProdConfirm(envConn,`保存 ${schema}.${table} 的 ${edits.length} 项粘贴修改`)))return
+      if(!(await requireProdConfirm(envConn,`保存 ${schema}.${table} 的 ${edits.length} 项修改`)))return
       if(owner!==contextRef.current||epoch!==dataEpoch.current)throw new Error('数据视图已变化，未提交修改')
       const {invoke}=await import('@tauri-apps/api/core')
       if(owner!==contextRef.current||epoch!==dataEpoch.current)throw new Error('数据视图已变化，未提交修改')
       dispatched=true
       await invoke('update_cells',{id:connectionId,schema,table,changes:groupGridEdits(edits,columns,explicitPk)})
-      if(mountedRef.current&&owner===contextRef.current){setPasteEdits([]);pasteEditsRef.current=[];pasteBusy.current=false;toast.success('已保存修改，正在重新读取数据库结果');await fetchData();fetchCount()}
-    }catch(error){if(mountedRef.current&&owner===contextRef.current){if(dispatched)setPasteBlocked(true);toast.error(`保存失败：${String(error)}${dispatched?'；请核验数据库后撤销暂存并刷新，禁止直接重试':''}`)}}
-    finally{pasteBusy.current=false;if(mountedRef.current){setPasteSaving(false);if(owner!==contextRef.current){void latestReload.current.fetchData();void latestReload.current.fetchCount()}}}
+      if(mountedRef.current&&owner===contextRef.current){setStagedEdits([]);stagedEditsRef.current=[];stagedBusy.current=false;toast.success('已保存修改，正在重新读取数据库结果');await fetchData();fetchCount()}
+    }catch(error){if(mountedRef.current&&owner===contextRef.current){if(dispatched)setStagedBlocked(true);toast.error(`保存失败：${String(error)}${dispatched?'；请核验数据库后撤销暂存并刷新，禁止直接重试':''}`)}}
+    finally{stagedBusy.current=false;if(mountedRef.current){setStagedSaving(false);if(owner!==contextRef.current){void latestReload.current.fetchData();void latestReload.current.fetchCount()}}}
   }
 
   function startEdit(ri: number, ci: number) {
     if (connType === 'duckdb') return
-    if (readOnly||draftBusy.current||committing||loading||cellBusyRef.current||loadedOwner.current!==contextRef.current) return
-    if(pasteEdits.length){toast.warning('请先保存或撤销粘贴修改');return}
+    if (readOnly||draftBusy.current||committing||loading||stagedBusy.current||stagedSaving||cellBusyRef.current||loadedOwner.current!==contextRef.current) return
+    if(explicitPk.includes(columns[ci])&&stagedEditsRef.current.length){toast.warning('请先保存或撤销暂存修改，再编辑主键');return}
     if (columns.length === 0) { toast.warning('无法读取表结构，无法行内编辑'); return }
     clearCellDetailTimer()
     setCellDetail(null)
+    editSession.current+=1
     setEditCell({ ri, ci })
-    setEditVal(rows[ri][ci] ?? '')
+    setEditVal(gridValue(ri,ci) ?? '')
   }
+  function cancelCellEdit(){stagedEditSession.current=editSession.current;setEditCell(null)}
   async function refreshSavedCell(owner: string) {
     if (!mountedRef.current || owner !== contextRef.current) return
     setEditCell(null)
@@ -625,15 +677,23 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     await latestReload.current.fetchData()
   }
 
-  async function saveCell() {
+  function saveCell() { return submitCell(editVal) }
+  async function submitCell(editVal: string) {
     // Enter 提交后会 setEditCell(null) 卸载 input 触发 onBlur 二次进入 → ref 去重，避免双提交/双 toast
     if (!editCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
     const { ri, ci } = editCell
     const col = columns[ci]
+    if(stagedEditSession.current===editSession.current){setEditCell(null);return}
     const orig = rows[ri][ci]
     const next = editVal === '' && isTemporalColumn(col) ? null : editVal
-    // 值未变化直接退出
-    if ((orig ?? '') === editVal) { setEditCell(null); return }
+    const displayedValue=gridValue(ri,ci)
+    if ((displayedValue ?? '') === editVal) { setEditCell(null); return }
+    if(stageCellEdit(ri,ci,next)){
+      stagedEditSession.current=editSession.current
+      setEditCell(null)
+      return
+    }
+    if(stagedEditsRef.current.length){toast.warning('请先保存或撤销暂存修改，再提交主键修改');setEditCell(null);return}
     const owner = contextRef.current, epoch = dataEpoch.current
     const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
     cellBusyRef.current = true
@@ -737,8 +797,10 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   // 单元格置 NULL（按主键定位）
   async function setCellNull(ri: number, ci: number) {
     if (readOnly || savingCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
-    if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
+    if(committing||draftBusy.current){toast.warning('请等待新增操作完成');return}
     if (columns.length === 0 || !rows[ri]) return
+    if(stageCellEdit(ri,ci,null))return
+    if(stagedEditsRef.current.length){toast.warning('请先保存或撤销暂存修改，再修改主键');return}
     const owner = contextRef.current, epoch = dataEpoch.current
     const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
     cellBusyRef.current = true
@@ -872,10 +934,20 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   // ── 行选择：单选 / Ctrl 多选 / Shift 范围 / 拖动框选 ──
   const lastClickRef  = useRef<number | null>(null)
   const dragAnchorRef = useRef<number | null>(null)
+  const dragFocusRef = useRef<number | null>(null)
   const draggedRef    = useRef(false)
+  const [rowDragPreview, setRowDragPreview] = useState<{ start: number; end: number } | null>(null)
+  const visibleRowIndicesRef = useRef<number[]>([])
+  const rowDragPreviewRange = useMemo(() => rowDragPreview ? {
+    start: Math.min(rowDragPreview.start, rowDragPreview.end),
+    end: Math.max(rowDragPreview.start, rowDragPreview.end),
+  } : null, [rowDragPreview])
+  const selectedRowCount = rowDragPreviewRange
+    ? rowDragPreviewRange.end - rowDragPreviewRange.start + 1
+    : selectedRows.size
 
   function rangeSet(aRi: number, bRi: number): Set<number> {
-    const order = visibleRows.map(v => v.ri)
+    const order = visibleRowIndicesRef.current
     const ai = order.indexOf(aRi), bi = order.indexOf(bRi)
     if (ai < 0 || bi < 0) return new Set([bRi])
     const [lo, hi] = ai < bi ? [ai, bi] : [bi, ai]
@@ -905,22 +977,41 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     if (t.closest('input, button')) return
     e.preventDefault()   // 阻止浏览器原生文字选区（拖动时大片蓝色高亮）
     setCellSel(null)     // 拖整行清单元格选区
+    setSelectedColumns([])
     dragAnchorRef.current = ri
+    dragFocusRef.current = ri
     draggedRef.current = false
+    setRowDragPreview({ start: ri, end: ri })
   }
   function onRowMouseEnter(ri: number) {
     const a = dragAnchorRef.current
     if (a === null) return
-    if (a !== ri) {
+    if (draggedRef.current || a !== ri) {
       draggedRef.current = true
       lastClickRef.current = a
-      setSelectedRows(rangeSet(a, ri))
+      dragFocusRef.current = ri
+      pendingRowDragFocusRef.current = ri
+      schedulePointerSelection()
     }
   }
   useEffect(() => {
-    const up = () => { dragAnchorRef.current = null; cellDragRef.current = false }
+    const up = () => {
+      const anchor = dragAnchorRef.current
+      const focus = dragFocusRef.current
+      const dragged = draggedRef.current
+      flushPendingSelection()
+      if (dragged && anchor !== null) setSelectedRows(rangeSet(anchor, focus ?? anchor))
+      setRowDragPreview(null)
+      dragAnchorRef.current = null
+      dragFocusRef.current = null
+      cellDragRef.current = false
+      if (dragged) window.setTimeout(() => { draggedRef.current = false }, 0)
+    }
     window.addEventListener('mouseup', up)
-    return () => window.removeEventListener('mouseup', up)
+    return () => {
+      window.removeEventListener('mouseup', up)
+      if (selectionRafRef.current !== null) cancelAnimationFrame(selectionRafRef.current)
+    }
   }, [])
 
   // ── 单元格区域选择：在单元格上按下开始框选，拖动扩展焦点 ──────────────────
@@ -939,8 +1030,31 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   function onCellMouseEnter(ri: number, ci: number, buttons: number) {
     if(!(buttons&1)){cellDragRef.current=false;return}
     if (!cellDragRef.current) return
-    setCellSel(s => s ? { a: s.a, f: { ri, ci } } : { a: { ri, ci }, f: { ri, ci } })
-    setActiveCell({ ri, ci })
+    pendingCellDragFocusRef.current = { ri, ci }
+    schedulePointerSelection()
+  }
+  function schedulePointerSelection() {
+    if (selectionRafRef.current !== null) return
+    selectionRafRef.current = requestAnimationFrame(flushPendingSelection)
+  }
+  function flushPendingSelection() {
+    if (selectionRafRef.current !== null) {
+      cancelAnimationFrame(selectionRafRef.current)
+      selectionRafRef.current = null
+    }
+    const rowFocus = pendingRowDragFocusRef.current
+    pendingRowDragFocusRef.current = null
+    const rowAnchor = dragAnchorRef.current
+    if (rowAnchor !== null && rowFocus !== null) setRowDragPreview({ start: rowAnchor, end: rowFocus })
+
+    const cellFocus = pendingCellDragFocusRef.current
+    pendingCellDragFocusRef.current = null
+    if (cellFocus) {
+      setCellSel(selection => selection
+        ? { a: selection.a, f: cellFocus }
+        : { a: cellFocus, f: cellFocus })
+      setActiveCell(cellFocus)
+    }
   }
   function clearCellDetailTimer() {
     if (cellDetailTimerRef.current !== null) {
@@ -955,17 +1069,19 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
       if (editCell) return
       setCellDetail({ ri, ci })
       setCellDetailEditing(false)
-      setCellDetailDraft(rows[ri]?.[ci] ?? '')
+      setCellDetailDraft(gridValue(ri,ci) ?? '')
     }, 180)
   }
   async function saveCellDetail() {
     if (!cellDetail || readOnly || connType === 'duckdb' || savingCell || cellBusyRef.current || loading || loadedOwner.current !== contextRef.current) return
-    if(committing||draftBusy.current||pasteEdits.length||pasteBusy.current){toast.warning('请先保存或撤销粘贴修改');return}
+    if(committing||draftBusy.current){toast.warning('请等待新增操作完成');return}
     const { ri, ci } = cellDetail
     const col = columns[ci]
     const orig = rows[ri]?.[ci] ?? null
     const next = cellDetailDraft === '' && isTemporalColumn(col) ? null : cellDetailDraft
-    if ((orig ?? '') === (next ?? '')) { setCellDetailEditing(false); return }
+    if ((gridValue(ri,ci) ?? '') === (next ?? '')) { setCellDetailEditing(false); return }
+    if(stageCellEdit(ri,ci,next)){setCellDetailEditing(false);return}
+    if(stagedEditsRef.current.length){toast.warning('请先保存或撤销暂存修改，再提交主键修改');return}
     const owner = contextRef.current, epoch = dataEpoch.current
     const current = () => mountedRef.current && owner === contextRef.current && epoch === dataEpoch.current
     cellBusyRef.current = true
@@ -984,7 +1100,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   }
   function openCellDetailIfTruncated(e: React.MouseEvent<HTMLTableCellElement>, ri: number, ci: number) {
     if (editCell) return
-    const value = rows[ri]?.[ci]
+    const value = gridValue(ri,ci)
     if (value === null || value === undefined || value === '') return
     const valueEl = e.currentTarget.querySelector<HTMLElement>('.tb-cell-content')
     const target = valueEl ?? e.currentTarget
@@ -999,12 +1115,10 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
     setRowCtx({ x: e.clientX, y: e.clientY, ri, ci })
   }
   function rowObject(ri: number): Record<string, string | null> {
-    const row = rows[ri] ?? []
-    return Object.fromEntries(columns.map((c, i) => [c, row[i] ?? null]))
+    return Object.fromEntries(columns.map((c, i) => [c, gridValue(ri,i)]))
   }
   function rowText(ri: number): string {
-    const row = rows[ri] ?? []
-    return columns.map((c, i) => `${c}: ${row[i] ?? 'NULL'}`).join('\n')
+    return columns.map((c, i) => `${c}: ${gridValue(ri,i) ?? 'NULL'}`).join('\n')
   }
   useEffect(() => () => clearCellDetailTimer(), [])
   // Mod+A：全选当前页所有单元格（激活区域的表数据）
@@ -1051,13 +1165,30 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   const totalPages = totalCount !== null ? Math.max(1, Math.ceil(totalCount / pageSize)) : null
   const activeFilters = Object.keys(filters).filter((k) => filters[k].value.trim())
 
-  // 表内搜索：全部行保持可见，仅高亮匹配并支持跳转
+  // 表内搜索只改变高亮与跳转目标，不过滤行。
   const kw = searchText.trim().toLowerCase()
-  const visibleRows = rows.map((row, ri) => ({ row, ri }))
-  const matches = kw
+  const visibleRows = useMemo(() => rows.map((row, ri) => ({ row, ri })), [rows])
+  visibleRowIndicesRef.current = visibleRows.map(v => v.ri)
+  const matches = useMemo(() => kw
     ? visibleRows.filter(({ row }) => row.some(c => (c ?? '').toLowerCase().includes(kw))).map(v => v.ri)
-    : []
+    : [], [visibleRows, kw])
   const currentMatch = matches.length > 0 ? matches[Math.min(matchIdx, matches.length - 1)] : null
+  const virtualRows = useMemo(() => {
+    const draftHeight = draftRows.length * 29
+    const range = calculateTableVirtualRange(
+      visibleRows.length,
+      gridViewport.scrollTop,
+      gridViewport.height,
+      TB_GRID_ROW_HEIGHT,
+      TB_GRID_OVERSCAN,
+      draftHeight,
+    )
+    return {
+      rows: visibleRows.slice(range.start, range.end),
+      topPad: range.topPad,
+      bottomPad: range.bottomPad,
+    }
+  }, [draftRows.length, gridViewport, visibleRows])
   // 关键字高亮
   function hl(text: string) {
     if (!kw) return text
@@ -1076,16 +1207,48 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
   // 搜索跳转：当前匹配行滚动到可视区域中部
   useEffect(() => {
     if (currentMatch === null) return
-    tableWrapRef.current
-      ?.querySelector(`tr[data-ri="${currentMatch}"]`)
-      ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const viewport = tableWrapRef.current
+    if (!viewport) return
+    const rowTop = draftRows.length * 29 + currentMatch * TB_GRID_ROW_HEIGHT
+    viewport.scrollTo({
+      top: Math.max(0, rowTop - (viewport.clientHeight - TB_GRID_ROW_HEIGHT) / 2),
+      behavior: 'smooth',
+    })
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentMatch, matchIdx])
+  }, [currentMatch, matchIdx, draftRows.length])
 
   // 滚轮驱动横向滚动条：统一规则（见 utils/wheelScroll）
   useWheelScroll(tableWrapRef)
+  useEffect(() => {
+    const viewport = tableWrapRef.current
+    if (!viewport) return
+    const syncSize = () => setGridViewport(previous => {
+      const next = { scrollTop: viewport.scrollTop, height: viewport.clientHeight || 480 }
+      return previous.scrollTop === next.scrollTop && previous.height === next.height ? previous : next
+    })
+    syncSize()
+    const observer = new ResizeObserver(syncSize)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [])
+  const onGridScroll = useCallback(() => {
+    if (gridScrollRaf.current !== null) return
+    gridScrollRaf.current = requestAnimationFrame(() => {
+      gridScrollRaf.current = null
+      const viewport = tableWrapRef.current
+      if (!viewport) return
+      setGridViewport(previous => {
+        const next = { scrollTop: viewport.scrollTop, height: viewport.clientHeight || 480 }
+        return previous.scrollTop === next.scrollTop && previous.height === next.height ? previous : next
+      })
+    })
+  }, [])
+  useEffect(() => () => {
+    if (gridScrollRaf.current !== null) cancelAnimationFrame(gridScrollRaf.current)
+  }, [])
   const tablePixelWidth = 12 + (draftRows.length > 0 ? 34 : 0) +
     columns.reduce((sum, col) => sum + (colWidths.get(col) ?? TB_DEFAULT_COL_WIDTH), 0)
+  const gridColumnCount = columns.length + 1 + (draftRows.length > 0 ? 1 : 0)
 
   const card = (
       <div
@@ -1151,10 +1314,10 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                 )}
               </div>
             )}
-            {pasteEdits.length > 0 && <>
-              <span className="tb-draft-hint">{pasteEdits.length} 项粘贴待保存{pasteBlocked?' · 需核验后刷新':''}</span>
-              <button className="tb-text-btn tb-text-btn--primary" disabled={pasteSaving||pasteBlocked} onClick={savePastedCells}>{pasteSaving?'保存中…':'保存修改'}</button>
-              <button className="tb-text-btn" disabled={pasteSaving} onClick={()=>{pasteEditsRef.current=[];setPasteEdits([]);setPasteBlocked(false)}}>撤销粘贴</button>
+            {stagedEdits.length > 0 && <>
+              <span className="tb-draft-hint">{stagedEdits.length} 项待保存{stagedBlocked?' · 需核验后刷新':''}</span>
+              <button className="tb-text-btn tb-text-btn--primary" disabled={stagedSaving||stagedBlocked} onClick={saveStagedEdits}>{stagedSaving?'保存中…':'保存修改'}</button>
+              <button className="tb-text-btn" disabled={stagedSaving} onClick={()=>{stagedEditsRef.current=[];setStagedEdits([]);setStagedBlocked(false)}}>撤销修改</button>
             </>}
             {/* 新增行 / 提交 / 取消（ClickHouse 只读：隐藏写操作，仅保留复制） */}
             {!readOnly && draftRows.length > 0 ? (
@@ -1337,7 +1500,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
         )}
 
         {/* Table area */}
-        <div className="tb-table-wrap" ref={tableWrapRef} tabIndex={0}
+        <div className="tb-table-wrap" ref={tableWrapRef} tabIndex={0} onScroll={onGridScroll}
           onMouseDown={e => { if (e.target === e.currentTarget) { setCellSel(null); setActiveCell(null); setSelectedColumns([]) } }}
           aria-label="数据网格：点击选格，Shift 点击扩选，粘贴后保存修改"
           onCopy={e=>{
@@ -1386,7 +1549,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                     const hasFilter = !!filters[col]?.value.trim()
                     const isSorted  = sortCol === col
                     return (
-                      <th key={col} className={'tb-th'+(selectedColumns.includes(ci)?' tb-td--cellsel':'')}
+                      <th key={col} className={'tb-th'+(selectedColumnSet.has(ci)?' tb-td--cellsel':'')}
                         style={{ width: colWidths.get(col) ?? TB_DEFAULT_COL_WIDTH, minWidth: colWidths.get(col) ?? TB_DEFAULT_COL_WIDTH }}
                         data-tip={(() => {
                           const m = colMeta[col]
@@ -1469,7 +1632,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                     </td>
                     {columns.map((col, ci) => (
                       <td key={ci} className="tb-td tb-td--edit">
-                        <input
+                        <TableTemporalInput kind={pickerKind(col)} onPick={value => setDraftCell(di, col, value)}
                           className="tb-cell-input"
                           value={draft[col] ?? ''} disabled={committing||draftBlocked}
                           placeholder="留空用默认值；NULL 按文字"
@@ -1480,9 +1643,14 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                     ))}
                   </tr>
                 ))}
-                {visibleRows.map(({ row, ri }) => (
+                {virtualRows.topPad > 0 && (
+                  <tr className="tb-virtual-spacer" aria-hidden="true">
+                    <td colSpan={gridColumnCount} style={{ height: virtualRows.topPad, padding: 0, border: 0 }} />
+                  </tr>
+                )}
+                {virtualRows.rows.map(({ row, ri }) => (
                   <tr key={ri} data-ri={ri}
-                    className={`tb-tr${selectedRows.has(ri) ? ' tb-tr--selected' : ''}${currentMatch === ri ? ' tb-tr--match' : ''}`}>
+                    className={`tb-tr${(rowDragPreviewRange ? ri >= rowDragPreviewRange.start && ri <= rowDragPreviewRange.end : selectedRows.has(ri)) ? ' tb-tr--selected' : ''}${currentMatch === ri ? ' tb-tr--match' : ''}`}>
 	                    <td className="tb-td tb-td--rownum tb-td--gutter"
 	                      data-tip="点击/拖拽选择行"
 	                      onClick={(e) => handleRowClick(e, ri)}
@@ -1491,7 +1659,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 	                      onContextMenu={(e) => openRowContext(e, ri, 0)} />
                     {draftRows.length > 0 && <td className="tb-td tb-td--ops" />}
                     {row.map((originalCell, ci) => {
-                      const staged = pasteMap.get(`${ri}:${ci}`)
+                      const staged = stagedMap.get(`${ri}:${ci}`)
                       const cell = staged ? staged.newValue : originalCell
                       const isEditing = editCell?.ri === ri && editCell?.ci === ci
                       return (
@@ -1509,14 +1677,15 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                         >
                           {isEditing ? (
                             <div className="tb-cell-edit">
-                              <input
+                              <TableTemporalInput kind={pickerKind(columns[ci])} onCancel={cancelCellEdit}
+                                onPick={value => { setEditVal(value); void submitCell(value) }}
                                 className="tb-cell-input" autoFocus disabled={savingCell}
                                 value={editVal} spellCheck={false}
                                 onChange={(e) => setEditVal(e.target.value)}
                                 onBlur={saveCell}
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') { e.preventDefault(); saveCell() }
-                                  if (e.key === 'Escape') { e.preventDefault(); setEditCell(null) }
+                                  if (e.key === 'Escape') { e.preventDefault(); cancelCellEdit() }
                                 }}
                               />
                               <button className="tb-cell-edit__btn tb-cell-edit__btn--ok" disabled={savingCell}
@@ -1526,7 +1695,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                               </button>
                               <button className="tb-cell-edit__btn tb-cell-edit__btn--cancel" disabled={savingCell}
                                 data-tip="取消" data-shortcut="Esc"
-                                onMouseDown={(e) => e.preventDefault()} onClick={() => setEditCell(null)}>
+                                onMouseDown={(e) => e.preventDefault()} onClick={cancelCellEdit}>
                                 <X size={14} />
                               </button>
                             </div>
@@ -1540,6 +1709,11 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
                     })}
                   </tr>
                 ))}
+                {virtualRows.bottomPad > 0 && (
+                  <tr className="tb-virtual-spacer" aria-hidden="true">
+                    <td colSpan={gridColumnCount} style={{ height: virtualRows.bottomPad, padding: 0, border: 0 }} />
+                  </tr>
+                )}
                 {rows.length === 0 && draftRows.length === 0 && !loading && (
                   <tr>
                     <td colSpan={columns.length + 1} className="tb-empty">{readOnly ? '暂无数据' : '暂无数据，点击右上角「新增行」添加'}</td>
@@ -1613,7 +1787,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
               {commitErr ? <span style={{ color: 'var(--error)' }}>{commitErr}</span> : <>
               {execMs > 0 && `${execMs} ms`}
               {totalCount !== null && ` · 共 ${totalCount.toLocaleString()} 行`}
-              {selectedRows.size > 1 && ` · 已选 ${selectedRows.size} 行`}</>}
+              {selectedRowCount > 1 && ` · 已选 ${selectedRowCount} 行`}</>}
             </span>
             {/* 当前查询 SQL（悬停看完整语句） */}
             {(() => {
@@ -1676,7 +1850,7 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
             <div className="tb-confirm" onClick={(e) => e.stopPropagation()}>
               <div className="tb-confirm__title">删除 {delRows.rows.length} 行？</div>
               <div className="tb-confirm__msg">
-                将按主键删除以下行，无法恢复：<br />
+                将按{explicitPk.length ? '主键' : '定位字段'}查找以下记录，核对原值后删除。删除后无法恢复。<br />
                 <code>
                   {delRows.rows.slice(0, 5).map(row =>
                     delRows.pkCols.map(pc => `${pc}=${row[delRows.columns.indexOf(pc)] ?? 'NULL'}`).join(', ')
@@ -1762,14 +1936,14 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 	                <div className="tb-detail__head-actions">
 	                  <button className="tb-icon-btn" data-tip="复制完整值"
 	                    onClick={() => {
-	                      copyText(rows[cellDetail.ri][cellDetail.ci] ?? 'NULL')
+                      copyText(gridValue(cellDetail.ri,cellDetail.ci) ?? 'NULL')
 	                      toast.success('已复制单元格完整值')
 	                    }}>
 	                    <Copy size={14} />
 	                  </button>
                   {!readOnly && connType !== 'duckdb' && !cellDetailEditing && (
 	                    <button className="tb-icon-btn" data-tip="编辑完整值" onClick={() => {
-	                      setCellDetailDraft(rows[cellDetail.ri][cellDetail.ci] ?? '')
+                      setCellDetailDraft(gridValue(cellDetail.ri,cellDetail.ci) ?? '')
 	                      setCellDetailEditing(true)
 	                    }}><FileCode2 size={14} /></button>
 	                  )}
@@ -1777,10 +1951,13 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
 	                </div>
 	              </div>
 	              <div className="tb-cell-detail__content">
-	                <textarea className="tb-cell-detail__text" readOnly={!cellDetailEditing} spellCheck={false}
-	                  value={cellDetailEditing ? cellDetailDraft : (rows[cellDetail.ri][cellDetail.ci] ?? 'NULL')}
+	                {cellDetailEditing && pickerKind(columns[cellDetail.ci]) ? (
+                    <TableTemporalInput autoFocus className="tb-cell-input" kind={pickerKind(columns[cellDetail.ci])}
+                      value={cellDetailDraft} onChange={e => setCellDetailDraft(e.target.value)} onPick={setCellDetailDraft} />
+                  ) : <textarea className="tb-cell-detail__text" readOnly={!cellDetailEditing} spellCheck={false}
+                  value={cellDetailEditing ? cellDetailDraft : (gridValue(cellDetail.ri,cellDetail.ci) ?? 'NULL')}
 	                  onChange={(e) => setCellDetailDraft(e.target.value)}
-	                  onFocus={(e) => e.currentTarget.select()} />
+	                  onFocus={(e) => e.currentTarget.select()} />}
 	              </div>
 	              {cellDetailEditing && <div className="tb-confirm__actions">
 	                <button className="tb-text-btn" disabled={savingCell} onClick={() => setCellDetailEditing(false)}>取消</button>
@@ -2078,6 +2255,8 @@ export default function TableBrowser({ connectionId, connType, schema, table, ss
         }
         .tb-filter-clear:hover { text-decoration: underline; }
         .tb-tr { transition: background 0.12s ease; user-select: none; cursor: default; }
+        .tb-tr:not(.tb-tr--draft) .tb-td { height: ${TB_GRID_ROW_HEIGHT}px; box-sizing: border-box; }
+        .tb-virtual-spacer, .tb-virtual-spacer td { pointer-events: none; }
         .tb-tr:hover { background: var(--surface-hover); }
         .tb-tr--selected .tb-td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
         .tb-tr--match { background: var(--accent-bg) !important; }

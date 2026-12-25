@@ -2,14 +2,14 @@
 // 无编译时依赖，用户通过驱动管理器下载 Oracle Instant Client 后即可使用。
 // 后端代码完全隔离，不影响任何现有方言。
 
+use super::driver::DriverRegistry;
+use crate::{
+    models::{ConnConfig, TableInfo as DbTableInfo, TestResult},
+    storage::StorageState,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::State;
-use crate::{
-    models::{ConnConfig, TestResult, TableInfo as DbTableInfo},
-    storage::StorageState,
-};
-use super::driver::DriverRegistry;
 
 // ── 前端返回类型 ───────────────────────────────────────────────────────────────
 
@@ -101,17 +101,24 @@ pub struct SequenceInfo {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OracleExtra {
-    #[serde(rename = "oraConnMode",    default)] pub conn_mode:    String,
-    #[serde(rename = "oraServiceName", default)] pub service_name: String,
-    #[serde(rename = "oraSid",         default)] pub sid:          String,
-    #[serde(rename = "oraTnsAlias",    default)] pub tns_alias:    String,
-    #[serde(rename = "oraRole",        default)] pub role:         String,
-    #[serde(rename = "oraSchema",      default)] pub schema:       String,
+    #[serde(rename = "oraConnMode", default)]
+    pub conn_mode: String,
+    #[serde(rename = "oraServiceName", default)]
+    pub service_name: String,
+    #[serde(rename = "oraSid", default)]
+    pub sid: String,
+    #[serde(rename = "oraTnsAlias", default)]
+    pub tns_alias: String,
+    #[serde(rename = "oraRole", default)]
+    pub role: String,
+    #[serde(rename = "oraSchema", default)]
+    pub schema: String,
 }
 
 impl OracleExtra {
     pub fn from_config(c: &ConnConfig) -> Self {
-        c.extra_json.as_deref()
+        c.extra_json
+            .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default()
     }
@@ -121,13 +128,25 @@ impl OracleExtra {
             "sid" => format!(
                 "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))\
                  (CONNECT_DATA=(SID={})))",
-                if self.sid.is_empty() { "orcl" } else { &self.sid }
+                if self.sid.is_empty() {
+                    "orcl"
+                } else {
+                    &self.sid
+                }
             ),
             "tns" => {
-                if self.tns_alias.is_empty() { "orcl".to_string() } else { self.tns_alias.clone() }
+                if self.tns_alias.is_empty() {
+                    "orcl".to_string()
+                } else {
+                    self.tns_alias.clone()
+                }
             }
             _ => {
-                let sn = if self.service_name.is_empty() { "orcl" } else { &self.service_name };
+                let sn = if self.service_name.is_empty() {
+                    "orcl"
+                } else {
+                    &self.service_name
+                };
                 format!("{host}:{port}/{sn}")
             }
         }
@@ -137,26 +156,26 @@ impl OracleExtra {
 // ── OCI 数值类型别名 ───────────────────────────────────────────────────────────
 
 type Sword = i32;
-type Ub4   = u32;
-type Ub2   = u16;
-type Sb4   = i32;
+type Ub4 = u32;
+type Ub2 = u16;
+type Sb4 = i32;
 type OciHp = *mut std::ffi::c_void;
 
 // ── OCI 返回码 ─────────────────────────────────────────────────────────────────
 
-const OCI_SUCCESS:           Sword = 0;
+const OCI_SUCCESS: Sword = 0;
 const OCI_SUCCESS_WITH_INFO: Sword = 1;
-const OCI_NO_DATA:           Sword = 100;
+const OCI_NO_DATA: Sword = 100;
 
 // ── OCI 句柄类型 ───────────────────────────────────────────────────────────────
 
-const OCI_HTYPE_ENV:     Ub4 = 1;
-const OCI_HTYPE_ERROR:   Ub4 = 2;
-const OCI_HTYPE_SVCCTX:  Ub4 = 3;
-const OCI_HTYPE_STMT:    Ub4 = 4;
+const OCI_HTYPE_ENV: Ub4 = 1;
+const OCI_HTYPE_ERROR: Ub4 = 2;
+const OCI_HTYPE_SVCCTX: Ub4 = 3;
+const OCI_HTYPE_STMT: Ub4 = 4;
 #[allow(dead_code)]
-const OCI_HTYPE_DEFINE:  Ub4 = 6;
-const OCI_HTYPE_SERVER:  Ub4 = 8;
+const OCI_HTYPE_DEFINE: Ub4 = 6;
+const OCI_HTYPE_SERVER: Ub4 = 8;
 const OCI_HTYPE_SESSION: Ub4 = 9;
 
 // ── OCI 描述符类型 ────────────────────────────────────────────────────────────
@@ -165,76 +184,100 @@ const OCI_DTYPE_PARAM: Ub4 = 53;
 
 // ── OCI 属性类型 ───────────────────────────────────────────────────────────────
 
-const OCI_ATTR_SERVER:      Ub4 = 6;
-const OCI_ATTR_SESSION:     Ub4 = 7;
-const OCI_ATTR_ROW_COUNT:   Ub4 = 9;
-const OCI_ATTR_NAME:        Ub4 = 4;
+const OCI_ATTR_SERVER: Ub4 = 6;
+const OCI_ATTR_SESSION: Ub4 = 7;
+const OCI_ATTR_ROW_COUNT: Ub4 = 9;
+const OCI_ATTR_NAME: Ub4 = 4;
 #[allow(dead_code)]
-const OCI_ATTR_DATA_SIZE:   Ub4 = 1;
+const OCI_ATTR_DATA_SIZE: Ub4 = 1;
 const OCI_ATTR_PARAM_COUNT: Ub4 = 18;
-const OCI_ATTR_USERNAME:    Ub4 = 22;
-const OCI_ATTR_PASSWORD:    Ub4 = 23;
+const OCI_ATTR_USERNAME: Ub4 = 22;
+const OCI_ATTR_PASSWORD: Ub4 = 23;
 
 // ── OCI 模式常量 ───────────────────────────────────────────────────────────────
 
-const OCI_DEFAULT:     Ub4 = 0;
-const OCI_THREADED:    Ub4 = 1;
-const OCI_SYSDBA:      Ub4 = 2;
-const OCI_SYSOPER:     Ub4 = 4;
-const OCI_CRED_RDBMS:  Ub4 = 1;
-const OCI_NTV_SYNTAX:  Ub4 = 1;
-const OCI_FETCH_NEXT:  Ub2 = 2;
-const SQLT_CHR:        Ub2 = 1;
+const OCI_DEFAULT: Ub4 = 0;
+const OCI_THREADED: Ub4 = 1;
+const OCI_SYSDBA: Ub4 = 2;
+const OCI_SYSOPER: Ub4 = 4;
+const OCI_CRED_RDBMS: Ub4 = 1;
+const OCI_NTV_SYNTAX: Ub4 = 1;
+const OCI_FETCH_NEXT: Ub2 = 2;
+const SQLT_CHR: Ub2 = 1;
 
 // 查询每列最大缓冲区（4K）；DDL/CLOB 使用更大缓冲
 const QUERY_BUF_SIZE: usize = 4096;
-const DDL_BUF_SIZE:   usize = 65536;
-
+const DDL_BUF_SIZE: usize = 65536;
 
 // ── OCI 函数指针类型 ───────────────────────────────────────────────────────────
 
-type FnEnvCreate   = unsafe extern "C" fn(*mut OciHp,Ub4,OciHp,OciHp,OciHp,OciHp,usize,*mut OciHp) -> Sword;
-type FnHandleAlloc = unsafe extern "C" fn(OciHp,*mut OciHp,Ub4,usize,*mut OciHp) -> Sword;
-type FnHandleFree  = unsafe extern "C" fn(OciHp,Ub4) -> Sword;
-type FnServerAtt   = unsafe extern "C" fn(OciHp,OciHp,*const u8,Sb4,Ub4) -> Sword;
-type FnServerDet   = unsafe extern "C" fn(OciHp,OciHp,Ub4) -> Sword;
-type FnAttrSet     = unsafe extern "C" fn(OciHp,Ub4,*const std::ffi::c_void,Ub4,Ub4,OciHp) -> Sword;
-type FnAttrGet     = unsafe extern "C" fn(OciHp,Ub4,*mut std::ffi::c_void,*mut Ub4,Ub4,OciHp) -> Sword;
-type FnSessBegin   = unsafe extern "C" fn(OciHp,OciHp,OciHp,Ub4,Ub4) -> Sword;
-type FnSessEnd     = unsafe extern "C" fn(OciHp,OciHp,OciHp,Ub4) -> Sword;
-type FnStmtPrep2   = unsafe extern "C" fn(OciHp,*mut OciHp,OciHp,*const u8,Ub4,*const u8,Ub4,Ub4,Ub4) -> Sword;
-type FnStmtRel     = unsafe extern "C" fn(OciHp,OciHp,*const u8,Ub4,Ub4) -> Sword;
-type FnStmtExec    = unsafe extern "C" fn(OciHp,OciHp,OciHp,Ub4,Ub4,OciHp,OciHp,Ub4) -> Sword;
-type FnDefByPos    = unsafe extern "C" fn(OciHp,*mut OciHp,OciHp,Ub4,*mut std::ffi::c_void,Sb4,Ub2,*mut i16,*mut Ub2,*mut Ub2,Ub4) -> Sword;
-type FnFetch2      = unsafe extern "C" fn(OciHp,OciHp,Ub4,Ub2,Sb4,Ub4) -> Sword;
-type FnErrGet      = unsafe extern "C" fn(OciHp,Ub4,*mut u8,*mut i32,*mut u8,Ub4,Ub4) -> Sword;
-type FnParamGet    = unsafe extern "C" fn(OciHp,Ub4,OciHp,*mut OciHp,Ub4) -> Sword;
-type FnTransCommit   = unsafe extern "C" fn(OciHp,OciHp,Ub4) -> Sword;
-type FnTransRollback = unsafe extern "C" fn(OciHp,OciHp,Ub4) -> Sword;
+type FnEnvCreate =
+    unsafe extern "C" fn(*mut OciHp, Ub4, OciHp, OciHp, OciHp, OciHp, usize, *mut OciHp) -> Sword;
+type FnHandleAlloc = unsafe extern "C" fn(OciHp, *mut OciHp, Ub4, usize, *mut OciHp) -> Sword;
+type FnHandleFree = unsafe extern "C" fn(OciHp, Ub4) -> Sword;
+type FnServerAtt = unsafe extern "C" fn(OciHp, OciHp, *const u8, Sb4, Ub4) -> Sword;
+type FnServerDet = unsafe extern "C" fn(OciHp, OciHp, Ub4) -> Sword;
+type FnAttrSet =
+    unsafe extern "C" fn(OciHp, Ub4, *const std::ffi::c_void, Ub4, Ub4, OciHp) -> Sword;
+type FnAttrGet =
+    unsafe extern "C" fn(OciHp, Ub4, *mut std::ffi::c_void, *mut Ub4, Ub4, OciHp) -> Sword;
+type FnSessBegin = unsafe extern "C" fn(OciHp, OciHp, OciHp, Ub4, Ub4) -> Sword;
+type FnSessEnd = unsafe extern "C" fn(OciHp, OciHp, OciHp, Ub4) -> Sword;
+type FnStmtPrep2 = unsafe extern "C" fn(
+    OciHp,
+    *mut OciHp,
+    OciHp,
+    *const u8,
+    Ub4,
+    *const u8,
+    Ub4,
+    Ub4,
+    Ub4,
+) -> Sword;
+type FnStmtRel = unsafe extern "C" fn(OciHp, OciHp, *const u8, Ub4, Ub4) -> Sword;
+type FnStmtExec = unsafe extern "C" fn(OciHp, OciHp, OciHp, Ub4, Ub4, OciHp, OciHp, Ub4) -> Sword;
+type FnDefByPos = unsafe extern "C" fn(
+    OciHp,
+    *mut OciHp,
+    OciHp,
+    Ub4,
+    *mut std::ffi::c_void,
+    Sb4,
+    Ub2,
+    *mut i16,
+    *mut Ub2,
+    *mut Ub2,
+    Ub4,
+) -> Sword;
+type FnFetch2 = unsafe extern "C" fn(OciHp, OciHp, Ub4, Ub2, Sb4, Ub4) -> Sword;
+type FnErrGet = unsafe extern "C" fn(OciHp, Ub4, *mut u8, *mut i32, *mut u8, Ub4, Ub4) -> Sword;
+type FnParamGet = unsafe extern "C" fn(OciHp, Ub4, OciHp, *mut OciHp, Ub4) -> Sword;
+type FnTransCommit = unsafe extern "C" fn(OciHp, OciHp, Ub4) -> Sword;
+type FnTransRollback = unsafe extern "C" fn(OciHp, OciHp, Ub4) -> Sword;
 
 // ── OCI 动态库封装 ─────────────────────────────────────────────────────────────
 
 struct OciLib {
-    env_create:   FnEnvCreate,
+    env_create: FnEnvCreate,
     handle_alloc: FnHandleAlloc,
-    handle_free:  FnHandleFree,
-    server_att:   FnServerAtt,
-    server_det:   FnServerDet,
-    attr_set:     FnAttrSet,
-    attr_get:     FnAttrGet,
-    sess_begin:   FnSessBegin,
-    sess_end:     FnSessEnd,
-    stmt_prep2:   FnStmtPrep2,
-    stmt_rel:     FnStmtRel,
-    stmt_exec:    FnStmtExec,
-    def_by_pos:   FnDefByPos,
-    fetch2:       FnFetch2,
-    err_get:      FnErrGet,
-    param_get:    FnParamGet,
-    trans_commit:   FnTransCommit,
+    handle_free: FnHandleFree,
+    server_att: FnServerAtt,
+    server_det: FnServerDet,
+    attr_set: FnAttrSet,
+    attr_get: FnAttrGet,
+    sess_begin: FnSessBegin,
+    sess_end: FnSessEnd,
+    stmt_prep2: FnStmtPrep2,
+    stmt_rel: FnStmtRel,
+    stmt_exec: FnStmtExec,
+    def_by_pos: FnDefByPos,
+    fetch2: FnFetch2,
+    err_get: FnErrGet,
+    param_get: FnParamGet,
+    trans_commit: FnTransCommit,
     trans_rollback: FnTransRollback,
     // _lib 必须最后声明：Rust 按声明逆序 drop 字段，保证清理期间库仍已加载
-    _lib:           libloading::Library,
+    _lib: libloading::Library,
 }
 
 impl OciLib {
@@ -243,8 +286,13 @@ impl OciLib {
         {
             let dir_str = oci_dir.to_string_lossy();
             let current = std::env::var("PATH").unwrap_or_default();
-            if !current.to_lowercase().contains(dir_str.to_lowercase().as_str()) {
-                unsafe { std::env::set_var("PATH", format!("{};{}", dir_str, current)); }
+            if !current
+                .to_lowercase()
+                .contains(dir_str.to_lowercase().as_str())
+            {
+                unsafe {
+                    std::env::set_var("PATH", format!("{};{}", dir_str, current));
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -252,7 +300,9 @@ impl OciLib {
             let dir_str = oci_dir.to_string_lossy();
             let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             if !current.contains(dir_str.as_ref()) {
-                unsafe { std::env::set_var("LD_LIBRARY_PATH", format!("{}:{}", dir_str, current)); }
+                unsafe {
+                    std::env::set_var("LD_LIBRARY_PATH", format!("{}:{}", dir_str, current));
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -260,13 +310,18 @@ impl OciLib {
             let dir_str = oci_dir.to_string_lossy();
             let current = std::env::var("DYLD_LIBRARY_PATH").unwrap_or_default();
             if !current.contains(dir_str.as_ref()) {
-                unsafe { std::env::set_var("DYLD_LIBRARY_PATH", format!("{}:{}", dir_str, current)); }
+                unsafe {
+                    std::env::set_var("DYLD_LIBRARY_PATH", format!("{}:{}", dir_str, current));
+                }
             }
         }
 
-        #[cfg(windows)]              let lib_name = "oci.dll";
-        #[cfg(target_os = "linux")]  let lib_name = "libclntsh.so";
-        #[cfg(target_os = "macos")]  let lib_name = "libclntsh.dylib";
+        #[cfg(windows)]
+        let lib_name = "oci.dll";
+        #[cfg(target_os = "linux")]
+        let lib_name = "libclntsh.so";
+        #[cfg(target_os = "macos")]
+        let lib_name = "libclntsh.dylib";
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let lib_name = "libclntsh.so";
 
@@ -276,20 +331,23 @@ impl OciLib {
         let lib = unsafe {
             #[cfg(unix)]
             {
-                use libloading::os::unix::{Library as UnixLib, RTLD_LAZY, RTLD_GLOBAL};
-                let ul = UnixLib::open(Some(&lib_path), RTLD_LAZY | RTLD_GLOBAL)
-                    .map_err(|e| format!(
+                use libloading::os::unix::{Library as UnixLib, RTLD_GLOBAL, RTLD_LAZY};
+                let ul = UnixLib::open(Some(&lib_path), RTLD_LAZY | RTLD_GLOBAL).map_err(|e| {
+                    format!(
                         "无法加载 Oracle Instant Client（{lib_name}）。\n\
                          请确认已下载并解压到正确目录，且文件完整。\n错误：{e}"
-                    ))?;
+                    )
+                })?;
                 libloading::Library::from(ul)
             }
             #[cfg(not(unix))]
             {
-                libloading::Library::new(&lib_path).map_err(|e| format!(
-                    "无法加载 Oracle Instant Client（{lib_name}）。\n\
+                libloading::Library::new(&lib_path).map_err(|e| {
+                    format!(
+                        "无法加载 Oracle Instant Client（{lib_name}）。\n\
                      请确认已下载并解压到正确目录，且文件完整。\n错误：{e}"
-                ))?
+                    )
+                })?
             }
         };
 
@@ -306,25 +364,25 @@ impl OciLib {
         }
 
         Ok(Self {
-            env_create:   sym!(b"OCIEnvCreate",    FnEnvCreate),
-            handle_alloc: sym!(b"OCIHandleAlloc",  FnHandleAlloc),
-            handle_free:  sym!(b"OCIHandleFree",   FnHandleFree),
-            server_att:   sym!(b"OCIServerAttach", FnServerAtt),
-            server_det:   sym!(b"OCIServerDetach", FnServerDet),
-            attr_set:     sym!(b"OCIAttrSet",      FnAttrSet),
-            attr_get:     sym!(b"OCIAttrGet",      FnAttrGet),
-            sess_begin:   sym!(b"OCISessionBegin", FnSessBegin),
-            sess_end:     sym!(b"OCISessionEnd",   FnSessEnd),
-            stmt_prep2:   sym!(b"OCIStmtPrepare2", FnStmtPrep2),
-            stmt_rel:     sym!(b"OCIStmtRelease",  FnStmtRel),
-            stmt_exec:    sym!(b"OCIStmtExecute",  FnStmtExec),
-            def_by_pos:   sym!(b"OCIDefineByPos",  FnDefByPos),
-            fetch2:       sym!(b"OCIStmtFetch2",   FnFetch2),
-            err_get:      sym!(b"OCIErrorGet",     FnErrGet),
-            param_get:    sym!(b"OCIParamGet",     FnParamGet),
-            trans_commit:   sym!(b"OCITransCommit",   FnTransCommit),
+            env_create: sym!(b"OCIEnvCreate", FnEnvCreate),
+            handle_alloc: sym!(b"OCIHandleAlloc", FnHandleAlloc),
+            handle_free: sym!(b"OCIHandleFree", FnHandleFree),
+            server_att: sym!(b"OCIServerAttach", FnServerAtt),
+            server_det: sym!(b"OCIServerDetach", FnServerDet),
+            attr_set: sym!(b"OCIAttrSet", FnAttrSet),
+            attr_get: sym!(b"OCIAttrGet", FnAttrGet),
+            sess_begin: sym!(b"OCISessionBegin", FnSessBegin),
+            sess_end: sym!(b"OCISessionEnd", FnSessEnd),
+            stmt_prep2: sym!(b"OCIStmtPrepare2", FnStmtPrep2),
+            stmt_rel: sym!(b"OCIStmtRelease", FnStmtRel),
+            stmt_exec: sym!(b"OCIStmtExecute", FnStmtExec),
+            def_by_pos: sym!(b"OCIDefineByPos", FnDefByPos),
+            fetch2: sym!(b"OCIStmtFetch2", FnFetch2),
+            err_get: sym!(b"OCIErrorGet", FnErrGet),
+            param_get: sym!(b"OCIParamGet", FnParamGet),
+            trans_commit: sym!(b"OCITransCommit", FnTransCommit),
             trans_rollback: sym!(b"OCITransRollback", FnTransRollback),
-            _lib:           lib,
+            _lib: lib,
         })
     }
 
@@ -332,12 +390,25 @@ impl OciLib {
         let mut buf = vec![0u8; 1024];
         let mut code: i32 = 0;
         unsafe {
-            (self.err_get)(errhp, 1, std::ptr::null_mut(), &mut code,
-                buf.as_mut_ptr(), buf.len() as Ub4, OCI_HTYPE_ERROR);
+            (self.err_get)(
+                errhp,
+                1,
+                std::ptr::null_mut(),
+                &mut code,
+                buf.as_mut_ptr(),
+                buf.len() as Ub4,
+                OCI_HTYPE_ERROR,
+            );
         }
         let msg = String::from_utf8_lossy(&buf)
-            .trim_end_matches('\0').trim().to_string();
-        if msg.is_empty() { format!("ORA-{code:05}") } else { msg }
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if msg.is_empty() {
+            format!("ORA-{code:05}")
+        } else {
+            msg
+        }
     }
 
     fn ok(&self, rc: Sword, errhp: OciHp, op: &str) -> Result<(), String> {
@@ -351,14 +422,14 @@ impl OciLib {
 // ── OCI 会话句柄（带 Drop 自动清理）─────────────────────────────────────────────
 
 struct OciHandles {
-    errhp:           OciHp,
-    srvhp:           OciHp,
-    svchp:           OciHp,
-    usrhp:           OciHp,
-    env:             OciHp,
-    session_open:    bool,
+    errhp: OciHp,
+    srvhp: OciHp,
+    svchp: OciHp,
+    usrhp: OciHp,
+    env: OciHp,
+    session_open: bool,
     server_attached: bool,
-    oci:             OciLib,
+    oci: OciLib,
 }
 
 impl Drop for OciHandles {
@@ -370,11 +441,21 @@ impl Drop for OciHandles {
             if self.server_attached {
                 (self.oci.server_det)(self.srvhp, self.errhp, OCI_DEFAULT);
             }
-            if !self.usrhp.is_null() { (self.oci.handle_free)(self.usrhp, OCI_HTYPE_SESSION); }
-            if !self.svchp.is_null() { (self.oci.handle_free)(self.svchp, OCI_HTYPE_SVCCTX); }
-            if !self.srvhp.is_null() { (self.oci.handle_free)(self.srvhp, OCI_HTYPE_SERVER); }
-            if !self.errhp.is_null() { (self.oci.handle_free)(self.errhp, OCI_HTYPE_ERROR); }
-            if !self.env.is_null()   { (self.oci.handle_free)(self.env,   OCI_HTYPE_ENV); }
+            if !self.usrhp.is_null() {
+                (self.oci.handle_free)(self.usrhp, OCI_HTYPE_SESSION);
+            }
+            if !self.svchp.is_null() {
+                (self.oci.handle_free)(self.svchp, OCI_HTYPE_SVCCTX);
+            }
+            if !self.srvhp.is_null() {
+                (self.oci.handle_free)(self.srvhp, OCI_HTYPE_SERVER);
+            }
+            if !self.errhp.is_null() {
+                (self.oci.handle_free)(self.errhp, OCI_HTYPE_ERROR);
+            }
+            if !self.env.is_null() {
+                (self.oci.handle_free)(self.env, OCI_HTYPE_ENV);
+            }
         }
     }
 }
@@ -382,11 +463,15 @@ impl Drop for OciHandles {
 unsafe impl Send for OciHandles {}
 
 impl OciHandles {
-    fn connect(oci: OciLib, user: &str, pass: &str, conn_str: &str, auth_mode: Ub4)
-        -> Result<Self, String>
-    {
+    fn connect(
+        oci: OciLib,
+        user: &str,
+        pass: &str,
+        conn_str: &str,
+        auth_mode: Ub4,
+    ) -> Result<Self, String> {
         let null_hp: OciHp = std::ptr::null_mut();
-        let mut env:   OciHp = null_hp;
+        let mut env: OciHp = null_hp;
         let mut errhp: OciHp = null_hp;
         let mut srvhp: OciHp = null_hp;
         let mut svchp: OciHp = null_hp;
@@ -397,47 +482,89 @@ impl OciHandles {
             unsafe { std::env::set_var("NLS_LANG", "AMERICAN_AMERICA.AL32UTF8") };
         }
         let rc = unsafe {
-            (oci.env_create)(&mut env, OCI_THREADED, null_hp, null_hp, null_hp, null_hp, 0, std::ptr::null_mut())
+            (oci.env_create)(
+                &mut env,
+                OCI_THREADED,
+                null_hp,
+                null_hp,
+                null_hp,
+                null_hp,
+                0,
+                std::ptr::null_mut(),
+            )
         };
         if rc != OCI_SUCCESS && rc != OCI_SUCCESS_WITH_INFO {
-            return Err("OCIEnvCreate 失败：无法初始化 Oracle 环境，请确认 Instant Client 版本兼容".into());
+            return Err(
+                "OCIEnvCreate 失败：无法初始化 Oracle 环境，请确认 Instant Client 版本兼容".into(),
+            );
         }
 
         let alloc = |typ: Ub4, out: *mut OciHp, op: &str| -> Result<(), String> {
             let rc = unsafe { (oci.handle_alloc)(env, out, typ, 0, std::ptr::null_mut()) };
-            if rc != OCI_SUCCESS { Err(format!("{op} 句柄分配失败")) } else { Ok(()) }
+            if rc != OCI_SUCCESS {
+                Err(format!("{op} 句柄分配失败"))
+            } else {
+                Ok(())
+            }
         };
-        alloc(OCI_HTYPE_ERROR,   &mut errhp, "OCIHandleAlloc(error)")?;
-        alloc(OCI_HTYPE_SERVER,  &mut srvhp, "OCIHandleAlloc(server)")?;
-        alloc(OCI_HTYPE_SVCCTX,  &mut svchp, "OCIHandleAlloc(svcctx)")?;
+        alloc(OCI_HTYPE_ERROR, &mut errhp, "OCIHandleAlloc(error)")?;
+        alloc(OCI_HTYPE_SERVER, &mut srvhp, "OCIHandleAlloc(server)")?;
+        alloc(OCI_HTYPE_SVCCTX, &mut svchp, "OCIHandleAlloc(svcctx)")?;
         alloc(OCI_HTYPE_SESSION, &mut usrhp, "OCIHandleAlloc(session)")?;
 
         let mut h = OciHandles {
-            oci, env, errhp, srvhp, svchp, usrhp,
-            session_open: false, server_attached: false,
+            oci,
+            env,
+            errhp,
+            srvhp,
+            svchp,
+            usrhp,
+            session_open: false,
+            server_attached: false,
         };
 
         let cs = conn_str.as_bytes();
-        let rc = unsafe { (h.oci.server_att)(srvhp, errhp, cs.as_ptr(), cs.len() as Sb4, OCI_DEFAULT) };
+        let rc =
+            unsafe { (h.oci.server_att)(srvhp, errhp, cs.as_ptr(), cs.len() as Sb4, OCI_DEFAULT) };
         h.oci.ok(rc, errhp, "OCIServerAttach")?;
         h.server_attached = true;
 
-        let rc = unsafe { (h.oci.attr_set)(svchp, OCI_HTYPE_SVCCTX, srvhp, 0, OCI_ATTR_SERVER, errhp) };
+        let rc =
+            unsafe { (h.oci.attr_set)(svchp, OCI_HTYPE_SVCCTX, srvhp, 0, OCI_ATTR_SERVER, errhp) };
         h.oci.ok(rc, errhp, "OCIAttrSet(server)")?;
 
         let ub = user.as_bytes();
-        let rc = unsafe { (h.oci.attr_set)(usrhp, OCI_HTYPE_SESSION, ub.as_ptr().cast(), ub.len() as Ub4, OCI_ATTR_USERNAME, errhp) };
+        let rc = unsafe {
+            (h.oci.attr_set)(
+                usrhp,
+                OCI_HTYPE_SESSION,
+                ub.as_ptr().cast(),
+                ub.len() as Ub4,
+                OCI_ATTR_USERNAME,
+                errhp,
+            )
+        };
         h.oci.ok(rc, errhp, "OCIAttrSet(username)")?;
 
         let pb = pass.as_bytes();
-        let rc = unsafe { (h.oci.attr_set)(usrhp, OCI_HTYPE_SESSION, pb.as_ptr().cast(), pb.len() as Ub4, OCI_ATTR_PASSWORD, errhp) };
+        let rc = unsafe {
+            (h.oci.attr_set)(
+                usrhp,
+                OCI_HTYPE_SESSION,
+                pb.as_ptr().cast(),
+                pb.len() as Ub4,
+                OCI_ATTR_PASSWORD,
+                errhp,
+            )
+        };
         h.oci.ok(rc, errhp, "OCIAttrSet(password)")?;
 
         let rc = unsafe { (h.oci.sess_begin)(svchp, errhp, usrhp, OCI_CRED_RDBMS, auth_mode) };
         h.oci.ok(rc, errhp, "OCISessionBegin")?;
         h.session_open = true;
 
-        let rc = unsafe { (h.oci.attr_set)(svchp, OCI_HTYPE_SVCCTX, usrhp, 0, OCI_ATTR_SESSION, errhp) };
+        let rc =
+            unsafe { (h.oci.attr_set)(svchp, OCI_HTYPE_SVCCTX, usrhp, 0, OCI_ATTR_SESSION, errhp) };
         h.oci.ok(rc, errhp, "OCIAttrSet(session)")?;
 
         Ok(h)
@@ -447,18 +574,36 @@ impl OciHandles {
         let sql = b"SELECT 1 FROM DUAL";
         let mut stmthp: OciHp = std::ptr::null_mut();
         let rc = unsafe {
-            (self.oci.stmt_prep2)(self.svchp, &mut stmthp, self.errhp,
-                sql.as_ptr(), sql.len() as Ub4,
-                std::ptr::null(), 0, OCI_NTV_SYNTAX, OCI_DEFAULT)
+            (self.oci.stmt_prep2)(
+                self.svchp,
+                &mut stmthp,
+                self.errhp,
+                sql.as_ptr(),
+                sql.len() as Ub4,
+                std::ptr::null(),
+                0,
+                OCI_NTV_SYNTAX,
+                OCI_DEFAULT,
+            )
         };
         self.oci.ok(rc, self.errhp, "OCIStmtPrepare2")?;
 
         let rc = unsafe {
-            (self.oci.stmt_exec)(self.svchp, stmthp, self.errhp,
-                0, 0, std::ptr::null_mut(), std::ptr::null_mut(), OCI_DEFAULT)
+            (self.oci.stmt_exec)(
+                self.svchp,
+                stmthp,
+                self.errhp,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                OCI_DEFAULT,
+            )
         };
         if let Err(e) = self.oci.ok(rc, self.errhp, "OCIStmtExecute") {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Err(e);
         }
 
@@ -468,14 +613,27 @@ impl OciHandles {
         let mut rcode: Ub2 = 0;
         let mut defhp: OciHp = std::ptr::null_mut();
         let rc = unsafe {
-            (self.oci.def_by_pos)(stmthp, &mut defhp, self.errhp,
-                1, buf.as_mut_ptr().cast(), buf.len() as Sb4,
-                SQLT_CHR, &mut ind, &mut rlen, &mut rcode, OCI_DEFAULT)
+            (self.oci.def_by_pos)(
+                stmthp,
+                &mut defhp,
+                self.errhp,
+                1,
+                buf.as_mut_ptr().cast(),
+                buf.len() as Sb4,
+                SQLT_CHR,
+                &mut ind,
+                &mut rlen,
+                &mut rcode,
+                OCI_DEFAULT,
+            )
         };
         let _ = self.oci.ok(rc, self.errhp, "OCIDefineByPos");
-        let rc = unsafe { (self.oci.fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT) };
+        let rc =
+            unsafe { (self.oci.fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT) };
         let _ = self.oci.ok(rc, self.errhp, "OCIStmtFetch2");
-        unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+        unsafe {
+            (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+        }
         Ok(())
     }
 
@@ -487,26 +645,51 @@ impl OciHandles {
     /// 执行单列大文本查询（DDL/CLOB），返回第一行第一列字符串
     fn query_single_text(&self, sql: &str) -> Result<Option<String>, String> {
         let (_, rows) = self.query_rows_impl(sql, DDL_BUF_SIZE)?;
-        Ok(rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()))
+        Ok(rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten()))
     }
 
-    fn query_rows_impl(&self, sql: &str, buf_size: usize) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
+    fn query_rows_impl(
+        &self,
+        sql: &str,
+        buf_size: usize,
+    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
         let sql_bytes = sql.as_bytes();
         let mut stmthp: OciHp = std::ptr::null_mut();
 
         let rc = unsafe {
-            (self.oci.stmt_prep2)(self.svchp, &mut stmthp, self.errhp,
-                sql_bytes.as_ptr(), sql_bytes.len() as Ub4,
-                std::ptr::null(), 0, OCI_NTV_SYNTAX, OCI_DEFAULT)
+            (self.oci.stmt_prep2)(
+                self.svchp,
+                &mut stmthp,
+                self.errhp,
+                sql_bytes.as_ptr(),
+                sql_bytes.len() as Ub4,
+                std::ptr::null(),
+                0,
+                OCI_NTV_SYNTAX,
+                OCI_DEFAULT,
+            )
         };
         self.oci.ok(rc, self.errhp, "OCIStmtPrepare2")?;
 
         let exec_rc = unsafe {
-            (self.oci.stmt_exec)(self.svchp, stmthp, self.errhp,
-                0, 0, std::ptr::null_mut(), std::ptr::null_mut(), OCI_DEFAULT)
+            (self.oci.stmt_exec)(
+                self.svchp,
+                stmthp,
+                self.errhp,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                OCI_DEFAULT,
+            )
         };
         if let Err(e) = self.oci.ok(exec_rc, self.errhp, "OCIStmtExecute") {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Err(e);
         }
 
@@ -514,18 +697,25 @@ impl OciHandles {
         let mut col_count: Ub4 = 0;
         let rc = unsafe {
             (self.oci.attr_get)(
-                stmthp, OCI_HTYPE_STMT,
+                stmthp,
+                OCI_HTYPE_STMT,
                 (&mut col_count as *mut Ub4).cast(),
-                std::ptr::null_mut(), OCI_ATTR_PARAM_COUNT, self.errhp,
+                std::ptr::null_mut(),
+                OCI_ATTR_PARAM_COUNT,
+                self.errhp,
             )
         };
         if let Err(e) = self.oci.ok(rc, self.errhp, "OCIAttrGet(param_count)") {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Err(e);
         }
         let ncols = col_count as usize;
         if ncols == 0 {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Ok((vec![], vec![]));
         }
 
@@ -534,16 +724,24 @@ impl OciHandles {
         // 每列一个堆分配缓冲，地址固定（不 resize）
         let mut buffers: Vec<Vec<u8>> = (0..ncols).map(|_| vec![0u8; buf_size]).collect();
         let mut indicators: Vec<i16> = vec![0i16; ncols];
-        let mut ret_lens:   Vec<Ub2>  = vec![0u16; ncols];
-        let mut ret_codes:  Vec<Ub2>  = vec![0u16; ncols];
+        let mut ret_lens: Vec<Ub2> = vec![0u16; ncols];
+        let mut ret_codes: Vec<Ub2> = vec![0u16; ncols];
 
         for i in 0..ncols {
             let mut col_desc: OciHp = std::ptr::null_mut();
             let rc = unsafe {
-                (self.oci.param_get)(stmthp, OCI_HTYPE_STMT, self.errhp, &mut col_desc, (i + 1) as Ub4)
+                (self.oci.param_get)(
+                    stmthp,
+                    OCI_HTYPE_STMT,
+                    self.errhp,
+                    &mut col_desc,
+                    (i + 1) as Ub4,
+                )
             };
             if let Err(e) = self.oci.ok(rc, self.errhp, "OCIParamGet") {
-                unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+                unsafe {
+                    (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+                }
                 return Err(e);
             }
 
@@ -551,13 +749,19 @@ impl OciHandles {
             let mut name_len: Ub4 = 0;
             unsafe {
                 (self.oci.attr_get)(
-                    col_desc, OCI_DTYPE_PARAM,
+                    col_desc,
+                    OCI_DTYPE_PARAM,
                     (&mut name_ptr as *mut *mut u8).cast(),
-                    &mut name_len, OCI_ATTR_NAME, self.errhp,
+                    &mut name_len,
+                    OCI_ATTR_NAME,
+                    self.errhp,
                 );
             }
             let name = if !name_ptr.is_null() && name_len > 0 {
-                unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len as usize)).to_string() }
+                unsafe {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len as usize))
+                        .to_string()
+                }
             } else {
                 format!("COL{}", i + 1)
             };
@@ -565,8 +769,8 @@ impl OciHandles {
         }
 
         // 预先获取各 Vec 的稳定原始指针（不 resize，地址不变）
-        let ind_ptr   = indicators.as_mut_ptr();
-        let rlen_ptr  = ret_lens.as_mut_ptr();
+        let ind_ptr = indicators.as_mut_ptr();
+        let rlen_ptr = ret_lens.as_mut_ptr();
         let rcode_ptr = ret_codes.as_mut_ptr();
 
         // 绑定每列输出缓冲
@@ -575,9 +779,12 @@ impl OciHandles {
             let mut defhp: OciHp = std::ptr::null_mut();
             let rc = unsafe {
                 (self.oci.def_by_pos)(
-                    stmthp, &mut defhp, self.errhp,
+                    stmthp,
+                    &mut defhp,
+                    self.errhp,
                     (i + 1) as Ub4,
-                    buf_ptr.cast(), buf_size as Sb4,
+                    buf_ptr.cast(),
+                    buf_size as Sb4,
                     SQLT_CHR,
                     ind_ptr.add(i),
                     rlen_ptr.add(i),
@@ -586,34 +793,34 @@ impl OciHandles {
                 )
             };
             if let Err(e) = self.oci.ok(rc, self.errhp, "OCIDefineByPos") {
-                unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+                unsafe {
+                    (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+                }
                 return Err(e);
             }
         }
 
         // Fetch 循环
         let decoded = (|| -> Result<Vec<Vec<Option<String>>>, String> {
-            let mut budget = super::query_result_budget::ResultBudget::default();
             let mut rows: Vec<Vec<Option<String>>> = Vec::new();
             loop {
                 let rc = unsafe {
                     (self.oci.fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT)
                 };
-                if rc == OCI_NO_DATA { break; }
+                if rc == OCI_NO_DATA {
+                    break;
+                }
                 if let Err(e) = self.oci.ok(rc, self.errhp, "OCIStmtFetch2") {
                     return Err(e);
                 }
-                budget.start_row()?;
                 let mut row = Vec::with_capacity(ncols);
                 for i in 0..ncols {
                     let ind = unsafe { *ind_ptr.add(i) };
                     if ind == -1 {
-                        budget.cell(None)?;
                         row.push(None);
                     } else {
                         let len = unsafe { *rlen_ptr.add(i) } as usize;
                         let s = String::from_utf8_lossy(&buffers[i][..len]).to_string();
-                        budget.cell(Some(&s))?;
                         row.push(Some(s));
                     }
                 }
@@ -622,11 +829,18 @@ impl OciHandles {
 
             Ok(rows)
         })();
-        unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+        unsafe {
+            (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+        }
         Ok((col_names, decoded?))
     }
 
-    fn stream_query_rows_impl<F>(&self, sql: &str, buf_size: usize, mut on_item: F) -> Result<u64, String>
+    fn stream_query_rows_impl<F>(
+        &self,
+        sql: &str,
+        buf_size: usize,
+        mut on_item: F,
+    ) -> Result<u64, String>
     where
         F: FnMut(&[String], Option<&[Option<String>]>) -> Result<(), String>,
     {
@@ -634,52 +848,85 @@ impl OciHandles {
         let mut stmthp: OciHp = std::ptr::null_mut();
 
         let rc = unsafe {
-            (self.oci.stmt_prep2)(self.svchp, &mut stmthp, self.errhp,
-                sql_bytes.as_ptr(), sql_bytes.len() as Ub4,
-                std::ptr::null(), 0, OCI_NTV_SYNTAX, OCI_DEFAULT)
+            (self.oci.stmt_prep2)(
+                self.svchp,
+                &mut stmthp,
+                self.errhp,
+                sql_bytes.as_ptr(),
+                sql_bytes.len() as Ub4,
+                std::ptr::null(),
+                0,
+                OCI_NTV_SYNTAX,
+                OCI_DEFAULT,
+            )
         };
         self.oci.ok(rc, self.errhp, "OCIStmtPrepare2")?;
 
         let exec_rc = unsafe {
-            (self.oci.stmt_exec)(self.svchp, stmthp, self.errhp,
-                0, 0, std::ptr::null_mut(), std::ptr::null_mut(), OCI_DEFAULT)
+            (self.oci.stmt_exec)(
+                self.svchp,
+                stmthp,
+                self.errhp,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                OCI_DEFAULT,
+            )
         };
         if let Err(e) = self.oci.ok(exec_rc, self.errhp, "OCIStmtExecute") {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Err(e);
         }
 
         let mut col_count: Ub4 = 0;
         let rc = unsafe {
             (self.oci.attr_get)(
-                stmthp, OCI_HTYPE_STMT,
+                stmthp,
+                OCI_HTYPE_STMT,
                 (&mut col_count as *mut Ub4).cast(),
-                std::ptr::null_mut(), OCI_ATTR_PARAM_COUNT, self.errhp,
+                std::ptr::null_mut(),
+                OCI_ATTR_PARAM_COUNT,
+                self.errhp,
             )
         };
         if let Err(e) = self.oci.ok(rc, self.errhp, "OCIAttrGet(param_count)") {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Err(e);
         }
         let ncols = col_count as usize;
         if ncols == 0 {
-            unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+            unsafe {
+                (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+            }
             return Ok(0);
         }
 
         let mut col_names: Vec<String> = Vec::with_capacity(ncols);
         let mut buffers: Vec<Vec<u8>> = (0..ncols).map(|_| vec![0u8; buf_size]).collect();
         let mut indicators: Vec<i16> = vec![0i16; ncols];
-        let mut ret_lens:   Vec<Ub2>  = vec![0u16; ncols];
-        let mut ret_codes:  Vec<Ub2>  = vec![0u16; ncols];
+        let mut ret_lens: Vec<Ub2> = vec![0u16; ncols];
+        let mut ret_codes: Vec<Ub2> = vec![0u16; ncols];
 
         for i in 0..ncols {
             let mut col_desc: OciHp = std::ptr::null_mut();
             let rc = unsafe {
-                (self.oci.param_get)(stmthp, OCI_HTYPE_STMT, self.errhp, &mut col_desc, (i + 1) as Ub4)
+                (self.oci.param_get)(
+                    stmthp,
+                    OCI_HTYPE_STMT,
+                    self.errhp,
+                    &mut col_desc,
+                    (i + 1) as Ub4,
+                )
             };
             if let Err(e) = self.oci.ok(rc, self.errhp, "OCIParamGet") {
-                unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+                unsafe {
+                    (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+                }
                 return Err(e);
             }
 
@@ -687,13 +934,19 @@ impl OciHandles {
             let mut name_len: Ub4 = 0;
             unsafe {
                 (self.oci.attr_get)(
-                    col_desc, OCI_DTYPE_PARAM,
+                    col_desc,
+                    OCI_DTYPE_PARAM,
                     (&mut name_ptr as *mut *mut u8).cast(),
-                    &mut name_len, OCI_ATTR_NAME, self.errhp,
+                    &mut name_len,
+                    OCI_ATTR_NAME,
+                    self.errhp,
                 );
             }
             let name = if !name_ptr.is_null() && name_len > 0 {
-                unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len as usize)).to_string() }
+                unsafe {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(name_ptr, name_len as usize))
+                        .to_string()
+                }
             } else {
                 format!("COL{}", i + 1)
             };
@@ -701,8 +954,8 @@ impl OciHandles {
         }
         on_item(&col_names, None)?;
 
-        let ind_ptr   = indicators.as_mut_ptr();
-        let rlen_ptr  = ret_lens.as_mut_ptr();
+        let ind_ptr = indicators.as_mut_ptr();
+        let rlen_ptr = ret_lens.as_mut_ptr();
         let rcode_ptr = ret_codes.as_mut_ptr();
 
         for i in 0..ncols {
@@ -710,9 +963,12 @@ impl OciHandles {
             let mut defhp: OciHp = std::ptr::null_mut();
             let rc = unsafe {
                 (self.oci.def_by_pos)(
-                    stmthp, &mut defhp, self.errhp,
+                    stmthp,
+                    &mut defhp,
+                    self.errhp,
                     (i + 1) as Ub4,
-                    buf_ptr.cast(), buf_size as Sb4,
+                    buf_ptr.cast(),
+                    buf_size as Sb4,
                     SQLT_CHR,
                     ind_ptr.add(i),
                     rlen_ptr.add(i),
@@ -721,19 +977,24 @@ impl OciHandles {
                 )
             };
             if let Err(e) = self.oci.ok(rc, self.errhp, "OCIDefineByPos") {
-                unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+                unsafe {
+                    (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+                }
                 return Err(e);
             }
         }
 
         let mut rows = 0u64;
         loop {
-            let rc = unsafe {
-                (self.oci.fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT)
-            };
-            if rc == OCI_NO_DATA { break; }
+            let rc =
+                unsafe { (self.oci.fetch2)(stmthp, self.errhp, 1, OCI_FETCH_NEXT, 0, OCI_DEFAULT) };
+            if rc == OCI_NO_DATA {
+                break;
+            }
             if let Err(e) = self.oci.ok(rc, self.errhp, "OCIStmtFetch2") {
-                unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+                unsafe {
+                    (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+                }
                 return Err(e);
             }
             let mut row = Vec::with_capacity(ncols);
@@ -751,7 +1012,9 @@ impl OciHandles {
             rows += 1;
         }
 
-        unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+        unsafe {
+            (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+        }
         Ok(rows)
     }
 
@@ -772,13 +1035,15 @@ impl OciHandles {
 
     /// 显式提交事务
     fn commit_tx(&self) -> Result<(), String> {
-        self.checked_commit_tx().map(|_| ())
+        self.checked_commit_tx()
+            .map(|_| ())
             .map_err(|e| format!("提交失败，提交结果未知；请核实数据库状态，勿重复提交: {e}"))
     }
 
     /// 显式回滚事务
     fn rollback_tx(&self) -> Result<(), String> {
-        self.checked_rollback_tx().map(|_| ())
+        self.checked_rollback_tx()
+            .map(|_| ())
             .map_err(|e| format!("回滚失败，事务结果未知: {e}"))
     }
 
@@ -799,28 +1064,53 @@ impl OciHandles {
         let mut stmthp: OciHp = std::ptr::null_mut();
 
         let rc = unsafe {
-            (self.oci.stmt_prep2)(self.svchp, &mut stmthp, self.errhp,
-                sql_bytes.as_ptr(), sql_bytes.len() as Ub4,
-                std::ptr::null(), 0, OCI_NTV_SYNTAX, OCI_DEFAULT)
+            (self.oci.stmt_prep2)(
+                self.svchp,
+                &mut stmthp,
+                self.errhp,
+                sql_bytes.as_ptr(),
+                sql_bytes.len() as Ub4,
+                std::ptr::null(),
+                0,
+                OCI_NTV_SYNTAX,
+                OCI_DEFAULT,
+            )
         };
         self.oci.ok(rc, self.errhp, "OCIStmtPrepare2")?;
 
         let exec_rc = unsafe {
-            (self.oci.stmt_exec)(self.svchp, stmthp, self.errhp,
-                1, 0, std::ptr::null_mut(), std::ptr::null_mut(), OCI_DEFAULT)
+            (self.oci.stmt_exec)(
+                self.svchp,
+                stmthp,
+                self.errhp,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                OCI_DEFAULT,
+            )
         };
 
         let row_count: u64 = if exec_rc == OCI_SUCCESS || exec_rc == OCI_SUCCESS_WITH_INFO {
             let mut cnt: Ub4 = 0;
             unsafe {
-                (self.oci.attr_get)(stmthp, OCI_HTYPE_STMT,
-                    (&mut cnt as *mut Ub4).cast(), std::ptr::null_mut(),
-                    OCI_ATTR_ROW_COUNT, self.errhp);
+                (self.oci.attr_get)(
+                    stmthp,
+                    OCI_HTYPE_STMT,
+                    (&mut cnt as *mut Ub4).cast(),
+                    std::ptr::null_mut(),
+                    OCI_ATTR_ROW_COUNT,
+                    self.errhp,
+                );
             }
             cnt as u64
-        } else { 0 };
+        } else {
+            0
+        };
 
-        unsafe { (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT); }
+        unsafe {
+            (self.oci.stmt_rel)(stmthp, self.errhp, std::ptr::null(), 0, OCI_DEFAULT);
+        }
         self.oci.ok(exec_rc, self.errhp, "OCIStmtExecute")?;
 
         if commit {
@@ -833,7 +1123,11 @@ impl OciHandles {
 // ── Oracle 持久事务池 ──────────────────────────────────────────────────────────
 
 /// Oracle 持久连接事务池（连接ID → OciHandles 持有者）
-pub struct OracleTxPool(std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<OciHandles>>>>);
+pub struct OracleTxPool(
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<OciHandles>>>,
+    >,
+);
 
 impl OracleTxPool {
     pub fn new() -> Self {
@@ -842,11 +1136,16 @@ impl OracleTxPool {
 
     #[allow(dead_code)]
     pub fn remove(&self, conn_id: &str) {
-        if let Ok(mut guard) = self.0.lock() { guard.remove(conn_id); }
+        if let Ok(mut guard) = self.0.lock() {
+            guard.remove(conn_id);
+        }
     }
 
     pub fn contains(&self, conn_id: &str) -> Result<bool, String> {
-        self.0.lock().map(|guard| guard.contains_key(conn_id)).map_err(|e| e.to_string())
+        self.0
+            .lock()
+            .map(|guard| guard.contains_key(conn_id))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -865,16 +1164,24 @@ pub async fn oracle_begin_tx(
     let handles = tokio::task::spawn_blocking(move || {
         let handles = connect_with_config(&config, &pass, &oci_path)?;
         if let Some(schema_sql) = schema_sql {
-            handles.execute_in_tx(&schema_sql).map_err(|e| format!("选择事务 schema 失败: {e}"))?;
+            handles
+                .execute_in_tx(&schema_sql)
+                .map_err(|e| format!("选择事务 schema 失败: {e}"))?;
         }
         if config.read_only == Some(true) {
-            handles.execute_in_tx("SET TRANSACTION READ ONLY")
+            handles
+                .execute_in_tx("SET TRANSACTION READ ONLY")
                 .map_err(|e| format!("设置事务只读模式失败: {e}"))?;
         }
         Ok::<_, String>(handles)
-    }).await.map_err(|e| format!("任务失败: {e}"))??;
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))??;
     let arc = std::sync::Arc::new(std::sync::Mutex::new(handles));
-    pool.0.lock().map_err(|e| e.to_string())?.insert(conn_id, arc);
+    pool.0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(conn_id, arc);
     Ok(())
 }
 
@@ -887,7 +1194,9 @@ pub async fn oracle_exec_in_tx(
 ) -> Result<crate::models::QueryResult, String> {
     let arc = {
         let map = pool.0.lock().map_err(|e| e.to_string())?;
-        map.get(conn_id).ok_or("Oracle 事务连接不存在，请先 BEGIN")?.clone()
+        map.get(conn_id)
+            .ok_or("Oracle 事务连接不存在，请先 BEGIN")?
+            .clone()
     };
     let is_query = is_select_sql(&sql);
     tokio::task::spawn_blocking(move || {
@@ -895,19 +1204,70 @@ pub async fn oracle_exec_in_tx(
         if is_query {
             let (columns, rows) = h.query_rows(&sql)?;
             Ok(crate::models::QueryResult {
-                columns, rows, rows_affected: 0,
+                columns,
+                rows,
+                rows_affected: 0,
                 execution_time_ms: start.elapsed().as_millis() as u64,
-                truncated: false, is_select: true,
+                truncated: false,
+                is_select: true,
             })
         } else {
             let n = h.execute_in_tx(&sql)?;
             Ok(crate::models::QueryResult {
-                columns: vec![], rows: vec![], rows_affected: n,
+                columns: vec![],
+                rows: vec![],
+                rows_affected: n,
                 execution_time_ms: start.elapsed().as_millis() as u64,
-                truncated: false, is_select: false,
+                truncated: false,
+                is_select: false,
             })
         }
-    }).await.map_err(|e| format!("任务失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
+}
+
+pub async fn oracle_exec_in_tx_with_sink(
+    conn_id: &str,
+    sql: String,
+    pool: &OracleTxPool,
+    start: std::time::Instant,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<crate::models::QueryResult, String> {
+    if !is_select_sql(&sql) {
+        return oracle_exec_in_tx(conn_id, sql, pool, start).await;
+    }
+    let arc = {
+        let map = pool.0.lock().map_err(|e| e.to_string())?;
+        map.get(conn_id)
+            .ok_or("Oracle 事务连接不存在，请先 BEGIN")?
+            .clone()
+    };
+    let mut worker = rows_sink.worker();
+    tokio::task::spawn_blocking(move || {
+        let handles = arc.lock().map_err(|e| e.to_string())?;
+        let mut columns = Vec::new();
+        handles.stream_query_rows_impl(&sql, QUERY_BUF_SIZE, |names, row| {
+            if columns.is_empty() {
+                columns.extend_from_slice(names);
+            }
+            if let Some(row) = row {
+                worker.push_blocking(row.to_vec())?;
+            }
+            Ok(())
+        })?;
+        worker.flush_pending_blocking()?;
+        Ok(crate::models::QueryResult {
+            columns,
+            rows: Vec::new(),
+            rows_affected: 0,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            is_select: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 提交 Oracle 事务并从池中移除连接
@@ -919,7 +1279,9 @@ pub async fn oracle_commit_tx(conn_id: &str, pool: &OracleTxPool) -> Result<(), 
     tokio::task::spawn_blocking(move || {
         let h = arc.lock().map_err(|e| e.to_string())?;
         h.commit_tx()
-    }).await.map_err(|e| format!("任务失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 /// 回滚 Oracle 事务并从池中移除连接
@@ -931,14 +1293,17 @@ pub async fn oracle_rollback_tx(conn_id: &str, pool: &OracleTxPool) -> Result<()
     tokio::task::spawn_blocking(move || {
         let h = arc.lock().map_err(|e| e.to_string())?;
         h.rollback_tx()
-    }).await.map_err(|e| format!("任务失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务失败: {e}"))?
 }
 
 // ── 内部辅助函数 ───────────────────────────────────────────────────────────────
 
 async fn get_oci_path(registry: &DriverRegistry) -> Result<PathBuf, String> {
     let reg = registry.lock().await;
-    let path = reg.get("oracle")
+    let path = reg
+        .get("oracle")
         .and_then(|s| s.custom_path.clone())
         .map(PathBuf::from)
         .ok_or_else(|| "Oracle Instant Client 未配置，请在「驱动管理」下载并配置".to_string())?;
@@ -948,7 +1313,11 @@ async fn get_oci_path(registry: &DriverRegistry) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn connect_with_config(config: &ConnConfig, password: &str, oci_path: &Path) -> Result<OciHandles, String> {
+fn connect_with_config(
+    config: &ConnConfig,
+    password: &str,
+    oci_path: &Path,
+) -> Result<OciHandles, String> {
     ensure_oracle_config(config)?;
     let host = config.host.as_deref().unwrap_or("127.0.0.1");
     let port = config.port.unwrap_or(1521);
@@ -956,9 +1325,9 @@ fn connect_with_config(config: &ConnConfig, password: &str, oci_path: &Path) -> 
     let extra = OracleExtra::from_config(config);
     let conn_str = extra.connect_string(host, port);
     let auth_mode = match extra.role.as_str() {
-        "sysdba"  => OCI_SYSDBA,
+        "sysdba" => OCI_SYSDBA,
         "sysoper" => OCI_SYSOPER,
-        _         => OCI_DEFAULT,
+        _ => OCI_DEFAULT,
     };
     let oci = OciLib::load(oci_path)?;
     OciHandles::connect(oci, user, password, &conn_str, auth_mode)
@@ -987,7 +1356,10 @@ fn validate_ident(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 128 {
         return Err(format!("标识符长度无效（1-128 个字符）"));
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
+    {
         return Err(format!("标识符只能包含字母、数字、_、$、# 字符"));
     }
     Ok(())
@@ -1007,7 +1379,10 @@ fn validate_privilege(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 100 {
         return Err("权限名无效（1-100 字符）".to_string());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_'))
+    {
         return Err("权限名只能包含字母、数字、空格、_ 字符".to_string());
     }
     Ok(())
@@ -1018,7 +1393,10 @@ fn validate_object_ref(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 200 {
         return Err("对象名无效".to_string());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#' | '.' | '"')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#' | '.' | '"'))
+    {
         return Err("对象名包含非法字符".to_string());
     }
     Ok(())
@@ -1041,32 +1419,55 @@ fn ensure_oracle_writable(config: &ConnConfig) -> Result<(), String> {
 
 fn validate_oracle_query(config: &ConnConfig, sql: &str) -> Result<(), String> {
     ensure_oracle_config(config)?;
-    if config.read_only != Some(true) { return Ok(()); }
+    if config.read_only != Some(true) {
+        return Ok(());
+    }
     if !is_select_sql(sql) {
         return Err("该连接为只读模式，已拒绝非只读查询".into());
     }
-    use sqlparser::{dialect::GenericDialect, tokenizer::{Token, Tokenizer}};
-    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize()
+    use sqlparser::{
+        dialect::GenericDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
         .map_err(|_| "只读连接无法安全识别此 SQL")?;
     let mut ended = false;
     let mut seen = false;
     for token in tokens {
-        if matches!(token, Token::Whitespace(_)) { continue; }
-        if token == Token::SemiColon { ended = true; continue; }
-        if ended { return Err("只读连接仅接受单条查询".into()); }
+        if matches!(token, Token::Whitespace(_)) {
+            continue;
+        }
+        if token == Token::SemiColon {
+            ended = true;
+            continue;
+        }
+        if ended {
+            return Err("只读连接仅接受单条查询".into());
+        }
         seen = true;
         if let Token::Word(word) = token {
-            if word.quote_style.is_none() && ["INSERT","UPDATE","DELETE","MERGE","DROP","CREATE","ALTER","TRUNCATE","GRANT","REVOKE","CALL","EXEC","EXECUTE","INTO","SET","LOCK","COMMIT","ROLLBACK"].contains(&word.value.to_ascii_uppercase().as_str()) {
+            if word.quote_style.is_none()
+                && [
+                    "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "CREATE", "ALTER", "TRUNCATE",
+                    "GRANT", "REVOKE", "CALL", "EXEC", "EXECUTE", "INTO", "SET", "LOCK", "COMMIT",
+                    "ROLLBACK",
+                ]
+                .contains(&word.value.to_ascii_uppercase().as_str())
+            {
                 return Err("只读连接已拒绝写入、锁定或会话修改语句".into());
             }
         }
     }
-    if !seen { return Err("只读查询不能为空".into()); }
+    if !seen {
+        return Err("只读查询不能为空".into());
+    }
     Ok(())
 }
 
 fn load_oracle_config(id: &str, storage: &StorageState) -> Result<ConnConfig, String> {
-    let config = storage.lock()
+    let config = storage
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .load()?
         .into_iter()
@@ -1076,17 +1477,19 @@ fn load_oracle_config(id: &str, storage: &StorageState) -> Result<ConnConfig, St
     Ok(config)
 }
 
-fn load_conn(id: &str, storage: &State<'_, StorageState>)
-    -> Result<(ConnConfig, Option<String>), String>
-{
+fn load_conn(
+    id: &str,
+    storage: &State<'_, StorageState>,
+) -> Result<(ConnConfig, Option<String>), String> {
     let config = load_oracle_config(id, storage)?;
     let password = crate::keychain::get_password(id)?;
     Ok((config, password))
 }
 
-fn load_write_conn(id: &str, storage: &State<'_, StorageState>)
-    -> Result<(ConnConfig, Option<String>), String>
-{
+fn load_write_conn(
+    id: &str,
+    storage: &State<'_, StorageState>,
+) -> Result<(ConnConfig, Option<String>), String> {
     let config = load_oracle_config(id, storage)?;
     ensure_oracle_writable(&config)?;
     let password = crate::keychain::get_password(id)?;
@@ -1114,12 +1517,15 @@ pub async fn test_connection(
 
     let oci_dir = match oci_dir {
         Some(d) if d.exists() => d,
-        _ => return TestResult {
-            success: false,
-            message: "Oracle Instant Client 未配置或目录不存在。\n\
-                      请在「驱动管理」标签下载并配置 Oracle Instant Client。".into(),
-            latency_ms: None,
-        },
+        _ => {
+            return TestResult {
+                success: false,
+                message: "Oracle Instant Client 未配置或目录不存在。\n\
+                      请在「驱动管理」标签下载并配置 Oracle Instant Client。"
+                    .into(),
+                latency_ms: None,
+            }
+        }
     };
 
     let host = config.host.clone().unwrap_or_else(|| "127.0.0.1".into());
@@ -1129,9 +1535,9 @@ pub async fn test_connection(
     let extra = OracleExtra::from_config(config);
     let conn_str = extra.connect_string(&host, port);
     let auth_mode: Ub4 = match extra.role.as_str() {
-        "sysdba"  => OCI_SYSDBA,
+        "sysdba" => OCI_SYSDBA,
         "sysoper" => OCI_SYSOPER,
-        _         => OCI_DEFAULT,
+        _ => OCI_DEFAULT,
     };
 
     let start = std::time::Instant::now();
@@ -1140,13 +1546,26 @@ pub async fn test_connection(
         let sess = OciHandles::connect(oci, &user, &pass, &conn_str, auth_mode)?;
         sess.test_query()?;
         Ok::<String, String>("Oracle 连接成功（SELECT 1 FROM DUAL）".into())
-    }).await;
+    })
+    .await;
 
     let latency_ms = Some(start.elapsed().as_millis() as u64);
     match result {
-        Ok(Ok(msg)) => TestResult { success: true, message: msg, latency_ms },
-        Ok(Err(e))  => TestResult { success: false, message: e, latency_ms },
-        Err(e)      => TestResult { success: false, message: format!("任务执行失败: {e}"), latency_ms },
+        Ok(Ok(msg)) => TestResult {
+            success: true,
+            message: msg,
+            latency_ms,
+        },
+        Ok(Err(e)) => TestResult {
+            success: false,
+            message: e,
+            latency_ms,
+        },
+        Err(e) => TestResult {
+            success: false,
+            message: format!("任务执行失败: {e}"),
+            latency_ms,
+        },
     }
 }
 
@@ -1182,12 +1601,24 @@ pub async fn oracle_execute_query(
         }
         if is_query {
             let (columns, rows) = h.query_rows(&sql)?;
-            Ok(OracleExecResult { columns, rows, affected_rows: None, is_query: true })
+            Ok(OracleExecResult {
+                columns,
+                rows,
+                affected_rows: None,
+                is_query: true,
+            })
         } else {
             let n = h.execute_dml(&sql)?;
-            Ok(OracleExecResult { columns: vec![], rows: vec![], affected_rows: Some(n), is_query: false })
+            Ok(OracleExecResult {
+                columns: vec![],
+                rows: vec![],
+                affected_rows: Some(n),
+                is_query: false,
+            })
         }
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 // ── OR1：Schema 浏览 ───────────────────────────────────────────────────────────
@@ -1204,8 +1635,13 @@ pub async fn oracle_list_schemas(
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let (_, rows) = h.query_rows("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME")?;
-        Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 execute_query / run_query 路由使用，返回标准 QueryResult
@@ -1222,7 +1658,10 @@ fn selected_schema_sql(schema: &str) -> Result<String, String> {
     if schema.is_empty() || schema.len() > 128 || schema.chars().any(char::is_control) {
         return Err("查询 schema 标识符无效".into());
     }
-    Ok(format!("ALTER SESSION SET CURRENT_SCHEMA = \"{}\"", schema.replace('"', "\"\"")))
+    Ok(format!(
+        "ALTER SESSION SET CURRENT_SCHEMA = \"{}\"",
+        schema.replace('"', "\"\"")
+    ))
 }
 
 /// schema 与 service/SID 相互独立，仅在执行原始 SQL 的同一专用会话中设置。
@@ -1243,7 +1682,8 @@ pub async fn execute_query_in_schema_impl(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         if let Some(schema_sql) = schema_sql {
             // 此时尚无用户事务，不使用自动提交 DML 路径。
-            h.execute_in_tx(&schema_sql).map_err(|e| format!("选择查询 schema 失败: {e}"))?;
+            h.execute_in_tx(&schema_sql)
+                .map_err(|e| format!("选择查询 schema 失败: {e}"))?;
         }
         if config.read_only == Some(true) {
             h.execute_in_tx("SET TRANSACTION READ ONLY")?;
@@ -1251,26 +1691,69 @@ pub async fn execute_query_in_schema_impl(
         if is_query {
             let (columns, rows) = h.query_rows(&sql)?;
             Ok(crate::models::QueryResult {
-                columns, rows,
+                columns,
+                rows,
                 rows_affected: 0,
                 execution_time_ms: start.elapsed().as_millis() as u64,
-                truncated: false, is_select: true,
+                truncated: false,
+                is_select: true,
             })
         } else {
             let n = h.execute_dml(&sql)?;
             Ok(crate::models::QueryResult {
-                columns: vec![], rows: vec![],
+                columns: vec![],
+                rows: vec![],
                 rows_affected: n,
                 execution_time_ms: start.elapsed().as_millis() as u64,
-                truncated: false, is_select: false,
+                truncated: false,
+                is_select: false,
             })
         }
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+}
+
+pub async fn execute_query_in_schema_stream(
+    config: ConnConfig,
+    sql: String,
+    password: Option<String>,
+    registry: &DriverRegistry,
+    schema: Option<String>,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<crate::models::QueryResult, String> {
+    let started = std::time::Instant::now();
+    if !is_select_sql(&sql) {
+        return execute_query_in_schema_impl(config, sql, password, registry, schema).await;
+    }
+    let mut columns = Vec::new();
+    stream_query_rows_in_schema(config, sql, password, registry, schema, |names, row| {
+        if columns.is_empty() {
+            columns.extend_from_slice(names);
+        }
+        if let Some(row) = row {
+            rows_sink.push_blocking(row.to_vec())?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(crate::models::QueryResult {
+        columns,
+        rows: Vec::new(),
+        rows_affected: 0,
+        execution_time_ms: started.elapsed().as_millis() as u64,
+        truncated: false,
+        is_select: true,
+    })
 }
 
 pub async fn stream_query_rows_in_schema<F>(
-    config: ConnConfig, sql: String, password: Option<String>, registry: &DriverRegistry,
-    schema: Option<String>, on_item: F,
+    config: ConnConfig,
+    sql: String,
+    password: Option<String>,
+    registry: &DriverRegistry,
+    schema: Option<String>,
+    on_item: F,
 ) -> Result<u64, String>
 where
     F: FnMut(&[String], Option<&[Option<String>]>) -> Result<(), String>,
@@ -1282,10 +1765,12 @@ where
     tokio::task::block_in_place(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
         if let Some(schema_sql) = schema_sql {
-            h.execute_in_tx(&schema_sql).map_err(|e| format!("选择导出 schema 失败: {e}"))?;
+            h.execute_in_tx(&schema_sql)
+                .map_err(|e| format!("选择导出 schema 失败: {e}"))?;
         }
         if config.read_only == Some(true) {
-            h.execute_in_tx("SET TRANSACTION READ ONLY").map_err(|e| format!("设置导出只读事务失败: {e}"))?;
+            h.execute_in_tx("SET TRANSACTION READ ONLY")
+                .map_err(|e| format!("设置导出只读事务失败: {e}"))?;
         }
         h.stream_query_rows_impl(&sql, QUERY_BUF_SIZE, on_item)
     })
@@ -1309,21 +1794,34 @@ pub async fn list_routines_impl(
             escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        Ok(rows.into_iter().map(|r| {
-            let name         = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let routine_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-            let status       = r.get(2).and_then(|v| v.clone()).unwrap_or_else(|| "VALID".into());
-            let _ = status; // Oracle 状态暂不透出到 RoutineInfo（前端未使用）
-            crate::models::RoutineInfo { name, routine_type }
-        }).collect())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let routine_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                let status = r
+                    .get(2)
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "VALID".into());
+                let _ = status; // Oracle 状态暂不透出到 RoutineInfo（前端未使用）
+                crate::models::RoutineInfo { name, routine_type }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 fn execute_single_row_update(
-    sql: &str, mut execute: impl FnMut(&str) -> Result<u64, String>,
+    sql: &str,
+    mut execute: impl FnMut(&str) -> Result<u64, String>,
 ) -> Result<(), String> {
     let result = execute(sql).and_then(|count| {
-        if count == 1 { Ok(()) } else { Err(format!("预期影响 1 行，实际影响 {count} 行")) }
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(format!("预期影响 1 行，实际影响 {count} 行"))
+        }
     });
     if let Err(error) = result {
         return match execute("ROLLBACK") {
@@ -1331,7 +1829,8 @@ fn execute_single_row_update(
             Err(rollback) => Err(format!("{error}；回滚失败，事务结果未知: {rollback}")),
         };
     }
-    execute("COMMIT").map(|_| ())
+    execute("COMMIT")
+        .map(|_| ())
         .map_err(|e| format!("提交失败，提交结果未知；请核实数据库状态，勿重复提交: {e}"))
 }
 
@@ -1392,8 +1891,13 @@ pub async fn list_schemas_impl(
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let (_, rows) = h.query_rows("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME")?;
-        Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1418,14 +1922,23 @@ pub async fn oracle_list_tables(
             escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let result = rows.into_iter().map(|r| {
-            let name        = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let object_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-            let comment     = r.get(2).and_then(|v| v.clone());
-            OracleTableInfo { name, object_type, comment }
-        }).collect();
+        let result = rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let object_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                let comment = r.get(2).and_then(|v| v.clone());
+                OracleTableInfo {
+                    name,
+                    object_type,
+                    comment,
+                }
+            })
+            .collect();
         Ok(result)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 query.rs 的 table_columns 路由使用（返回 models::ColumnInfo 格式）
@@ -1450,10 +1963,14 @@ pub async fn schema_columns_impl(
         for r in rows {
             let t = r.first().and_then(|v| v.clone());
             let c = r.get(1).and_then(|v| v.clone());
-            if let (Some(t), Some(c)) = (t, c) { map.entry(t).or_default().push(c); }
+            if let (Some(t), Some(c)) = (t, c) {
+                map.entry(t).or_default().push(c);
+            }
         }
         Ok(map)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 pub async fn table_columns_impl(
@@ -1515,32 +2032,39 @@ pub async fn get_table_ddl_impl(
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
         // Oracle 系统表存的是大写名，前端传来可能是小写，统一转大写再查
-        let table_up  = table.to_uppercase();
+        let table_up = table.to_uppercase();
         let schema_up = schema.to_uppercase();
         // 先查对象类型，避免对视图调用 GET_DDL('TABLE') 导致 ORA-31603
         let type_sql = format!(
             "SELECT OBJECT_TYPE FROM ALL_OBJECTS WHERE OWNER = {} AND OBJECT_NAME = {}",
-            escape_str(&schema_up), escape_str(&table_up)
+            escape_str(&schema_up),
+            escape_str(&table_up)
         );
-        let obj_type = h.query_single_text(&type_sql)?
+        let obj_type = h
+            .query_single_text(&type_sql)?
             .unwrap_or_else(|| "TABLE".into());
         // DBMS_METADATA 的类型名：TABLE / VIEW / MATERIALIZED_VIEW / PROCEDURE / FUNCTION
         let meta_type = match obj_type.as_str() {
-            "VIEW"               => "VIEW",
-            "MATERIALIZED VIEW"  => "MATERIALIZED_VIEW",
-            "PROCEDURE"          => "PROCEDURE",
-            "FUNCTION"           => "FUNCTION",
-            "PACKAGE"            => "PACKAGE",
-            "TRIGGER"            => "TRIGGER",
-            "INDEX"              => "INDEX",
-            _                    => "TABLE",
+            "VIEW" => "VIEW",
+            "MATERIALIZED VIEW" => "MATERIALIZED_VIEW",
+            "PROCEDURE" => "PROCEDURE",
+            "FUNCTION" => "FUNCTION",
+            "PACKAGE" => "PACKAGE",
+            "TRIGGER" => "TRIGGER",
+            "INDEX" => "INDEX",
+            _ => "TABLE",
         };
         let sql = format!(
             "SELECT DBMS_METADATA.GET_DDL('{}', {}, {}) FROM DUAL",
-            meta_type, escape_str(&table_up), escape_str(&schema_up)
+            meta_type,
+            escape_str(&table_up),
+            escape_str(&schema_up)
         );
-        h.query_single_text(&sql)?.ok_or_else(|| "无法获取 DDL".to_string())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        h.query_single_text(&sql)?
+            .ok_or_else(|| "无法获取 DDL".to_string())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 query.rs 路由调用的内部函数（返回 models::TableInfo 格式）
@@ -1561,12 +2085,23 @@ pub async fn list_tables_impl(
             escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        Ok(rows.into_iter().map(|r| {
-            let name    = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let is_view = r.get(1).and_then(|v| v.as_deref().map(|t| t == "VIEW" || t == "MATERIALIZED VIEW")).unwrap_or(false);
-            DbTableInfo { name, is_view }
-        }).collect())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let is_view = r
+                    .get(1)
+                    .and_then(|v| {
+                        v.as_deref()
+                            .map(|t| t == "VIEW" || t == "MATERIALIZED VIEW")
+                    })
+                    .unwrap_or(false);
+                DbTableInfo { name, is_view }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 list_tables_meta 路由使用：返回 Oracle 下某 schema 的表/视图元数据
@@ -1599,27 +2134,48 @@ pub async fn tables_meta_impl(
             sch = escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let result = rows.into_iter().map(|r| {
-            let name       = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let obj_type   = r.get(1).and_then(|v| v.clone()).unwrap_or_else(|| "TABLE".into());
-            let comment    = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
-            let row_count  = r.get(3).and_then(|v| v.as_deref().and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
-            let data_len   = r.get(4).and_then(|v| v.as_deref().and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
-            let updated_at = r.get(5).and_then(|v| v.clone());
-            let table_type = if obj_type == "VIEW" || obj_type == "MATERIALIZED VIEW" {
-                "VIEW".into()
-            } else {
-                "BASE TABLE".into()
-            };
-            super::query::TableMetaInfo {
-                name, comment, row_count, data_length: data_len,
-                index_length: 0, auto_increment: None,
-                engine: "Oracle".into(), charset: String::new(),
-                updated_at, created_at: None, table_type,
-            }
-        }).collect();
+        let result = rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let obj_type = r
+                    .get(1)
+                    .and_then(|v| v.clone())
+                    .unwrap_or_else(|| "TABLE".into());
+                let comment = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
+                let row_count = r
+                    .get(3)
+                    .and_then(|v| v.as_deref().and_then(|s| s.parse::<i64>().ok()))
+                    .unwrap_or(0);
+                let data_len = r
+                    .get(4)
+                    .and_then(|v| v.as_deref().and_then(|s| s.parse::<i64>().ok()))
+                    .unwrap_or(0);
+                let updated_at = r.get(5).and_then(|v| v.clone());
+                let table_type = if obj_type == "VIEW" || obj_type == "MATERIALIZED VIEW" {
+                    "VIEW".into()
+                } else {
+                    "BASE TABLE".into()
+                };
+                super::query::TableMetaInfo {
+                    name,
+                    comment,
+                    row_count,
+                    data_length: data_len,
+                    index_length: 0,
+                    auto_increment: None,
+                    engine: "Oracle".into(),
+                    charset: String::new(),
+                    updated_at,
+                    created_at: None,
+                    table_type,
+                }
+            })
+            .collect();
         Ok(result)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1677,10 +2233,14 @@ pub async fn oracle_get_table_ddl(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let sql = format!(
             "SELECT DBMS_METADATA.GET_DDL('TABLE', {}, {}) FROM DUAL",
-            escape_str(&table), escape_str(&schema)
+            escape_str(&table),
+            escape_str(&schema)
         );
-        h.query_single_text(&sql)?.ok_or_else(|| "无法获取 DDL".to_string())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        h.query_single_text(&sql)?
+            .ok_or_else(|| "无法获取 DDL".to_string())
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1777,14 +2337,23 @@ pub async fn oracle_list_routines(
             escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let result = rows.into_iter().map(|r| {
-            let name         = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let routine_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-            let status       = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
-            RoutineInfo { name, routine_type, status }
-        }).collect();
+        let result = rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let routine_type = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                let status = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
+                RoutineInfo {
+                    name,
+                    routine_type,
+                    status,
+                }
+            })
+            .collect();
         Ok(result)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1805,19 +2374,31 @@ pub async fn oracle_list_triggers(
              FROM ALL_TRIGGERS \
              WHERE OWNER = {} AND TABLE_NAME = {} \
              ORDER BY TRIGGER_NAME",
-            escape_str(&schema), escape_str(&table)
+            escape_str(&schema),
+            escape_str(&table)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let result = rows.into_iter().map(|r| {
-            let name         = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let table_name   = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-            let trigger_type = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
-            let event        = r.get(3).and_then(|v| v.clone()).unwrap_or_default();
-            let status       = r.get(4).and_then(|v| v.clone()).unwrap_or_default();
-            TriggerInfo { name, table_name, trigger_type, event, status }
-        }).collect();
+        let result = rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let table_name = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                let trigger_type = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
+                let event = r.get(3).and_then(|v| v.clone()).unwrap_or_default();
+                let status = r.get(4).and_then(|v| v.clone()).unwrap_or_default();
+                TriggerInfo {
+                    name,
+                    table_name,
+                    trigger_type,
+                    event,
+                    status,
+                }
+            })
+            .collect();
         Ok(result)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1839,16 +2420,30 @@ pub async fn oracle_list_sequences(
             escape_str(&schema)
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let result = rows.into_iter().map(|r| {
-            let name         = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-            let min_value    = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-            let max_value    = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
-            let increment_by = r.get(3).and_then(|v| v.clone()).unwrap_or_default();
-            let cycle        = r.get(4).and_then(|v| v.as_deref().map(|s| s == "Y")).unwrap_or(false);
-            SequenceInfo { name, min_value, max_value, increment_by, cycle }
-        }).collect();
+        let result = rows
+            .into_iter()
+            .map(|r| {
+                let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+                let min_value = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+                let max_value = r.get(2).and_then(|v| v.clone()).unwrap_or_default();
+                let increment_by = r.get(3).and_then(|v| v.clone()).unwrap_or_default();
+                let cycle = r
+                    .get(4)
+                    .and_then(|v| v.as_deref().map(|s| s == "Y"))
+                    .unwrap_or(false);
+                SequenceInfo {
+                    name,
+                    min_value,
+                    max_value,
+                    increment_by,
+                    cycle,
+                }
+            })
+            .collect();
         Ok(result)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 // ── OR2：DML / DDL 操作 ────────────────────────────────────────────────────────
@@ -1871,7 +2466,8 @@ pub async fn oracle_update_cell(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let sql = format!(
             "UPDATE {}.{} SET {} = {} WHERE ROWID = {}",
-            quote_ident(&schema), quote_ident(&table),
+            quote_ident(&schema),
+            quote_ident(&table),
             quote_ident(&column),
             oracle_literal(&value),
             escape_str(&row_id),
@@ -1882,29 +2478,74 @@ pub async fn oracle_update_cell(
             _ => h.execute_in_tx(statement),
         })?;
         Ok("已更新 1 行".into())
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 db_extra::db_insert_rows 路由调用
-fn draft_insert_target(schema:&str,table:&str)->String{if schema.is_empty(){quote_ident(table)}else{format!("{}.{}",quote_ident(schema),quote_ident(table))}}
-#[cfg(test)]
-mod draft_target_tests{
-    #[test]fn empty_schema_uses_unqualified_table(){assert_eq!(super::draft_insert_target("","T"),"\"T\"");assert_eq!(super::draft_insert_target("OWNER","T"),"\"OWNER\".\"T\"");}
+fn draft_insert_target(schema: &str, table: &str) -> String {
+    if schema.is_empty() {
+        quote_ident(table)
+    } else {
+        format!("{}.{}", quote_ident(schema), quote_ident(table))
+    }
 }
-pub(crate) async fn insert_drafts_impl(config:ConnConfig,password:Option<String>,schema:String,table:String,rows:Vec<super::db_extra::InsertDraft>,registry:&DriverRegistry)->Result<u64,String>{
+#[cfg(test)]
+mod draft_target_tests {
+    #[test]
+    fn empty_schema_uses_unqualified_table() {
+        assert_eq!(super::draft_insert_target("", "T"), "\"T\"");
+        assert_eq!(super::draft_insert_target("OWNER", "T"), "\"OWNER\".\"T\"");
+    }
+}
+pub(crate) async fn insert_drafts_impl(
+    config: ConnConfig,
+    password: Option<String>,
+    schema: String,
+    table: String,
+    rows: Vec<super::db_extra::InsertDraft>,
+    registry: &DriverRegistry,
+) -> Result<u64, String> {
     ensure_oracle_writable(&config)?;
-    if rows.iter().flat_map(|r|&r.values).flatten().any(|s|s.is_empty()){return Err("Oracle 将空字符串存为 NULL；为避免悄悄改变值，请明确使用 NULL 或省略字段".into());}
-    let oci_path=get_oci_path(registry).await?;
-    tokio::task::spawn_blocking(move||{
-        let h=connect_with_config(&config,&password.unwrap_or_default(),&oci_path)?;
-        let statements=rows.iter().map(|row|{
-            let columns=row.columns.iter().map(|c|quote_ident(c)).collect::<Vec<_>>().join(",");
-            let values=row.values.iter().map(oracle_literal).collect::<Vec<_>>().join(",");
-            let target=draft_insert_target(&schema,&table);
+    if rows
+        .iter()
+        .flat_map(|r| &r.values)
+        .flatten()
+        .any(|s| s.is_empty())
+    {
+        return Err(
+            "Oracle 将空字符串存为 NULL；为避免悄悄改变值，请明确使用 NULL 或省略字段".into(),
+        );
+    }
+    let oci_path = get_oci_path(registry).await?;
+    tokio::task::spawn_blocking(move || {
+        let h = connect_with_config(&config, &password.unwrap_or_default(), &oci_path)?;
+        let statements = rows.iter().map(|row| {
+            let columns = row
+                .columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(",");
+            let values = row
+                .values
+                .iter()
+                .map(oracle_literal)
+                .collect::<Vec<_>>()
+                .join(",");
+            let target = draft_insert_target(&schema, &table);
             format!("INSERT INTO {target} ({columns}) VALUES ({values})")
         });
-        super::db_extra::run_atomic_native_batch("BEGIN",statements,|sql|match sql{"BEGIN"=>Ok(0),"COMMIT"=>h.checked_commit_tx(),"ROLLBACK"=>h.checked_rollback_tx(),_=>h.execute_in_tx(sql)})
-    }).await.map_err(|e|e.to_string())?
+        super::db_extra::run_atomic_native_batch("BEGIN", statements, |sql| match sql {
+            "BEGIN" => Ok(0),
+            "COMMIT" => h.checked_commit_tx(),
+            "ROLLBACK" => h.checked_rollback_tx(),
+            _ => h.execute_in_tx(sql),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn insert_rows_impl(
@@ -1917,18 +2558,27 @@ pub async fn insert_rows_impl(
     registry: &DriverRegistry,
 ) -> Result<u64, String> {
     super::db_extra::validate_native_insert_rows(&columns, &rows)?;
-    if rows.is_empty() { return Ok(0); }
+    if rows.is_empty() {
+        return Ok(0);
+    }
     ensure_oracle_writable(&config)?;
     let oci_path = get_oci_path(registry).await?;
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let col_list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(",");
+        let col_list = columns
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(",");
         let statements = rows.iter().map(|row| {
             let val_list = row.iter().map(oracle_literal).collect::<Vec<_>>().join(",");
             format!(
                 "INSERT INTO {}.{} ({}) VALUES ({})",
-                quote_ident(&schema), quote_ident(&table), col_list, val_list
+                quote_ident(&schema),
+                quote_ident(&table),
+                col_list,
+                val_list
             )
         });
         // OCI starts the transaction on the first DML; this session is dedicated.
@@ -1938,7 +2588,9 @@ pub async fn insert_rows_impl(
             "ROLLBACK" => h.checked_rollback_tx(),
             _ => h.execute_in_tx(sql),
         })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// 供 db_extra::db_delete_rows 路由调用
@@ -1953,7 +2605,9 @@ pub async fn delete_rows_impl(
     registry: &DriverRegistry,
 ) -> Result<u64, String> {
     super::db_extra::validate_native_insert_rows(&pk_columns, &pk_values_list)?;
-    if pk_values_list.is_empty() { return Ok(0); }
+    if pk_values_list.is_empty() {
+        return Ok(0);
+    }
     ensure_oracle_writable(&config)?;
     let oci_path = get_oci_path(registry).await?;
     let pass = password.unwrap_or_default();
@@ -1981,19 +2635,29 @@ pub async fn oracle_delete_rows(
     storage: State<'_, StorageState>,
     registry: State<'_, DriverRegistry>,
 ) -> Result<u64, String> {
-    if row_ids.is_empty() { return Ok(0); }
+    if row_ids.is_empty() {
+        return Ok(0);
+    }
     let (config, password) = load_write_conn(&id, &storage)?;
     let oci_path = get_oci_path(&*registry).await?;
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let id_list = row_ids.iter().map(|r| escape_str(r)).collect::<Vec<_>>().join(",");
+        let id_list = row_ids
+            .iter()
+            .map(|r| escape_str(r))
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!(
             "DELETE FROM {}.{} WHERE ROWID IN ({})",
-            quote_ident(&schema), quote_ident(&table), id_list
+            quote_ident(&schema),
+            quote_ident(&table),
+            id_list
         );
         h.execute_dml(&sql)
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2006,21 +2670,36 @@ pub async fn oracle_insert_rows(
     storage: State<'_, StorageState>,
     registry: State<'_, DriverRegistry>,
 ) -> Result<String, String> {
-    if columns.is_empty() { return Err("列名不能为空".to_string()); }
+    if columns.is_empty() {
+        return Err("列名不能为空".to_string());
+    }
     let (config, password) = load_write_conn(&id, &storage)?;
     let oci_path = get_oci_path(&*registry).await?;
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let col_list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(",");
-        let val_list = values.iter().map(|v| oracle_literal(v)).collect::<Vec<_>>().join(",");
+        let col_list = columns
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(",");
+        let val_list = values
+            .iter()
+            .map(|v| oracle_literal(v))
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!(
             "INSERT INTO {}.{} ({}) VALUES ({})",
-            quote_ident(&schema), quote_ident(&table), col_list, val_list
+            quote_ident(&schema),
+            quote_ident(&table),
+            col_list,
+            val_list
         );
         let n = h.execute_dml(&sql)?;
         Ok(format!("已插入 {n} 行"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2036,10 +2715,16 @@ pub async fn oracle_drop_table(
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let sql = format!("DROP TABLE {}.{} PURGE", quote_ident(&schema), quote_ident(&table));
+        let sql = format!(
+            "DROP TABLE {}.{} PURGE",
+            quote_ident(&schema),
+            quote_ident(&table)
+        );
         h.execute_ddl(&sql)?;
         Ok(format!("表 {schema}.{table} 已删除"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2055,10 +2740,16 @@ pub async fn oracle_truncate_table(
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let sql = format!("TRUNCATE TABLE {}.{}", quote_ident(&schema), quote_ident(&table));
+        let sql = format!(
+            "TRUNCATE TABLE {}.{}",
+            quote_ident(&schema),
+            quote_ident(&table)
+        );
         h.execute_ddl(&sql)?;
         Ok(format!("表 {schema}.{table} 已清空"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2078,11 +2769,15 @@ pub async fn oracle_rename_table(
         // Oracle RENAME 不支持 schema 前缀，需在目标 schema 下执行
         let sql = format!(
             "ALTER TABLE {}.{} RENAME TO {}",
-            quote_ident(&schema), quote_ident(&table), quote_ident(&new_name)
+            quote_ident(&schema),
+            quote_ident(&table),
+            quote_ident(&new_name)
         );
         h.execute_ddl(&sql)?;
         Ok(format!("表已重命名为 {new_name}"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2101,13 +2796,20 @@ pub async fn oracle_drop_routine(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let obj_type = match routine_type.to_uppercase().as_str() {
             "FUNCTION" => "FUNCTION",
-            "PACKAGE"  => "PACKAGE",
-            _          => "PROCEDURE",
+            "PACKAGE" => "PACKAGE",
+            _ => "PROCEDURE",
         };
-        let sql = format!("DROP {} {}.{}", obj_type, quote_ident(&schema), quote_ident(&name));
+        let sql = format!(
+            "DROP {} {}.{}",
+            obj_type,
+            quote_ident(&schema),
+            quote_ident(&name)
+        );
         h.execute_ddl(&sql)?;
         Ok(format!("{obj_type} {schema}.{name} 已删除"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2141,10 +2843,13 @@ pub async fn routine_source_impl(
             "SELECT TEXT FROM ALL_SOURCE \
              WHERE OWNER = {} AND NAME = {} AND TYPE = {} \
              ORDER BY LINE",
-            escape_str(&schema), escape_str(&name), escape_str(&routine_type.to_uppercase())
+            escape_str(&schema),
+            escape_str(&name),
+            escape_str(&routine_type.to_uppercase())
         );
         let (_, rows) = h.query_rows(&sql)?;
-        let source = rows.into_iter()
+        let source = rows
+            .into_iter()
             .filter_map(|r| r.into_iter().next().flatten())
             .collect::<Vec<_>>()
             .join("");
@@ -2153,7 +2858,9 @@ pub async fn routine_source_impl(
         } else {
             Ok(source)
         }
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 // ── OR3：DBA 监控面板 ──────────────────────────────────────────────────────────
@@ -2179,8 +2886,14 @@ pub async fn oracle_session_list(
                    WHERE s.TYPE = 'USER' \
                    ORDER BY s.LOGON_TIME DESC";
         let (columns, rows) = h.query_rows(sql)?;
-        Ok(OracleQueryResult { columns, rows, row_count: None })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2201,7 +2914,9 @@ pub async fn oracle_kill_session(
         let sql = format!("ALTER SYSTEM KILL SESSION '{},{}'  IMMEDIATE", sid, serial);
         h.execute_ddl(&sql)?;
         Ok(format!("会话 SID={sid} SERIAL#={serial} 已终止"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2234,8 +2949,14 @@ pub async fn oracle_top_sql(
         );
         let (columns, rows) = h.query_rows(&sql)?;
         let row_count = Some(rows.len() as u64);
-        Ok(OracleQueryResult { columns, rows, row_count })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2258,18 +2979,26 @@ pub async fn oracle_awr_snapshots(
         match h.query_rows(sql) {
             Ok((columns, rows)) => {
                 let row_count = Some(rows.len() as u64);
-                Ok(OracleQueryResult { columns, rows, row_count })
+                Ok(OracleQueryResult {
+                    columns,
+                    rows,
+                    row_count,
+                })
             }
             Err(e) if e.contains("ORA-00942") || e.contains("table or view does not exist") => {
                 Ok(OracleQueryResult {
                     columns: vec!["提示".to_string()],
-                    rows: vec![vec![Some("需要 Oracle Diagnostics Pack 许可证及 DBA 权限".to_string())]],
+                    rows: vec![vec![Some(
+                        "需要 Oracle Diagnostics Pack 许可证及 DBA 权限".to_string(),
+                    )]],
                     row_count: None,
                 })
             }
             Err(e) => Err(e),
         }
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2320,8 +3049,14 @@ pub async fn oracle_lock_info(
                    ORDER BY l.CTIME DESC";
         let (columns, rows) = h.query_rows(sql)?;
         let row_count = Some(rows.len() as u64);
-        Ok(OracleQueryResult { columns, rows, row_count })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2346,8 +3081,14 @@ pub async fn oracle_instance_metrics(
                    ) ORDER BY NAME";
         let (columns, rows) = h.query_rows(sql)?;
         let row_count = Some(rows.len() as u64);
-        Ok(OracleQueryResult { columns, rows, row_count })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 // ── OR4：安全与维护 ────────────────────────────────────────────────────────────
@@ -2379,11 +3120,17 @@ pub async fn oracle_list_users(
                    FROM DBA_USERS ORDER BY USERNAME";
         let (columns, rows) = match h.query_rows(sql) {
             Ok(v) => v,
-            Err(_) => h.query_rows(sql_fallback)?,   // 老版本无 ORACLE_MAINTAINED
+            Err(_) => h.query_rows(sql_fallback)?, // 老版本无 ORACLE_MAINTAINED
         };
         let row_count = Some(rows.len() as u64);
-        Ok(OracleQueryResult { columns, rows, row_count })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2418,7 +3165,9 @@ pub async fn oracle_create_user(
         let grant_sql = format!("GRANT CREATE SESSION TO {}", quote_ident(&username));
         h.execute_ddl(&grant_sql)?;
         Ok(format!("用户 {username} 已创建"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2439,7 +3188,9 @@ pub async fn oracle_drop_user(
         let sql = format!("DROP USER {}{}", quote_ident(&username), cascade_clause);
         h.execute_ddl(&sql)?;
         Ok(format!("用户 {username} 已删除"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2461,7 +3212,9 @@ pub async fn oracle_set_user_lock(
         h.execute_ddl(&sql)?;
         let status = if locked { "已锁定" } else { "已解锁" };
         Ok(format!("用户 {username} {status}"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2485,7 +3238,9 @@ pub async fn oracle_change_password(
         );
         h.execute_ddl(&sql)?;
         Ok(format!("用户 {username} 密码已修改"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2531,14 +3286,17 @@ pub async fn oracle_grant_privilege(
     validate_ident(&grantee)?;
     validate_privilege(&privilege)?;
     if let Some(ref obj) = object {
-        if !obj.is_empty() { validate_object_ref(obj)?; }
+        if !obj.is_empty() {
+            validate_object_ref(obj)?;
+        }
     }
     let (config, password) = load_write_conn(&id, &storage)?;
     let oci_path = get_oci_path(&*registry).await?;
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let obj_clause = object.as_deref()
+        let obj_clause = object
+            .as_deref()
             .filter(|s| !s.is_empty())
             .map(|o| {
                 let parts: Vec<&str> = o.splitn(2, '.').collect();
@@ -2549,14 +3307,23 @@ pub async fn oracle_grant_privilege(
                 }
             })
             .unwrap_or_default();
-        let wgo = if with_grant_option { " WITH GRANT OPTION" } else { "" };
+        let wgo = if with_grant_option {
+            " WITH GRANT OPTION"
+        } else {
+            ""
+        };
         let sql = format!(
             "GRANT {}{} TO {}{}",
-            privilege, obj_clause, quote_ident(&grantee), wgo
+            privilege,
+            obj_clause,
+            quote_ident(&grantee),
+            wgo
         );
         h.execute_ddl(&sql)?;
         Ok(format!("权限已授予 {grantee}"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2571,14 +3338,17 @@ pub async fn oracle_revoke_privilege(
     validate_ident(&grantee)?;
     validate_privilege(&privilege)?;
     if let Some(ref obj) = object {
-        if !obj.is_empty() { validate_object_ref(obj)?; }
+        if !obj.is_empty() {
+            validate_object_ref(obj)?;
+        }
     }
     let (config, password) = load_write_conn(&id, &storage)?;
     let oci_path = get_oci_path(&*registry).await?;
     let pass = password.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
-        let obj_clause = object.as_deref()
+        let obj_clause = object
+            .as_deref()
             .filter(|s| !s.is_empty())
             .map(|o| {
                 let parts: Vec<&str> = o.splitn(2, '.').collect();
@@ -2591,11 +3361,15 @@ pub async fn oracle_revoke_privilege(
             .unwrap_or_default();
         let sql = format!(
             "REVOKE {}{} FROM {}",
-            privilege, obj_clause, quote_ident(&grantee)
+            privilege,
+            obj_clause,
+            quote_ident(&grantee)
         );
         h.execute_ddl(&sql)?;
         Ok(format!("权限已从 {grantee} 撤销"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2631,15 +3405,25 @@ pub async fn oracle_audit_trail(
         match h.query_rows(&sql12) {
             Ok((columns, rows)) => {
                 let row_count = Some(rows.len() as u64);
-                Ok(OracleQueryResult { columns, rows, row_count })
+                Ok(OracleQueryResult {
+                    columns,
+                    rows,
+                    row_count,
+                })
             }
             Err(_) => {
                 let (columns, rows) = h.query_rows(&sql11)?;
                 let row_count = Some(rows.len() as u64);
-                Ok(OracleQueryResult { columns, rows, row_count })
+                Ok(OracleQueryResult {
+                    columns,
+                    rows,
+                    row_count,
+                })
             }
         }
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2663,12 +3447,19 @@ pub async fn oracle_list_partitions(
              FROM ALL_TAB_PARTITIONS \
              WHERE TABLE_OWNER = {} AND TABLE_NAME = {} \
              ORDER BY PARTITION_POSITION",
-            escape_str(&schema), escape_str(&table)
+            escape_str(&schema),
+            escape_str(&table)
         );
         let (columns, rows) = h.query_rows(&sql)?;
         let row_count = Some(rows.len() as u64);
-        Ok(OracleQueryResult { columns, rows, row_count })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2687,11 +3478,15 @@ pub async fn oracle_drop_partition(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let sql = format!(
             "ALTER TABLE {}.{} DROP PARTITION {}",
-            quote_ident(&schema), quote_ident(&table), quote_ident(&partition)
+            quote_ident(&schema),
+            quote_ident(&table),
+            quote_ident(&partition)
         );
         h.execute_ddl(&sql)?;
         Ok(format!("分区 {partition} 已删除"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2710,11 +3505,15 @@ pub async fn oracle_truncate_partition(
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let sql = format!(
             "ALTER TABLE {}.{} TRUNCATE PARTITION {}",
-            quote_ident(&schema), quote_ident(&table), quote_ident(&partition)
+            quote_ident(&schema),
+            quote_ident(&table),
+            quote_ident(&partition)
         );
         h.execute_ddl(&sql)?;
         Ok(format!("分区 {partition} 已清空"))
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2765,8 +3564,14 @@ pub async fn oracle_invalid_objects(
                    ORDER BY OWNER, OBJECT_TYPE, OBJECT_NAME \
                    FETCH FIRST 200 ROWS ONLY";
         let (columns, rows) = h.query_rows(sql)?;
-        Ok(OracleQueryResult { columns, rows, row_count: None })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// OR4.9 — 陈旧统计信息检测（DBA_TAB_STATISTICS 上次分析时间 > 7 天）
@@ -2860,8 +3665,14 @@ pub async fn oracle_wait_events(
                    ORDER BY TIME_WAITED_MICRO DESC \
                    FETCH FIRST 25 ROWS ONLY";
         let (columns, rows) = h.query_rows(sql)?;
-        Ok(OracleQueryResult { columns, rows, row_count: None })
-    }).await.map_err(|e| format!("任务执行失败: {e}"))?
+        Ok(OracleQueryResult {
+            columns,
+            rows,
+            row_count: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// OR3.5 — Data Guard 主备状态（V$DATAGUARD_STATS + V$ARCHIVE_DEST_STATUS）
@@ -2910,10 +3721,13 @@ pub async fn oracle_explain_plan_impl(
     let oci_path = get_oci_path(registry).await?;
     let pass = password.unwrap_or_default();
     // 生成唯一 STATEMENT_ID，防止并发时读到其他会话的计划
-    let stmt_id = format!("DBT{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros());
+    let stmt_id = format!(
+        "DBT{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+    );
     tokio::task::spawn_blocking(move || {
         let h = connect_with_config(&config, &pass, &oci_path)?;
         let stmt_id_esc = stmt_id.replace('\'', "''");
@@ -2943,76 +3757,201 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id":"guard-only","name":"guard-only","type":"oracle","readOnly":true,
             "useSsl":false,"createdAt":0,"updatedAt":0
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
     fn oracle_readonly_query_policy_keeps_literals_and_rejects_locking() {
         let config = readonly_config();
-        for sql in ["SELECT 1 FROM DUAL", "SELECT 'DELETE; UPDATE' AS text FROM DUAL;", "WITH x AS (SELECT 1 v FROM DUAL) SELECT v FROM x"] {
+        for sql in [
+            "SELECT 1 FROM DUAL",
+            "SELECT 'DELETE; UPDATE' AS text FROM DUAL;",
+            "WITH x AS (SELECT 1 v FROM DUAL) SELECT v FROM x",
+        ] {
             assert!(super::validate_oracle_query(&config, sql).is_ok(), "{sql}");
         }
-        for sql in ["SELECT * FROM target FOR UPDATE", "SELECT 1 FROM DUAL; COMMIT", "/* only comment */"] {
+        for sql in [
+            "SELECT * FROM target FOR UPDATE",
+            "SELECT 1 FROM DUAL; COMMIT",
+            "/* only comment */",
+        ] {
             assert!(super::validate_oracle_query(&config, sql).is_err(), "{sql}");
         }
-        let mut wrong = config; wrong.conn_type = crate::models::ConnType::Mysql;
-        assert!(super::validate_oracle_query(&wrong, "SELECT 1").unwrap_err().contains("Oracle"));
-        wrong.conn_type = crate::models::ConnType::Oracle; wrong.read_only = Some(false);
+        let mut wrong = config;
+        wrong.conn_type = crate::models::ConnType::Mysql;
+        assert!(super::validate_oracle_query(&wrong, "SELECT 1")
+            .unwrap_err()
+            .contains("Oracle"));
+        wrong.conn_type = crate::models::ConnType::Oracle;
+        wrong.read_only = Some(false);
         assert!(super::ensure_oracle_writable(&wrong).is_ok());
     }
 
     #[test]
     fn oracle_native_mutation_commands_guard_before_driver() {
         let source = include_str!("oracle.rs");
-        for name in ["oracle_update_cell","oracle_delete_rows","oracle_insert_rows","oracle_drop_table","oracle_truncate_table","oracle_rename_table","oracle_drop_routine","oracle_kill_session","oracle_create_user","oracle_drop_user","oracle_set_user_lock","oracle_change_password","oracle_grant_privilege","oracle_revoke_privilege","oracle_drop_partition","oracle_truncate_partition","update_cell_impl","insert_rows_impl","delete_rows_impl","oracle_explain_plan_impl"] {
-            let function = source.split(&format!("pub async fn {name}(")).nth(1).unwrap();
+        for name in [
+            "oracle_update_cell",
+            "oracle_delete_rows",
+            "oracle_insert_rows",
+            "oracle_drop_table",
+            "oracle_truncate_table",
+            "oracle_rename_table",
+            "oracle_drop_routine",
+            "oracle_kill_session",
+            "oracle_create_user",
+            "oracle_drop_user",
+            "oracle_set_user_lock",
+            "oracle_change_password",
+            "oracle_grant_privilege",
+            "oracle_revoke_privilege",
+            "oracle_drop_partition",
+            "oracle_truncate_partition",
+            "update_cell_impl",
+            "insert_rows_impl",
+            "delete_rows_impl",
+            "oracle_explain_plan_impl",
+        ] {
+            let function = source
+                .split(&format!("pub async fn {name}("))
+                .nth(1)
+                .unwrap();
             let before_driver = function.split("let oci_path =").next().unwrap();
-            assert!(before_driver.contains("ensure_oracle_writable(&config)?") || before_driver.contains("load_write_conn(&id, &storage)?"), "unguarded {name}");
+            assert!(
+                before_driver.contains("ensure_oracle_writable(&config)?")
+                    || before_driver.contains("load_write_conn(&id, &storage)?"),
+                "unguarded {name}"
+            );
         }
     }
 
     #[tokio::test]
     async fn oracle_readonly_native_queries_reject_writes_before_driver_lookup() {
-        let registry: super::DriverRegistry = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        for sql in ["DELETE FROM target", "SELECT 1 FROM DUAL; DELETE FROM target", "WITH x AS (SELECT 1 FROM DUAL) UPDATE target SET v=2", "BEGIN NULL; END;"] {
-            let error = super::execute_query_in_schema_impl(readonly_config(), sql.into(), None, &registry, None).await.unwrap_err();
-            assert!(error.contains("只读"), "expected authorization failure before native driver, got {error}");
+        let registry: super::DriverRegistry =
+            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        for sql in [
+            "DELETE FROM target",
+            "SELECT 1 FROM DUAL; DELETE FROM target",
+            "WITH x AS (SELECT 1 FROM DUAL) UPDATE target SET v=2",
+            "BEGIN NULL; END;",
+        ] {
+            let error = super::execute_query_in_schema_impl(
+                readonly_config(),
+                sql.into(),
+                None,
+                &registry,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("只读"),
+                "expected authorization failure before native driver, got {error}"
+            );
         }
     }
 
     #[tokio::test]
     async fn oracle_readonly_insert_rejected_before_driver_lookup() {
-        let registry: super::DriverRegistry = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let error = super::insert_rows_impl(readonly_config(), None, "OWNER".into(), "TABLE".into(), vec!["V".into()], vec![vec![Some("value".into())]], &registry).await.unwrap_err();
-        assert!(error.contains("只读"), "expected authorization failure before native driver, got {error}");
-        let error = super::update_cell_impl(readonly_config(), "OWNER".into(), "TABLE".into(), "V".into(), Some("new".into()), vec!["ID".into()], vec![Some("1".into())], Some("old".into()), None, &registry).await.unwrap_err();
+        let registry: super::DriverRegistry =
+            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let error = super::insert_rows_impl(
+            readonly_config(),
+            None,
+            "OWNER".into(),
+            "TABLE".into(),
+            vec!["V".into()],
+            vec![vec![Some("value".into())]],
+            &registry,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("只读"),
+            "expected authorization failure before native driver, got {error}"
+        );
+        let error = super::update_cell_impl(
+            readonly_config(),
+            "OWNER".into(),
+            "TABLE".into(),
+            "V".into(),
+            Some("new".into()),
+            vec!["ID".into()],
+            vec![Some("1".into())],
+            Some("old".into()),
+            None,
+            &registry,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("只读"));
-        let error = super::delete_rows_impl(readonly_config(), None, "OWNER".into(), "TABLE".into(), vec!["ID".into()], vec![vec![Some("1".into())]], None, &registry).await.unwrap_err();
+        let error = super::delete_rows_impl(
+            readonly_config(),
+            None,
+            "OWNER".into(),
+            "TABLE".into(),
+            vec!["ID".into()],
+            vec![vec![Some("1".into())]],
+            None,
+            &registry,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("只读"));
-        let mut wrong = readonly_config(); wrong.conn_type = crate::models::ConnType::Mysql; wrong.read_only = Some(false);
-        let error = super::execute_query_in_schema_impl(wrong, "SELECT 1".into(), None, &registry, None).await.unwrap_err();
+        let mut wrong = readonly_config();
+        wrong.conn_type = crate::models::ConnType::Mysql;
+        wrong.read_only = Some(false);
+        let error =
+            super::execute_query_in_schema_impl(wrong, "SELECT 1".into(), None, &registry, None)
+                .await
+                .unwrap_err();
         assert!(error.contains("Oracle"));
     }
 
     #[test]
     fn selected_oracle_schema_is_quoted_as_one_identifier() {
-        assert_eq!(super::selected_schema_sql("a\"b; DROP USER x").unwrap(), "ALTER SESSION SET CURRENT_SCHEMA = \"a\"\"b; DROP USER x\"");
-        assert_eq!(super::selected_schema_sql("业务 owner").unwrap(), "ALTER SESSION SET CURRENT_SCHEMA = \"业务 owner\"");
-        for invalid in ["", "bad\nowner", "bad\0owner"] { assert!(super::selected_schema_sql(invalid).is_err()); }
+        assert_eq!(
+            super::selected_schema_sql("a\"b; DROP USER x").unwrap(),
+            "ALTER SESSION SET CURRENT_SCHEMA = \"a\"\"b; DROP USER x\""
+        );
+        assert_eq!(
+            super::selected_schema_sql("业务 owner").unwrap(),
+            "ALTER SESSION SET CURRENT_SCHEMA = \"业务 owner\""
+        );
+        for invalid in ["", "bad\nowner", "bad\0owner"] {
+            assert!(super::selected_schema_sql(invalid).is_err());
+        }
     }
     #[test]
     fn oracle_single_row_orchestration_rolls_back_real_multirow_update() {
         use sqlx::Connection;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let mut db = runtime.block_on(sqlx::SqliteConnection::connect("sqlite::memory:")).unwrap();
-        runtime.block_on(sqlx::query("CREATE TABLE target(v INT)").execute(&mut db)).unwrap();
-        runtime.block_on(sqlx::query("INSERT INTO target VALUES(1),(2)").execute(&mut db)).unwrap();
-        runtime.block_on(sqlx::query("BEGIN").execute(&mut db)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut db = runtime
+            .block_on(sqlx::SqliteConnection::connect("sqlite::memory:"))
+            .unwrap();
+        runtime
+            .block_on(sqlx::query("CREATE TABLE target(v INT)").execute(&mut db))
+            .unwrap();
+        runtime
+            .block_on(sqlx::query("INSERT INTO target VALUES(1),(2)").execute(&mut db))
+            .unwrap();
+        runtime
+            .block_on(sqlx::query("BEGIN").execute(&mut db))
+            .unwrap();
         let result = super::execute_single_row_update("UPDATE target SET v=99", |sql| {
-            runtime.block_on(sqlx::query(sql).execute(&mut db)).map(|r| r.rows_affected()).map_err(|e| e.to_string())
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut db))
+                .map(|r| r.rows_affected())
+                .map_err(|e| e.to_string())
         });
         assert!(result.unwrap_err().contains("已回滚"));
-        let total: i64 = runtime.block_on(sqlx::query_scalar("SELECT SUM(v) FROM target").fetch_one(&mut db)).unwrap();
+        let total: i64 = runtime
+            .block_on(sqlx::query_scalar("SELECT SUM(v) FROM target").fetch_one(&mut db))
+            .unwrap();
         assert_eq!(total, 3);
     }
 
@@ -3021,9 +3960,22 @@ mod tests {
         let config: crate::models::ConnConfig = serde_json::from_value(serde_json::json!({
             "id":"never-connect","name":"test","type":"oracle",
             "useSsl":false,"createdAt":0,"updatedAt":0
-        })).unwrap();
-        let registry: super::DriverRegistry = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let error = super::delete_rows_impl(config, None, "SCHEMA".into(), "TABLE".into(), vec!["ID".into()], vec![vec![]], None, &registry).await.unwrap_err();
+        }))
+        .unwrap();
+        let registry: super::DriverRegistry =
+            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let error = super::delete_rows_impl(
+            config,
+            None,
+            "SCHEMA".into(),
+            "TABLE".into(),
+            vec!["ID".into()],
+            vec![vec![]],
+            None,
+            &registry,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("第 1 行"));
     }
     #[test]
@@ -3031,15 +3983,25 @@ mod tests {
         let mut calls = Vec::new();
         let error = super::execute_single_row_update("UPDATE target", |sql| {
             calls.push(sql.to_string());
-            match sql { "UPDATE target" => Ok(2), "ROLLBACK" => Err("rollback lost".into()), _ => Ok(0) }
-        }).unwrap_err();
+            match sql {
+                "UPDATE target" => Ok(2),
+                "ROLLBACK" => Err("rollback lost".into()),
+                _ => Ok(0),
+            }
+        })
+        .unwrap_err();
         assert_eq!(calls, ["UPDATE target", "ROLLBACK"]);
         assert!(error.contains("2") && error.contains("rollback lost") && error.contains("未知"));
         let mut calls = Vec::new();
         let error = super::execute_single_row_update("UPDATE target", |sql| {
             calls.push(sql.to_string());
-            if sql == "COMMIT" { Err("commit lost".into()) } else { Ok(1) }
-        }).unwrap_err();
+            if sql == "COMMIT" {
+                Err("commit lost".into())
+            } else {
+                Ok(1)
+            }
+        })
+        .unwrap_err();
         assert_eq!(calls, ["UPDATE target", "COMMIT"]);
         assert!(error.contains("未知"));
     }

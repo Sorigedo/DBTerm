@@ -84,6 +84,22 @@ pub(super) async fn execute(
     conn: &mut sqlx::mysql::MySqlConnection,
     sql: &str,
 ) -> Result<QueryResult, String> {
+    execute_inner(conn, sql, None).await
+}
+
+pub(super) async fn execute_with_sink(
+    conn: &mut sqlx::mysql::MySqlConnection,
+    sql: &str,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    execute_inner(conn, sql, Some(rows_sink)).await
+}
+
+async fn execute_inner(
+    conn: &mut sqlx::mysql::MySqlConnection,
+    sql: &str,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
+) -> Result<QueryResult, String> {
     let tagged = super::tag(sql);
     let started = Instant::now();
     if !crate::commands::query::is_query_stmt(sql) {
@@ -109,9 +125,11 @@ pub(super) async fn execute(
             is_select: false,
         });
     }
-    let (mut columns, rows) = crate::commands::query::collect_query_rows(
+    let rows_sent_before = rows_sink.as_deref().map_or(0, |sink| sink.rows_sent());
+    let (mut columns, rows) = crate::commands::query::collect_query_rows_with_sink(
         sqlx::query(&tagged).fetch(&mut *conn),
         crate::commands::query::mysql_cell,
+        rows_sink.as_deref_mut(),
     )
     .await?;
     if columns.is_empty() {
@@ -122,7 +140,9 @@ pub(super) async fn execute(
             .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
             .unwrap_or_default();
     }
-    let row_count = rows.len() as u64;
+    let row_count = rows_sink.as_deref().map_or(rows.len() as u64, |sink| {
+        sink.rows_sent().saturating_sub(rows_sent_before)
+    });
     Ok(QueryResult {
         columns,
         rows,

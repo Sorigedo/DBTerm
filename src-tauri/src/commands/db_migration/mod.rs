@@ -77,7 +77,7 @@ pub(super) fn same_engine_strategy(kind: &ConnType) -> Option<SameEngineStrategy
     }
 }
 
-pub(super) async fn migrate_same_engine(
+async fn migrate_same_engine(
     kind: &ConnType,
     request: same_engine::SameEngineRequest<'_>,
 ) -> Result<super::MigrateResult, String> {

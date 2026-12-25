@@ -26,22 +26,23 @@ try {
  const page=await browser.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
   window.unexpected=[];window.results=[];window.rowArrays=[];window.executed=[];
-  window.__TAURI_INTERNALS__={metadata:{currentWindow:{label:'fixture'},currentWebview:{label:'fixture'}},invoke:async(command,args={})=>{
+  window.__TAURI_INTERNALS__={transformCallback:()=>1,unregisterCallback:()=>{},metadata:{currentWindow:{label:'fixture'},currentWebview:{label:'fixture'}},invoke:async(command,args={})=>{
    if(command==='plugin:window|set_theme')return;
+   if(command==='ack_query_rows')return;
    if(command==='db_tx_status')return false;
    if(command==='db_cancel_query')return true;
    if(['list_tables','list_routines','table_columns'].includes(command))return [];
    if(command==='schema_columns')return {};
    if(command==='plugin:path|resolve_directory')return '/tmp/isolated-export';
-   if(command==='execute_query'){
+   if(command==='execute_query_stream'){
     window.executed.push(args.sql);
     // Real IPC resolves in a later task. Synchronously resolved mocks can hide
     // a stale derived view when batch rows are updated without array cloning.
     await new Promise(resolve=>setTimeout(resolve,window.delayQueryMs??25));
     if(window.failQueryContains&&args.sql.includes(window.failQueryContains))throw Error('fixture syntax error');
-    if(args.sql.startsWith('INSERT'))return {columns:[],rows:[],rowsAffected:1,executionTimeMs:1,isSelect:false};
+    if(args.sql.startsWith('INSERT')){args.rowsChannel.onmessage({rows:[],done:true});return {columns:[],rows:[],rowsAffected:1,executionTimeMs:1,isSelect:false};}
     const result={auditResultMarker:'dbterm_synthetic_result_'+window.results.length,columns:['payload'],rows:Array.from({length:2000},(_,i)=>[(args.sql.includes('second_result')?'second:':'first:')+i+':'+('payload_'+i).repeat(256)]),rowsAffected:0,executionTimeMs:1,isSelect:true,truncated:false};
-    window.results.push(new WeakRef(result));window.rowArrays.push(new WeakRef(result.rows));return result;
+    window.results.push(new WeakRef(result));window.rowArrays.push(new WeakRef(result.rows));args.rowsChannel.onmessage({rows:result.rows,done:true});return {...result,rows:[]};
    }
    if(command==='plugin:event|listen')return 1;
    if(command==='plugin:event|unlisten')return;
@@ -56,7 +57,7 @@ try {
   await page.evaluate(()=>window.runFixture());
   const close=page.locator('[data-tip="关闭结果区并释放结果（再次执行自动打开）"]');
   await close.waitFor();await page.waitForFunction(()=>!document.querySelector('[data-tip="关闭结果区并释放结果（再次执行自动打开）"]').disabled);
-  await page.waitForFunction(()=>document.querySelector('.result-table')?.textContent.includes('first:'));
+  await page.waitForFunction(()=>document.querySelector('.result-table')?.textContent.includes('first:')).catch(async error=>{console.log(JSON.stringify({pageErrors:errors,executed:await page.evaluate(()=>window.executed),unexpected:await page.evaluate(()=>window.unexpected)}));throw error});
   assert.ok((await page.locator('.result-table').innerText()).includes('first:'),'each query must render its returned rows before close');
   await close.click();
   for(let n=0;n<4;n++){await session.send('HeapProfiler.collectGarbage');await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));}

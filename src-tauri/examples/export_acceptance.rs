@@ -56,6 +56,8 @@ fn main() {
             commands::db_extra::db_copy_table,
             commands::query::get_table_ddl,
             commands::query::execute_query,
+            commands::query::execute_query_stream,
+            commands::query::ack_query_rows,
             commands::query::table_columns,
             commands::query::update_cells,
             acceptance_progress,

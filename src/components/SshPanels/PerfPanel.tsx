@@ -86,7 +86,7 @@ function Section({
 }) {
   return (
     <div className="perf-section">
-      <button className="perf-section-title" onClick={onToggle}>
+      <button className="perf-section-title" aria-expanded={open} onClick={onToggle}>
         <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
           {icon}
           {title}

@@ -46,6 +46,22 @@ pub(in crate::commands::db_tx) async fn execute(
     conn: &mut sqlx::postgres::PgConnection,
     sql: &str,
 ) -> Result<QueryResult, String> {
+    execute_inner(conn, sql, None).await
+}
+
+pub(super) async fn execute_with_sink(
+    conn: &mut sqlx::postgres::PgConnection,
+    sql: &str,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    execute_inner(conn, sql, Some(rows_sink)).await
+}
+
+async fn execute_inner(
+    conn: &mut sqlx::postgres::PgConnection,
+    sql: &str,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
+) -> Result<QueryResult, String> {
     let tagged = super::tag(sql);
     let started = Instant::now();
     if !crate::commands::query::is_query_stmt(sql) {
@@ -63,9 +79,10 @@ pub(in crate::commands::db_tx) async fn execute(
             is_select: false,
         });
     }
-    let (mut columns, rows) = crate::commands::query::collect_query_rows(
+    let (mut columns, rows) = crate::commands::query::collect_query_rows_with_sink(
         sqlx::query(&tagged).fetch(&mut *conn),
         crate::commands::query::pg_cell,
+        rows_sink.as_deref_mut(),
     )
     .await?;
     if columns.is_empty() {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatResultTextChunks } from './resultExport.ts'
 import { boundedRowBatches } from './exportDialogStrategy.ts'
+import { EXPORT_SIZE_ROW_COUNT, EXPORT_SIZE_SAMPLE } from './exportSizeFixture.testUtils.ts'
 
 test('formats streamed result text exactly like the existing result export', () => {
   const columns = ['id', 'display name']
@@ -27,4 +28,21 @@ test('streams oversized CSV result cells in bounded pieces without changing byte
   const chunks = Array.from(formatResultTextChunks(columns, [[value]], 'csv', 1, () => ''))
   assert.equal(chunks.join(''), `value\n"${value.replace(/\"/g, '\"\"')}"\n`)
   assert.ok(chunks.every(chunk => chunk.length <= 64 * 1024))
+})
+
+test('20,000 short rows preserve the fixed byte baseline in result-table text exports', () => {
+  const expectedBytes = {
+    csv: 428_899,
+    json: 1_168_892,
+    sql: 1_428_949,
+    md: 548_921,
+  }
+  for (const format of ['csv', 'json', 'sql', 'md'] as const) {
+    let bytes = 0
+    const chunks = formatResultTextChunks(EXPORT_SIZE_SAMPLE.columns, EXPORT_SIZE_SAMPLE.rows, format, EXPORT_SIZE_ROW_COUNT, row =>
+      `INSERT INTO your_table (${EXPORT_SIZE_SAMPLE.columns.join(', ')}) VALUES (${row.map(value => value === null ? 'NULL' : `'${value.replace(/'/g, "''")}'`).join(', ')});`,
+    )
+    for (const chunk of chunks) bytes += new TextEncoder().encode(chunk).byteLength
+    assert.equal(bytes, expectedBytes[format], `${format} byte baseline changed`)
+  }
 })

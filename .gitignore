@@ -12,6 +12,12 @@ src-tauri/gen/
 *.pdf
 *.doc
 *.docx
+# User-facing guides are maintained with the application.
+!/docs/
+docs/**
+!/docs/quick-start.md
+!/docs/connection-migration.md
+!/docs/export-size-regression.md
 # Vendored documentation is embedded into Rust sources at compile time.
 !src-tauri/vendor/**
 

@@ -1,3 +1,4 @@
+import { FileList } from './FileList'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import ConfirmDialog from '../shared/ConfirmDialog'
@@ -6,7 +7,7 @@ import {
   Loader2, X, Trash2, Edit3, Download, Upload, ArrowLeft, FolderOpen,
   Copy, FolderInput, CheckCircle2, AlertCircle, Shield, FolderDown, FileEdit, Save, Maximize2,
 } from 'lucide-react'
-import { openSftpFileManagerWindow } from '../../utils/multiWindow'
+import { detachFiles } from './fileDock'
 
 interface Transfer {
   id: string
@@ -37,6 +38,7 @@ interface Props {
   sessionId: string
   initialPath?: string
   onClose: () => void
+  onDual?: (path: string) => void
 }
 
 function formatSize(bytes: number): string {
@@ -119,7 +121,7 @@ function ContextMenu({ menu, items, onClose }: {
 
 // ── 主组件 ──────────────────────────────────────────────────
 
-export default function FileManagerPanel({ sessionId, initialPath, onClose }: Props) {
+export default function FileManagerPanel({ sessionId, initialPath, onClose, onDual }: Props) {
   const [path, setPath]           = useState('/')
   const [entries, setEntries]     = useState<FileEntry[]>([])
   const [loading, setLoading]     = useState(false)
@@ -672,7 +674,8 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
       <div className="ssh-panel__header">
         <span className="ssh-panel__title">
           <Folder size={13} strokeWidth={1.8} />
-          文件管理
+          <span className="fm-single-title">远程文件</span>
+          {onDual && <button className="fm-mode" onClick={() => onDual(path)}>返回双栏</button>}
         </span>
         <div style={{ display: 'flex', gap: 4 }}>
           <button
@@ -680,24 +683,24 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
             onClick={pickAndUpload}
             data-tip="上传文件"
           >
-            <Upload size={13} strokeWidth={2} />
+            <Upload size={13} strokeWidth={2} /><span className="fm-tool-label">上传文件</span>
           </button>
           <button
             className="ssh-panel__btn"
             onClick={pickAndUploadDir}
             data-tip="上传文件夹"
           >
-            <FolderDown size={13} strokeWidth={2} />
+            <FolderDown size={13} strokeWidth={2} /><span className="fm-tool-label">上传文件夹</span>
           </button>
           <button className="ssh-panel__btn" onClick={createDir} data-tip="新建文件夹">
-            <FolderPlus size={13} strokeWidth={2} />
+            <FolderPlus size={13} strokeWidth={2} /><span className="fm-tool-label">新建文件夹</span>
           </button>
           <button className="ssh-panel__btn" onClick={() => loadDir(path)} data-tip="刷新">
-            <RefreshCw size={13} strokeWidth={2} />
+            <RefreshCw size={13} strokeWidth={2} /><span className="fm-tool-label">刷新</span>
           </button>
           <button
             className="ssh-panel__btn"
-            onClick={() => openSftpFileManagerWindow(sessionId, path).then(onClose).catch((e) => setError(String(e)))}
+            onClick={() => detachFiles(sessionId, path).then(onClose).catch((e) => setError(String(e)))}
             data-tip="全功能窗口"
           >
             <Maximize2 size={13} strokeWidth={2} />
@@ -780,7 +783,7 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
           openCtxMenu(e, null)
         }}
       >
-        {error && <div className="panel-error">{error}</div>}
+        {(error || editorErr) && <div className="panel-error">{error || editorErr}</div>}
 
         {loading && (
           <div className="panel-loading">
@@ -789,20 +792,12 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
         )}
 
         {!loading && (
-          <div className="file-list">
-            {entries.length > 0 && (
-              <div className="file-list-header">
-                <span className="file-list-header__icon" />
-                <span className="file-list-header__name">名称</span>
-                <span className="file-list-header__size">大小</span>
-                <span className="file-list-header__date">修改时间</span>
-              </div>
-            )}
+          <FileList layout="single">
             {/* 内联新建文件夹 input */}
             {creatingDir && (
               <div className="file-row file-newdir-row">
                 <span className="file-row__icon">
-                  <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--warning)' }} />
+                  <Folder size={14} strokeWidth={1.5} />
                 </span>
                 <input
                   className="file-rename-input"
@@ -834,7 +829,7 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
               >
                 <span className="file-row__icon">
                   {entry.isDir
-                    ? <Folder size={14} strokeWidth={1.5} style={{ color: 'var(--warning)' }} />
+                    ? <Folder size={14} strokeWidth={1.5} />
                     : <File size={14} strokeWidth={1.5} style={{ color: 'var(--text-muted)' }} />
                   }
                 </span>
@@ -855,11 +850,6 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
                 ) : (
                   <span className="file-row__name" data-tip={entry.name}>{entry.name}</span>
                 )}
-
-                <span className="file-row__size">
-                  {entry.isDir ? '—' : formatSize(entry.size)}
-                </span>
-                <span className="file-row__date">{formatDate(entry.modified)}</span>
 
                 {selected === entry.path && renaming !== entry.path && (
                   <div className="file-row__actions">
@@ -888,9 +878,13 @@ export default function FileManagerPanel({ sessionId, initialPath, onClose }: Pr
                     </button>
                   </div>
                 )}
+                <span className="file-row__size">
+                  {entry.isDir ? '—' : formatSize(entry.size)}
+                </span>
+                <span className="file-row__date">{formatDate(entry.modified)}</span>
               </div>
             ))}
-          </div>
+          </FileList>
         )}
       </div>
 

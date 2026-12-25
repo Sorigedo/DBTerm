@@ -41,14 +41,14 @@ pub(super) async fn mysql_delete_rows(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-    let engine: Option<String> = sqlx::query_scalar(
-        "SELECT CAST(ENGINE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
+    let (engine, kind): (Option<String>, String) = sqlx::query_as(
+        "SELECT CAST(ENGINE AS CHAR), CAST(TABLE_TYPE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=COALESCE(NULLIF(?, ''), DATABASE()) AND TABLE_NAME=?",
     ).bind(schema).bind(table).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
     let transactional = engine
         .as_deref()
         .is_some_and(|e| e.eq_ignore_ascii_case("InnoDB"));
     if transactional {
-        super::super::query::mysql_require_atomic_table(&mut *tx, schema, table).await?;
+        super::super::query::validate_mysql_inline_edit(engine.as_deref(), &kind)?;
     }
     let rollback_status = if transactional {
         "整批已回滚"
@@ -115,12 +115,13 @@ pub(super) async fn mysql_delete_rows(
                     use sqlx::Decode;
                     if !matches!(<&[u8] as Decode<sqlx::MySql>>::decode(raw),Err(e) if e.is::<sqlx::error::UnexpectedNullError>())
                     {
-                        return Err("原值NULL与实际值不符，删除已停止".into());
+                        tx.rollback().await.map_err(|e| format!("原值不符，回滚未确认: {e}"))?;
+                        return Err(format!("所选第 {} 行的「{}」列原显示为 NULL，数据库中为非空值，{rollback_status}，请刷新后核对", row_index + 1, baseline.columns[i]));
                     }
                 }
                 if super::super::query::mysql_cell(&found[0], i) != *expected {
                     tx.rollback().await.map_err(|e| e.to_string())?;
-                    return Err(format!("记录已被其他会话修改，{rollback_status}，请刷新后确认"));
+                    return Err(format!("所选第 {} 行的「{}」列与原值不符，{rollback_status}，请刷新后核对", row_index + 1, baseline.columns[i]));
                 }
             }
             let mut q = sqlx::query(&sql);

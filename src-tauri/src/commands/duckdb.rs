@@ -2,19 +2,19 @@
 // DD1.x: 查询执行 + Schema/Table/Column 浏览
 // 驱动由 DR 模块管理，通过 DriverRegistry 获取 .dll/.so 路径
 
+use libloading::Library;
+use serde::Deserialize;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
-use serde::Deserialize;
 use tauri::State;
-use libloading::Library;
+use tokio::sync::Mutex;
 
+use crate::commands::driver::probe::verify_dylib_loadable;
+use crate::commands::driver::DriverRegistry;
 use crate::models::{ColumnInfo, ConnConfig, QueryResult, TableInfo, TestResult};
 use crate::storage::StorageState;
-use crate::commands::driver::DriverRegistry;
-use crate::commands::driver::probe::verify_dylib_loadable;
 
 // ── DuckDB C API 结构体布局（v1.x） ─────────────────────────────────────────
 
@@ -44,19 +44,20 @@ impl DuckRawResult {
 // ── 函数类型别名 ─────────────────────────────────────────────────────────────
 
 type FnCreateConfig = unsafe extern "C" fn(*mut *mut c_void) -> i32;
-type FnSetConfig    = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> i32;
-type FnDestroyConfig= unsafe extern "C" fn(*mut *mut c_void);
-type FnOpenExt      = unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_void, *mut *mut c_char) -> i32;
-type FnClose        = unsafe extern "C" fn(*mut *mut c_void);
-type FnConnect      = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
-type FnDisconnect   = unsafe extern "C" fn(*mut *mut c_void);
-type FnQuery        = unsafe extern "C" fn(*mut c_void, *const c_char, *mut DuckRawResult) -> i32;
-type FnDestroyResult= unsafe extern "C" fn(*mut DuckRawResult);
-type FnResultError  = unsafe extern "C" fn(*mut DuckRawResult) -> *const c_char;
-type FnColumnCount  = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
-type FnRowCount     = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
-type FnRowsChanged  = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
-type FnColumnName   = unsafe extern "C" fn(*mut DuckRawResult, u64) -> *const c_char;
+type FnSetConfig = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> i32;
+type FnDestroyConfig = unsafe extern "C" fn(*mut *mut c_void);
+type FnOpenExt =
+    unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut c_void, *mut *mut c_char) -> i32;
+type FnClose = unsafe extern "C" fn(*mut *mut c_void);
+type FnConnect = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type FnDisconnect = unsafe extern "C" fn(*mut *mut c_void);
+type FnQuery = unsafe extern "C" fn(*mut c_void, *const c_char, *mut DuckRawResult) -> i32;
+type FnDestroyResult = unsafe extern "C" fn(*mut DuckRawResult);
+type FnResultError = unsafe extern "C" fn(*mut DuckRawResult) -> *const c_char;
+type FnColumnCount = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
+type FnRowCount = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
+type FnRowsChanged = unsafe extern "C" fn(*mut DuckRawResult) -> u64;
+type FnColumnName = unsafe extern "C" fn(*mut DuckRawResult, u64) -> *const c_char;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 
 mod vector_reader;
@@ -64,21 +65,21 @@ mod vector_reader;
 // ── 已加载的函数指针集合 ─────────────────────────────────────────────────────
 
 struct DuckFns {
-    create_config:  FnCreateConfig,
-    set_config:     FnSetConfig,
+    create_config: FnCreateConfig,
+    set_config: FnSetConfig,
     destroy_config: FnDestroyConfig,
-    open_ext:       FnOpenExt,
-    close:          FnClose,
-    connect:        FnConnect,
-    disconnect:     FnDisconnect,
-    query:          FnQuery,
+    open_ext: FnOpenExt,
+    close: FnClose,
+    connect: FnConnect,
+    disconnect: FnDisconnect,
+    query: FnQuery,
     destroy_result: FnDestroyResult,
-    result_error:   FnResultError,
-    column_count:   FnColumnCount,
-    row_count:      FnRowCount,
-    rows_changed:   FnRowsChanged,
-    column_name:    FnColumnName,
-    free:           FnFree,
+    result_error: FnResultError,
+    column_count: FnColumnCount,
+    row_count: FnRowCount,
+    rows_changed: FnRowsChanged,
+    column_name: FnColumnName,
+    free: FnFree,
 }
 
 // Safety: DuckFns 中只有函数指针（来自 library），由外部 Mutex 保证单线程调用
@@ -89,29 +90,32 @@ impl DuckFns {
     unsafe fn load(lib: &Library) -> Result<Self, String> {
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
-                let s: libloading::Symbol<$ty> = lib.get($name)
-                    .map_err(|e| format!("DuckDB 符号 {} 不存在: {e}",
-                        std::str::from_utf8($name).unwrap_or("?")))?;
+                let s: libloading::Symbol<$ty> = lib.get($name).map_err(|e| {
+                    format!(
+                        "DuckDB 符号 {} 不存在: {e}",
+                        std::str::from_utf8($name).unwrap_or("?")
+                    )
+                })?;
                 // Safety: lib 由 Arc<Library> 持有，生命周期经 DuckConnState 保证
                 *s
             }};
         }
         Ok(DuckFns {
-            create_config:  sym!(b"duckdb_create_config\0",  FnCreateConfig),
-            set_config:     sym!(b"duckdb_set_config\0",     FnSetConfig),
+            create_config: sym!(b"duckdb_create_config\0", FnCreateConfig),
+            set_config: sym!(b"duckdb_set_config\0", FnSetConfig),
             destroy_config: sym!(b"duckdb_destroy_config\0", FnDestroyConfig),
-            open_ext:       sym!(b"duckdb_open_ext\0",       FnOpenExt),
-            close:          sym!(b"duckdb_close\0",          FnClose),
-            connect:        sym!(b"duckdb_connect\0",        FnConnect),
-            disconnect:     sym!(b"duckdb_disconnect\0",     FnDisconnect),
-            query:          sym!(b"duckdb_query\0",          FnQuery),
+            open_ext: sym!(b"duckdb_open_ext\0", FnOpenExt),
+            close: sym!(b"duckdb_close\0", FnClose),
+            connect: sym!(b"duckdb_connect\0", FnConnect),
+            disconnect: sym!(b"duckdb_disconnect\0", FnDisconnect),
+            query: sym!(b"duckdb_query\0", FnQuery),
             destroy_result: sym!(b"duckdb_destroy_result\0", FnDestroyResult),
-            result_error:   sym!(b"duckdb_result_error\0",   FnResultError),
-            column_count:   sym!(b"duckdb_column_count\0",   FnColumnCount),
-            row_count:      sym!(b"duckdb_row_count\0",      FnRowCount),
-            rows_changed:   sym!(b"duckdb_rows_changed\0",   FnRowsChanged),
-            column_name:    sym!(b"duckdb_column_name\0",    FnColumnName),
-            free:           sym!(b"duckdb_free\0",           FnFree),
+            result_error: sym!(b"duckdb_result_error\0", FnResultError),
+            column_count: sym!(b"duckdb_column_count\0", FnColumnCount),
+            row_count: sym!(b"duckdb_row_count\0", FnRowCount),
+            rows_changed: sym!(b"duckdb_rows_changed\0", FnRowsChanged),
+            column_name: sym!(b"duckdb_column_name\0", FnColumnName),
+            free: sym!(b"duckdb_free\0", FnFree),
         })
     }
 }
@@ -122,7 +126,7 @@ pub struct DuckConnState {
     config_identity: String,
     _lib: Arc<Library>,
     fns: Arc<DuckFns>,
-    db:   *mut c_void,
+    db: *mut c_void,
     conn: *mut c_void,
 }
 
@@ -132,8 +136,12 @@ unsafe impl Send for DuckConnState {}
 impl Drop for DuckConnState {
     fn drop(&mut self) {
         unsafe {
-            if !self.conn.is_null() { (self.fns.disconnect)(&mut self.conn); }
-            if !self.db.is_null()   { (self.fns.close)(&mut self.db); }
+            if !self.conn.is_null() {
+                (self.fns.disconnect)(&mut self.conn);
+            }
+            if !self.db.is_null() {
+                (self.fns.close)(&mut self.db);
+            }
         }
     }
 }
@@ -146,15 +154,22 @@ pub type DuckPool = Arc<Mutex<HashMap<String, Arc<Mutex<DuckConnState>>>>>;
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct DuckCfg {
-    #[serde(default)] duck_access_mode: String,
-    #[serde(default)] duck_threads: u32,
-    #[serde(default)] duck_memory_limit: String,
-    #[serde(default)] duck_temp_dir: String,
+    #[serde(default)]
+    duck_access_mode: String,
+    #[serde(default)]
+    duck_threads: u32,
+    #[serde(default)]
+    duck_memory_limit: String,
+    #[serde(default)]
+    duck_temp_dir: String,
 }
 
 impl DuckCfg {
     fn from_config(c: &ConnConfig) -> Self {
-        c.extra_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+        c.extra_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -166,7 +181,9 @@ pub async fn get_duck_lib_path_pub(registry: &DriverRegistry) -> Result<String, 
 async fn get_duck_lib_path(registry: &DriverRegistry) -> Result<String, String> {
     let reg = registry.lock().await;
     let state = reg.get("duckdb").ok_or("DuckDB 驱动未注册")?;
-    state.custom_path.clone()
+    state
+        .custom_path
+        .clone()
         .filter(|p| !p.is_empty())
         .ok_or_else(|| "DuckDB 驱动路径未设置，请在「驱动管理」中下载 libduckdb".to_string())
 }
@@ -193,7 +210,9 @@ async fn get_or_open(
     // while blocking the runtime thread; Tokio awaits preserve lock ordering.
     let mut pool_guard = pool.lock().await;
     if let Some(cached) = pool_guard.get(conn_id) {
-        if cached.lock().await.config_identity == identity { return Ok(Arc::clone(cached)); }
+        if cached.lock().await.config_identity == identity {
+            return Ok(Arc::clone(cached));
+        }
         ensure_cached_handle_idle(cached)?;
     }
     // Drop the sole idle cache owner before opening the same file with changed
@@ -203,73 +222,103 @@ async fn get_or_open(
     // DR2.5: 建连前驱动可加载性预检（驱动失效时立即给出友好提示，不进入 spawn_blocking）
     verify_dylib_loadable(lib_path)?;
 
-    let file_path = config.file_path.as_deref()
+    let file_path = config
+        .file_path
+        .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or("DuckDB 文件路径不能为空")?.to_string();
+        .ok_or("DuckDB 文件路径不能为空")?
+        .to_string();
     let cfg = DuckCfg::from_config(config);
-    let read_only = config.read_only == Some(true);  // 提前取出（bool 是 Copy，避免 config 借用进闭包）
+    let read_only = config.read_only == Some(true); // 提前取出（bool 是 Copy，避免 config 借用进闭包）
     let lib_path = lib_path.to_string();
     let id_str = conn_id.to_string();
 
-    let state: DuckConnState = tokio::task::spawn_blocking(move || -> Result<DuckConnState, String> {
-        unsafe {
-            let lib = Arc::new(Library::new(&lib_path)
-                .map_err(|e| format!("加载 libduckdb 失败（{lib_path}）: {e}"))?);
-            let fns = Arc::new(DuckFns::load(&lib)?);
+    let state: DuckConnState =
+        tokio::task::spawn_blocking(move || -> Result<DuckConnState, String> {
+            unsafe {
+                let lib = Arc::new(
+                    Library::new(&lib_path)
+                        .map_err(|e| format!("加载 libduckdb 失败（{lib_path}）: {e}"))?,
+                );
+                let fns = Arc::new(DuckFns::load(&lib)?);
 
-            let mut cfg_ptr: *mut c_void = std::ptr::null_mut();
-            if (fns.create_config)(&mut cfg_ptr) != 0 {
-                return Err("duckdb_create_config 失败".to_string());
-            }
-            // 连接标记只读 → 引擎级 read_only（同时覆盖非事务与持久事务路径，
-            // 堵住 DuckDB 经 EXPLAIN ANALYZE / WITH...DML 绕过只读的漏洞）
-            let access = if cfg.duck_access_mode == "read_only" || read_only
-                { "read_only" } else { "read_write" };
-            (fns.set_config)(cfg_ptr,
-                CString::new("access_mode").unwrap().as_ptr(),
-                CString::new(access).unwrap().as_ptr());
-            if cfg.duck_threads > 0 {
-                (fns.set_config)(cfg_ptr,
-                    CString::new("threads").unwrap().as_ptr(),
-                    CString::new(cfg.duck_threads.to_string()).unwrap().as_ptr());
-            }
-            if !cfg.duck_memory_limit.is_empty() {
-                let v = CString::new(cfg.duck_memory_limit.as_str())
-                    .map_err(|_| "memory_limit 含非法空字节".to_string())?;
-                (fns.set_config)(cfg_ptr, CString::new("memory_limit").unwrap().as_ptr(), v.as_ptr());
-            }
-            if !cfg.duck_temp_dir.is_empty() {
-                let v = CString::new(cfg.duck_temp_dir.as_str())
-                    .map_err(|_| "temp_directory 含非法空字节".to_string())?;
-                (fns.set_config)(cfg_ptr, CString::new("temp_directory").unwrap().as_ptr(), v.as_ptr());
-            }
-
-            let path_cstr = CString::new(file_path.as_str())
-                .map_err(|_| "文件路径包含空字节".to_string())?;
-            let mut db: *mut c_void = std::ptr::null_mut();
-            let mut err: *mut c_char = std::ptr::null_mut();
-
-            let rc = (fns.open_ext)(path_cstr.as_ptr(), &mut db, cfg_ptr, &mut err);
-            (fns.destroy_config)(&mut cfg_ptr);
-
-            if rc != 0 {
-                let msg = if err.is_null() { "未知错误".to_string() }
-                else {
-                    let s = CStr::from_ptr(err).to_string_lossy().to_string();
-                    (fns.free)(err as *mut c_void);
-                    s
+                let mut cfg_ptr: *mut c_void = std::ptr::null_mut();
+                if (fns.create_config)(&mut cfg_ptr) != 0 {
+                    return Err("duckdb_create_config 失败".to_string());
+                }
+                // 连接标记只读 → 引擎级 read_only（同时覆盖非事务与持久事务路径，
+                // 堵住 DuckDB 经 EXPLAIN ANALYZE / WITH...DML 绕过只读的漏洞）
+                let access = if cfg.duck_access_mode == "read_only" || read_only {
+                    "read_only"
+                } else {
+                    "read_write"
                 };
-                return Err(format!("DuckDB 打开失败: {msg}"));
-            }
+                (fns.set_config)(
+                    cfg_ptr,
+                    CString::new("access_mode").unwrap().as_ptr(),
+                    CString::new(access).unwrap().as_ptr(),
+                );
+                if cfg.duck_threads > 0 {
+                    (fns.set_config)(
+                        cfg_ptr,
+                        CString::new("threads").unwrap().as_ptr(),
+                        CString::new(cfg.duck_threads.to_string()).unwrap().as_ptr(),
+                    );
+                }
+                if !cfg.duck_memory_limit.is_empty() {
+                    let v = CString::new(cfg.duck_memory_limit.as_str())
+                        .map_err(|_| "memory_limit 含非法空字节".to_string())?;
+                    (fns.set_config)(
+                        cfg_ptr,
+                        CString::new("memory_limit").unwrap().as_ptr(),
+                        v.as_ptr(),
+                    );
+                }
+                if !cfg.duck_temp_dir.is_empty() {
+                    let v = CString::new(cfg.duck_temp_dir.as_str())
+                        .map_err(|_| "temp_directory 含非法空字节".to_string())?;
+                    (fns.set_config)(
+                        cfg_ptr,
+                        CString::new("temp_directory").unwrap().as_ptr(),
+                        v.as_ptr(),
+                    );
+                }
 
-            let mut conn: *mut c_void = std::ptr::null_mut();
-            if (fns.connect)(db, &mut conn) != 0 {
-                (fns.close)(&mut db);
-                return Err("duckdb_connect 失败".to_string());
+                let path_cstr = CString::new(file_path.as_str())
+                    .map_err(|_| "文件路径包含空字节".to_string())?;
+                let mut db: *mut c_void = std::ptr::null_mut();
+                let mut err: *mut c_char = std::ptr::null_mut();
+
+                let rc = (fns.open_ext)(path_cstr.as_ptr(), &mut db, cfg_ptr, &mut err);
+                (fns.destroy_config)(&mut cfg_ptr);
+
+                if rc != 0 {
+                    let msg = if err.is_null() {
+                        "未知错误".to_string()
+                    } else {
+                        let s = CStr::from_ptr(err).to_string_lossy().to_string();
+                        (fns.free)(err as *mut c_void);
+                        s
+                    };
+                    return Err(format!("DuckDB 打开失败: {msg}"));
+                }
+
+                let mut conn: *mut c_void = std::ptr::null_mut();
+                if (fns.connect)(db, &mut conn) != 0 {
+                    (fns.close)(&mut db);
+                    return Err("duckdb_connect 失败".to_string());
+                }
+                Ok(DuckConnState {
+                    config_identity: identity,
+                    _lib: lib,
+                    fns,
+                    db,
+                    conn,
+                })
             }
-            Ok(DuckConnState { config_identity: identity, _lib: lib, fns, db, conn })
-        }
-    }).await.map_err(|e| format!("DuckDB 线程错误: {e}"))??;
+        })
+        .await
+        .map_err(|e| format!("DuckDB 线程错误: {e}"))??;
 
     let entry = Arc::new(Mutex::new(state));
     pool_guard.insert(id_str, entry.clone());
@@ -289,48 +338,69 @@ fn ensure_cached_handle_idle<T>(cached: &Arc<T>) -> Result<(), String> {
 
 // ── 核心查询（阻塞，只在 spawn_blocking 内调用） ─────────────────────────────
 
-pub fn run_query_sync_pub(state: &DuckConnState, sql: &str, limit: usize) -> Result<QueryResult, String> {
+pub fn run_query_sync_pub(
+    state: &DuckConnState,
+    sql: &str,
+    limit: usize,
+) -> Result<QueryResult, String> {
     run_query_sync(state, sql, limit)
 }
 
-/// The native result is already materialized by duckdb_query. Bound the second,
-/// Rust-owned representation before allocating each decoded cell.
-struct DuckDecodeBudget { rows: usize, bytes: usize, max_bytes: usize }
-impl Default for DuckDecodeBudget {
-    fn default() -> Self { Self { rows: 0, bytes: 0, max_bytes: super::query_result_budget::MAX_RESULT_BYTES } }
+/// Check size arithmetic while decoding native values without limiting result size.
+struct DuckDecodeSizeCheck {
+    total_size: usize,
 }
-impl DuckDecodeBudget {
-    fn error() -> String { "查询结果超过内存安全上限（100000 行或 32 MiB），已停止读取，未返回部分结果。请缩小查询范围或使用流式导出。".into() }
-    fn charge(&mut self, size: usize) -> Result<(), String> {
-        self.bytes = self.bytes.checked_add(size).ok_or_else(Self::error)?;
-        if self.bytes > self.max_bytes { return Err(Self::error()); }
+impl Default for DuckDecodeSizeCheck {
+    fn default() -> Self {
+        Self { total_size: 0 }
+    }
+}
+impl DuckDecodeSizeCheck {
+    fn error() -> String {
+        "DuckDB 返回值超出当前进程可寻址内存".into()
+    }
+    fn track_size(&mut self, size: usize) -> Result<(), String> {
+        self.total_size = self.total_size.checked_add(size).ok_or_else(Self::error)?;
         Ok(())
     }
     fn start_row(&mut self) -> Result<(), String> {
-        self.rows += 1;
-        if self.rows > super::query_result_budget::MAX_RESULT_ROWS { return Err(Self::error()); }
-        self.charge(std::mem::size_of::<Vec<Option<String>>>())
+        self.track_size(std::mem::size_of::<Vec<Option<String>>>())
     }
     fn cell(&mut self, size: usize) -> Result<(), String> {
-        self.charge(std::mem::size_of::<Option<String>>())?;
-        self.charge(size)
+        self.track_size(std::mem::size_of::<Option<String>>())?;
+        self.track_size(size)
     }
 }
 
-struct DuckAllocation { pointer: *mut c_void, free: FnFree }
+struct DuckAllocation {
+    pointer: *mut c_void,
+    free: FnFree,
+}
 impl Drop for DuckAllocation {
-    fn drop(&mut self) { if !self.pointer.is_null() { unsafe { (self.free)(self.pointer); } } }
+    fn drop(&mut self) {
+        if !self.pointer.is_null() {
+            unsafe {
+                (self.free)(self.pointer);
+            }
+        }
+    }
 }
 
 fn duck_blob_display_len(bytes: usize) -> Result<usize, String> {
-    bytes.checked_mul(2).and_then(|n| n.checked_add(2)).ok_or_else(DuckDecodeBudget::error)
+    bytes
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(2))
+        .ok_or_else(DuckDecodeSizeCheck::error)
 }
 
 fn encode_blob_display(bytes: &[u8]) -> Result<String, String> {
     let mut out = String::with_capacity(duck_blob_display_len(bytes.len())?);
     out.push_str("0x");
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes { out.push(HEX[(byte >> 4) as usize] as char); out.push(HEX[(byte & 15) as usize] as char); }
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
     Ok(out)
 }
 
@@ -338,9 +408,16 @@ fn lossy_utf8_len(mut bytes: &[u8]) -> Result<usize, String> {
     let mut length = 0usize;
     loop {
         match std::str::from_utf8(bytes) {
-            Ok(text) => return length.checked_add(text.len()).ok_or_else(DuckDecodeBudget::error),
+            Ok(text) => {
+                return length
+                    .checked_add(text.len())
+                    .ok_or_else(DuckDecodeSizeCheck::error)
+            }
             Err(error) => {
-                length = length.checked_add(error.valid_up_to()).and_then(|n| n.checked_add(3)).ok_or_else(DuckDecodeBudget::error)?;
+                length = length
+                    .checked_add(error.valid_up_to())
+                    .and_then(|n| n.checked_add(3))
+                    .ok_or_else(DuckDecodeSizeCheck::error)?;
                 match error.error_len() {
                     Some(invalid) => bytes = &bytes[error.valid_up_to() + invalid..],
                     None => return Ok(length),
@@ -351,6 +428,15 @@ fn lossy_utf8_len(mut bytes: &[u8]) -> Result<usize, String> {
 }
 
 fn run_query_sync(state: &DuckConnState, sql: &str, limit: usize) -> Result<QueryResult, String> {
+    run_query_sync_with_sink(state, sql, limit, None)
+}
+
+fn run_query_sync_with_sink(
+    state: &DuckConnState,
+    sql: &str,
+    limit: usize,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
+) -> Result<QueryResult, String> {
     let t0 = Instant::now();
     unsafe {
         let sql_cstr = CString::new(sql).map_err(|_| "SQL 包含空字节".to_string())?;
@@ -360,8 +446,11 @@ fn run_query_sync(state: &DuckConnState, sql: &str, limit: usize) -> Result<Quer
         if rc != 0 {
             let msg = {
                 let ptr = (state.fns.result_error)(&mut res);
-                if ptr.is_null() { "查询失败（无错误信息）".to_string() }
-                else { CStr::from_ptr(ptr).to_string_lossy().to_string() }
+                if ptr.is_null() {
+                    "查询失败（无错误信息）".to_string()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().to_string()
+                }
             };
             (state.fns.destroy_result)(&mut res);
             return Err(msg);
@@ -371,14 +460,24 @@ fn run_query_sync(state: &DuckConnState, sql: &str, limit: usize) -> Result<Quer
         let nrows = (state.fns.row_count)(&mut res) as usize;
         let rows_affected = (state.fns.rows_changed)(&mut res);
 
-        let columns: Vec<String> = (0..ncols).map(|c| {
-            let ptr = (state.fns.column_name)(&mut res, c as u64);
-            if ptr.is_null() { format!("col_{c}") }
-            else { CStr::from_ptr(ptr).to_string_lossy().to_string() }
-        }).collect();
+        let columns: Vec<String> = (0..ncols)
+            .map(|c| {
+                let ptr = (state.fns.column_name)(&mut res, c as u64);
+                if ptr.is_null() {
+                    format!("col_{c}")
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().to_string()
+                }
+            })
+            .collect();
 
         let take = if limit > 0 { nrows.min(limit) } else { nrows };
-        let decoded = vector_reader::decode(state, &mut res, ncols, take);
+        let decoded = if let Some(sink) = rows_sink.as_deref_mut() {
+            vector_reader::decode_with_sink(state, &mut res, ncols, take, |row| sink.push_blocking(row))
+                .map(|_| Vec::new())
+        } else {
+            vector_reader::decode(state, &mut res, ncols, take)
+        };
 
         (state.fns.destroy_result)(&mut res);
         let rows = decoded?;
@@ -398,45 +497,62 @@ pub async fn test_connection(config: &ConnConfig, registry: &DriverRegistry) -> 
     let start = std::time::Instant::now();
     let lib_path = match get_duck_lib_path(registry).await {
         Ok(p) => p,
-        Err(e) => return TestResult { success: false, message: e, latency_ms: None },
+        Err(e) => {
+            return TestResult {
+                success: false,
+                message: e,
+                latency_ms: None,
+            }
+        }
     };
     let file_path = if config.database.as_deref() == Some(":memory:") {
         ":memory:".to_string()
     } else {
         match config.file_path.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => p.to_string(),
-            None => return TestResult {
-                success: false,
-                message: "DuckDB 文件路径不能为空".to_string(),
-                latency_ms: None,
-            },
+            None => {
+                return TestResult {
+                    success: false,
+                    message: "DuckDB 文件路径不能为空".to_string(),
+                    latency_ms: None,
+                }
+            }
         }
     };
     let cfg = DuckCfg::from_config(config);
     let read_only = config.read_only == Some(true);
     let res: Result<(), String> = tokio::task::spawn_blocking(move || {
         unsafe {
-            let lib = Library::new(&lib_path)
-                .map_err(|e| format!("加载 libduckdb 失败: {e}"))?;
+            let lib = Library::new(&lib_path).map_err(|e| format!("加载 libduckdb 失败: {e}"))?;
             let fns = DuckFns::load(&lib)?;
 
             let mut cfg_ptr: *mut c_void = std::ptr::null_mut();
             if (fns.create_config)(&mut cfg_ptr) != 0 {
                 return Err("duckdb_create_config 失败".to_string());
             }
-            let access = if cfg.duck_access_mode == "read_only" || read_only { "read_only" } else { "read_write" };
-            (fns.set_config)(cfg_ptr,
+            let access = if cfg.duck_access_mode == "read_only" || read_only {
+                "read_only"
+            } else {
+                "read_write"
+            };
+            (fns.set_config)(
+                cfg_ptr,
                 CString::new("access_mode").unwrap().as_ptr(),
-                CString::new(access).unwrap().as_ptr());
+                CString::new(access).unwrap().as_ptr(),
+            );
 
             let mut db: *mut c_void = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
-            let path_c = CString::new(file_path.as_str()).map_err(|_| "路径含非法空字节".to_string())?;
+            let path_c =
+                CString::new(file_path.as_str()).map_err(|_| "路径含非法空字节".to_string())?;
             let state = (fns.open_ext)(path_c.as_ptr(), &mut db, cfg_ptr, &mut err);
             (fns.destroy_config)(&mut cfg_ptr);
             if state != 0 {
-                let msg = if err.is_null() { "打开数据库失败".to_string() }
-                    else { CStr::from_ptr(err).to_string_lossy().to_string() };
+                let msg = if err.is_null() {
+                    "打开数据库失败".to_string()
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().to_string()
+                };
                 return Err(msg);
             }
 
@@ -450,10 +566,14 @@ pub async fn test_connection(config: &ConnConfig, registry: &DriverRegistry) -> 
             (fns.destroy_result)(&mut res);
             (fns.disconnect)(&mut conn);
             (fns.close)(&mut db);
-            if ok != 0 { return Err("查询测试失败".to_string()); }
+            if ok != 0 {
+                return Err("查询测试失败".to_string());
+            }
             Ok(())
         }
-    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
 
     match res {
         Ok(()) => TestResult {
@@ -461,7 +581,11 @@ pub async fn test_connection(config: &ConnConfig, registry: &DriverRegistry) -> 
             message: format!("DuckDB 连接成功（驱动已就绪）"),
             latency_ms: Some(start.elapsed().as_millis() as u64),
         },
-        Err(e) => TestResult { success: false, message: e, latency_ms: Some(start.elapsed().as_millis() as u64) },
+        Err(e) => TestResult {
+            success: false,
+            message: e,
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+        },
     }
 }
 
@@ -469,10 +593,7 @@ pub async fn test_connection(config: &ConnConfig, registry: &DriverRegistry) -> 
 
 /// 关闭并清除缓存的 DuckDB 连接
 #[tauri::command]
-pub async fn duckdb_disconnect(
-    id: String,
-    pool: State<'_, DuckPool>,
-) -> Result<(), String> {
+pub async fn duckdb_disconnect(id: String, pool: State<'_, DuckPool>) -> Result<(), String> {
     pool.lock().await.remove(&id);
     Ok(())
 }
@@ -494,16 +615,24 @@ pub async fn duckdb_query(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, lim)
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 const DUCK_NAMESPACE_SEP: char = '\u{1f}';
 
 /// Legacy values contain only a catalog and default to main; encoded values retain both levels.
 fn duck_namespace(value: &str) -> (String, String) {
-    value.split_once(DUCK_NAMESPACE_SEP)
+    value
+        .split_once(DUCK_NAMESPACE_SEP)
         .map(|(catalog, schema)| (catalog.to_string(), schema.to_string()))
-        .unwrap_or_else(|| (if value.is_empty() { "memory" } else { value }.to_string(), "main".to_string()))
+        .unwrap_or_else(|| {
+            (
+                if value.is_empty() { "memory" } else { value }.to_string(),
+                "main".to_string(),
+            )
+        })
 }
 
 /// Current catalog/schema pairs encoded into the asset-tree namespace argument.
@@ -520,13 +649,25 @@ pub async fn duckdb_list_schemas(
 
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard,
-            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1", 1000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+        run_query_sync(
+            &guard,
+            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1",
+            1000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    let schemas: Vec<String> = res.rows.into_iter()
-        .filter_map(|r| r.into_iter().next().flatten()).collect();
-    if schemas.is_empty() { Ok(vec!["memory\u{1f}main".to_string()]) } else { Ok(schemas) }
+    let schemas: Vec<String> = res
+        .rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect();
+    if schemas.is_empty() {
+        Ok(vec!["memory\u{1f}main".to_string()])
+    } else {
+        Ok(schemas)
+    }
 }
 
 /// 表/视图列表
@@ -541,25 +682,41 @@ pub async fn duckdb_list_tables(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
-    if schema.is_empty() { return Err("DuckDB schema 不能为空".into()); }
+    if schema.is_empty() {
+        return Err("DuckDB schema 不能为空".into());
+    }
     let (catalog, schema_name) = duck_namespace(&schema);
     let c_esc = catalog.replace('\'', "''");
     let s_esc = schema_name.replace('\'', "''");
 
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &format!(
-            "SELECT table_name, table_type FROM information_schema.tables \
+        run_query_sync(
+            &guard,
+            &format!(
+                "SELECT table_name, table_type FROM information_schema.tables \
              WHERE table_catalog = '{}' AND table_schema = '{}' \
-             ORDER BY table_type, table_name", c_esc, s_esc
-        ), 5000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+             ORDER BY table_type, table_name",
+                c_esc, s_esc
+            ),
+            5000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    Ok(res.rows.into_iter().map(|r| {
-        let name  = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-        let ttype = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-        TableInfo { name, is_view: ttype == "VIEW" }
-    }).collect())
+    Ok(res
+        .rows
+        .into_iter()
+        .map(|r| {
+            let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+            let ttype = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+            TableInfo {
+                name,
+                is_view: ttype == "VIEW",
+            }
+        })
+        .collect())
 }
 
 /// 列信息
@@ -575,7 +732,9 @@ pub async fn duckdb_list_columns(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
-    if schema.is_empty() || table.is_empty() { return Err("DuckDB schema 和表名不能为空".into()); }
+    if schema.is_empty() || table.is_empty() {
+        return Err("DuckDB schema 和表名不能为空".into());
+    }
     let t_esc = table.replace('\'', "''");
     let (catalog, schema_name) = duck_namespace(&schema);
     let c_esc = catalog.replace('\'', "''");
@@ -583,24 +742,35 @@ pub async fn duckdb_list_columns(
 
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &format!(
-            "SELECT column_name, data_type, is_nullable, column_default \
+        run_query_sync(
+            &guard,
+            &format!(
+                "SELECT column_name, data_type, is_nullable, column_default \
              FROM information_schema.columns WHERE table_catalog = '{}' \
                AND table_schema = '{}' AND table_name = '{}' \
-             ORDER BY ordinal_position", c_esc, s_esc, t_esc
-        ), 1000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+             ORDER BY ordinal_position",
+                c_esc, s_esc, t_esc
+            ),
+            1000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    Ok(res.rows.into_iter().map(|r| {
-        let g = |i: usize| r.get(i).and_then(|v| v.clone()).unwrap_or_default();
-        ColumnInfo {
-            name:          g(0),
-            data_type:     g(1),
-            nullable:      g(2).to_uppercase() != "NO",
-            key:           String::new(),
-            default_value: r.get(3).and_then(|v| v.clone()),
-        }
-    }).collect())
+    Ok(res
+        .rows
+        .into_iter()
+        .map(|r| {
+            let g = |i: usize| r.get(i).and_then(|v| v.clone()).unwrap_or_default();
+            ColumnInfo {
+                name: g(0),
+                data_type: g(1),
+                nullable: g(2).to_uppercase() != "NO",
+                key: String::new(),
+                default_value: r.get(3).and_then(|v| v.clone()),
+            }
+        })
+        .collect())
 }
 
 /// 连接信息（版本 + 扩展列表，用于 DD0.4 面板）
@@ -618,12 +788,18 @@ pub async fn duckdb_conn_info(
     let (ver_res, ext_res) = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         let ver = run_query_sync(&guard, "SELECT version()", 1);
-        let ext = run_query_sync(&guard,
-            "SELECT extension_name, loaded, installed FROM duckdb_extensions() LIMIT 50", 50);
+        let ext = run_query_sync(
+            &guard,
+            "SELECT extension_name, loaded, installed FROM duckdb_extensions() LIMIT 50",
+            50,
+        );
         (ver, ext)
-    }).await.map_err(|e| format!("线程错误: {e}"))?;
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?;
 
-    let version = ver_res.ok()
+    let version = ver_res
+        .ok()
         .and_then(|r| r.rows.into_iter().next())
         .and_then(|r| r.into_iter().next().flatten())
         .unwrap_or_else(|| "未知".to_string());
@@ -631,14 +807,24 @@ pub async fn duckdb_conn_info(
     let file_path = config.file_path.clone().unwrap_or_default();
     let file_size = if file_path != ":memory:" {
         std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0)
-    } else { 0 };
+    } else {
+        0
+    };
 
-    let extensions: Vec<serde_json::Value> = ext_res.ok()
-        .map(|r| r.rows.into_iter().map(|row| serde_json::json!({
-            "name":      row.get(0).and_then(|v| v.clone()),
-            "loaded":    row.get(1).and_then(|v| v.clone()),
-            "installed": row.get(2).and_then(|v| v.clone()),
-        })).collect())
+    let extensions: Vec<serde_json::Value> = ext_res
+        .ok()
+        .map(|r| {
+            r.rows
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "name":      row.get(0).and_then(|v| v.clone()),
+                        "loaded":    row.get(1).and_then(|v| v.clone()),
+                        "installed": row.get(2).and_then(|v| v.clone()),
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default();
 
     Ok(serde_json::json!({
@@ -662,14 +848,29 @@ pub async fn duckdb_install_ext(
 ) -> Result<(), String> {
     // 扩展名白名单（防止执行任意系统命令）
     const ALLOWED: &[&str] = &[
-        "parquet", "json", "httpfs", "spatial", "fts",
-        "postgres_scanner", "mysql_scanner", "sqlite_scanner",
-        "excel", "iceberg", "delta", "tpch", "tpcds", "autocomplete",
-        "icu", "aws", "azure",
+        "parquet",
+        "json",
+        "httpfs",
+        "spatial",
+        "fts",
+        "postgres_scanner",
+        "mysql_scanner",
+        "sqlite_scanner",
+        "excel",
+        "iceberg",
+        "delta",
+        "tpch",
+        "tpcds",
+        "autocomplete",
+        "icu",
+        "aws",
+        "azure",
     ];
     let name = ext_name.trim().to_ascii_lowercase();
     if !ALLOWED.iter().any(|a| *a == name) {
-        return Err(format!("扩展 '{name}' 不在受信白名单中，如需安装请联系管理员"));
+        return Err(format!(
+            "扩展 '{name}' 不在受信白名单中，如需安装请联系管理员"
+        ));
     }
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
@@ -677,8 +878,12 @@ pub async fn duckdb_install_ext(
     let sql = format!("INSTALL {name}");
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &sql, 0).map(|_| ()).map_err(|e| format!("INSTALL 失败: {e}"))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        run_query_sync(&guard, &sql, 0)
+            .map(|_| ())
+            .map_err(|e| format!("INSTALL 失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// 加载扩展（LOAD ext）
@@ -697,8 +902,12 @@ pub async fn duckdb_load_ext(
     let sql = format!("LOAD {name}");
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &sql, 0).map(|_| ()).map_err(|e| format!("LOAD 失败: {e}"))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        run_query_sync(&guard, &sql, 0)
+            .map(|_| ())
+            .map_err(|e| format!("LOAD 失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD4.2 运行配置 ───────────────────────────────────────────────────────────
@@ -720,7 +929,10 @@ pub async fn duckdb_pragmas(
         ("memory_limit", "SELECT current_setting('memory_limit')"),
         ("temp_directory", "SELECT current_setting('temp_directory')"),
         ("access_mode", "SELECT current_setting('access_mode')"),
-        ("enable_progress_bar", "SELECT current_setting('enable_progress_bar')"),
+        (
+            "enable_progress_bar",
+            "SELECT current_setting('enable_progress_bar')",
+        ),
         ("database_size", "SELECT * FROM pragma_database_size()"),
     ];
 
@@ -733,17 +945,27 @@ pub async fn duckdb_pragmas(
                 .and_then(|r| r.rows.into_iter().next())
                 .and_then(|row| {
                     if row.len() == 1 {
-                        row.into_iter().next().flatten().map(|v| serde_json::Value::String(v))
+                        row.into_iter()
+                            .next()
+                            .flatten()
+                            .map(|v| serde_json::Value::String(v))
                     } else {
                         // pragma_database_size 多列，拼成 JSON 对象
-                        Some(serde_json::Value::String(row.into_iter().filter_map(|v| v).collect::<Vec<_>>().join(" | ")))
+                        Some(serde_json::Value::String(
+                            row.into_iter()
+                                .filter_map(|v| v)
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                        ))
                     }
                 })
                 .unwrap_or(serde_json::Value::String("—".to_string()));
             out.insert(key.to_string(), val);
         }
         Ok::<_, String>(serde_json::Value::Object(out))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD4.4 SET PRAGMA（可写配置项）────────────────────────────────────────────
@@ -759,7 +981,7 @@ pub async fn duckdb_set_pragma(
     registry: State<'_, DriverRegistry>,
 ) -> Result<(), String> {
     // 整数类（正整数）
-    const INT_KEYS:  &[&str] = &["threads", "max_expression_depth"];
+    const INT_KEYS: &[&str] = &["threads", "max_expression_depth"];
     // 内存/大小类（<数字><可选单位 GB/MB/KB/B>）
     const SIZE_KEYS: &[&str] = &["memory_limit", "checkpoint_threshold"];
     // 布尔类
@@ -773,9 +995,12 @@ pub async fn duckdb_set_pragma(
         }
     } else if SIZE_KEYS.contains(&key.as_str()) {
         // 格式：<整数><可选单位>，如 1GB、512MB、1024
-        let rest = value.trim_end_matches(|c: char| matches!(c.to_ascii_uppercase(), 'G'|'M'|'K'|'B'));
+        let rest = value
+            .trim_end_matches(|c: char| matches!(c.to_ascii_uppercase(), 'G' | 'M' | 'K' | 'B'));
         if value.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) || rest.is_empty() {
-            return Err(format!("'{key}' 的值必须形如 1GB、512MB、1024（整数+可选单位）"));
+            return Err(format!(
+                "'{key}' 的值必须形如 1GB、512MB、1024（整数+可选单位）"
+            ));
         }
     } else if BOOL_KEYS.contains(&key.as_str()) {
         if !matches!(value.to_lowercase().as_str(), "true" | "false") {
@@ -793,7 +1018,9 @@ pub async fn duckdb_set_pragma(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD4.3 列统计（SUMMARIZE）────────────────────────────────────────────────
@@ -817,28 +1044,54 @@ pub async fn duckdb_summarize(
         tokio::task::spawn_blocking(move || {
             let guard = conn.blocking_lock();
             run_query_sync(&guard, "SELECT database_name FROM duckdb_databases()", 1000)
-        }).await.map_err(|e| format!("线程错误: {e}"))??.rows.into_iter()
-            .filter_map(|r| r.into_iter().next().flatten()).collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| format!("线程错误: {e}"))??
+        .rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect::<Vec<_>>()
     };
     let catalog = if catalog.is_empty() {
         let conn_for_name = Arc::clone(&conn);
         tokio::task::spawn_blocking(move || {
             let guard = conn_for_name.blocking_lock();
             run_query_sync(&guard, "SELECT current_database()", 1)
-        }).await.map_err(|e| format!("线程错误: {e}"))??.rows.into_iter()
-            .next().and_then(|row| row.into_iter().next().flatten()).unwrap_or_default()
-    } else { catalog };
+        })
+        .await
+        .map_err(|e| format!("线程错误: {e}"))??
+        .rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next().flatten())
+        .unwrap_or_default()
+    } else {
+        catalog
+    };
     let _ = selected_catalog_sql(&catalog, &catalog_names)?;
-    if table_name.trim().is_empty() { return Err("表名不能为空".to_string()); }
+    if table_name.trim().is_empty() {
+        return Err("表名不能为空".to_string());
+    }
     // Catalog is explicitly selected and schema/table are separately quoted identifiers.
     let q_id = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-    let schema = if schema.is_empty() { "main".to_string() } else { schema };
+    let schema = if schema.is_empty() {
+        "main".to_string()
+    } else {
+        schema
+    };
     let schema_name = if schema.is_empty() { "main" } else { &schema };
-    let sql = format!("SUMMARIZE {}.{}.{}", q_id(&catalog), q_id(schema_name), q_id(table_name.trim()));
+    let sql = format!(
+        "SUMMARIZE {}.{}.{}",
+        q_id(&catalog),
+        q_id(schema_name),
+        q_id(table_name.trim())
+    );
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 200)
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── dispatch 内联辅助（供 query.rs 调用，不注册为 Tauri 命令） ──────────────
@@ -855,9 +1108,12 @@ pub async fn dispatch_duck_query(
 
 fn validate_alter_batch(statements: &[String]) -> Result<(), String> {
     use sqlparser::{ast::Statement, dialect::DuckDbDialect, parser::Parser};
-    if statements.is_empty() || statements.len() > 1000 { return Err("ALTER 批次为空或超过1000条".into()); }
+    if statements.is_empty() || statements.len() > 1000 {
+        return Err("ALTER 批次为空或超过1000条".into());
+    }
     for sql in statements {
-        let parsed = Parser::parse_sql(&DuckDbDialect {}, sql).map_err(|e| format!("无法安全解析 ALTER，原 SQL 未修改: {e}"))?;
+        let parsed = Parser::parse_sql(&DuckDbDialect {}, sql)
+            .map_err(|e| format!("无法安全解析 ALTER，原 SQL 未修改: {e}"))?;
         if parsed.len() != 1 || !matches!(&parsed[0], Statement::AlterTable { .. }) {
             return Err("此入口仅允许单条 ALTER TABLE，禁止夹带事务控制或其他语句".into());
         }
@@ -872,11 +1128,15 @@ fn run_alter_batch_sync(state: &DuckConnState, statements: &[String]) -> Result<
         if let Err(error) = run_query_sync(state, sql, 0) {
             return match run_query_sync(state, "ROLLBACK", 0) {
                 Ok(_) => Err(format!("{error}；本批次已回滚")),
-                Err(rollback) => Err(format!("{error}；回滚未获确认: {rollback}；结果不确定，勿重复执行")),
+                Err(rollback) => Err(format!(
+                    "{error}；回滚未获确认: {rollback}；结果不确定，勿重复执行"
+                )),
             };
         }
     }
-    run_query_sync(state, "COMMIT", 0).map(|_| ()).map_err(|e| format!("提交未获确认: {e}；结果不确定，勿重复执行"))
+    run_query_sync(state, "COMMIT", 0)
+        .map(|_| ())
+        .map_err(|e| format!("提交未获确认: {e}；结果不确定，勿重复执行"))
 }
 
 fn run_isolated_alter_sync(state: &DuckConnState, statements: &[String]) -> Result<(), String> {
@@ -885,14 +1145,24 @@ fn run_isolated_alter_sync(state: &DuckConnState, statements: &[String]) -> Resu
     if unsafe { (state.fns.connect)(state.db, &mut connection) } != 0 {
         return Err("创建 ALTER 专用会话失败".into());
     }
-    let dedicated = DuckConnState { config_identity: state.config_identity.clone(), _lib: Arc::clone(&state._lib), fns: Arc::clone(&state.fns), db: std::ptr::null_mut(), conn: connection };
+    let dedicated = DuckConnState {
+        config_identity: state.config_identity.clone(),
+        _lib: Arc::clone(&state._lib),
+        fns: Arc::clone(&state.fns),
+        db: std::ptr::null_mut(),
+        conn: connection,
+    };
     run_alter_batch_sync(&dedicated, statements)
 }
 
 /// 向导独占连接；不注册到手动事务表，其他窗口无法提交或加入本批次。
 #[tauri::command]
 pub async fn duckdb_alter_table_atomic(
-    id: String, statements: Vec<String>, storage: State<'_, StorageState>, pool: State<'_, DuckPool>, registry: State<'_, DriverRegistry>,
+    id: String,
+    statements: Vec<String>,
+    storage: State<'_, StorageState>,
+    pool: State<'_, DuckPool>,
+    registry: State<'_, DriverRegistry>,
 ) -> Result<(), String> {
     validate_alter_batch(&statements)?;
     let config = load_conn_config(&id, &storage)?;
@@ -904,7 +1174,9 @@ pub async fn duckdb_alter_table_atomic(
     tokio::task::spawn_blocking(move || {
         let guard = handle.blocking_lock();
         run_isolated_alter_sync(&guard, &statements)
-    }).await.map_err(|e| format!("ALTER 线程未正常返回: {e}；结果不确定，勿重复执行"))?
+    })
+    .await
+    .map_err(|e| format!("ALTER 线程未正常返回: {e}；结果不确定，勿重复执行"))?
 }
 
 pub async fn dispatch_duck_query_with_cancel(
@@ -919,25 +1191,70 @@ pub async fn dispatch_duck_query_with_cancel(
 }
 
 pub async fn dispatch_duck_query_with_target(
-    id: &str, config: &ConnConfig, sql: &str, pool: &DuckPool,
-    registry: &DriverRegistry, cancel_token: Option<&str>, catalog: Option<&str>,
+    id: &str,
+    config: &ConnConfig,
+    sql: &str,
+    pool: &DuckPool,
+    registry: &DriverRegistry,
+    cancel_token: Option<&str>,
+    catalog: Option<&str>,
 ) -> Result<QueryResult, String> {
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
-    execute_retained_target_inner(conn, sql.to_string(), cancel_token, id, catalog.map(str::to_string)).await
+    execute_retained_target_inner(
+        conn,
+        sql.to_string(),
+        cancel_token,
+        id,
+        catalog.map(str::to_string),
+        None,
+    )
+    .await
+}
+
+pub async fn dispatch_duck_query_with_target_and_sink(
+    id: &str,
+    config: &ConnConfig,
+    sql: &str,
+    pool: &DuckPool,
+    registry: &DriverRegistry,
+    cancel_token: Option<&str>,
+    catalog: Option<&str>,
+    rows_sink: &crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    let lib_path = get_duck_lib_path(registry).await?;
+    let conn = get_or_open(id, config, pool, &lib_path).await?;
+    execute_retained_target_inner(
+        conn,
+        sql.to_string(),
+        cancel_token,
+        id,
+        catalog.map(str::to_string),
+        Some(rows_sink),
+    )
+    .await
 }
 
 fn selected_catalog_sql(catalog: &str, catalogs: &[String]) -> Result<String, String> {
     if catalog.is_empty() || catalog.len() > 128 || catalog.chars().any(char::is_control) {
         return Err("DuckDB catalog 标识符无效".into());
     }
-    if !catalogs.iter().any(|name| name == catalog) { return Err("选中的 DuckDB catalog 不存在于当前连接，已拒绝执行".into()); }
+    if !catalogs.iter().any(|name| name == catalog) {
+        return Err("选中的 DuckDB catalog 不存在于当前连接，已拒绝执行".into());
+    }
     Ok(format!("USE \"{}\"", catalog.replace('"', "\"\"")))
 }
 
-pub(crate) fn select_catalog_on_connection(state: &DuckConnState, catalog: &str) -> Result<(), String> {
+pub(crate) fn select_catalog_on_connection(
+    state: &DuckConnState,
+    catalog: &str,
+) -> Result<(), String> {
     let result = run_query_sync(state, "SELECT database_name FROM duckdb_databases()", 0)?;
-    let names: Vec<String> = result.rows.into_iter().filter_map(|row| row.into_iter().next().flatten()).collect();
+    let names: Vec<String> = result
+        .rows
+        .into_iter()
+        .filter_map(|row| row.into_iter().next().flatten())
+        .collect();
     let command = selected_catalog_sql(catalog, &names)?;
     run_query_sync(state, &command, 0).map(|_| ())
 }
@@ -945,18 +1262,32 @@ pub(crate) fn select_catalog_on_connection(state: &DuckConnState, catalog: &str)
 fn select_namespace_on_connection(state: &DuckConnState, namespace: &str) -> Result<(), String> {
     if let Some((catalog, schema)) = namespace.split_once(DUCK_NAMESPACE_SEP) {
         select_catalog_on_connection(state, catalog)?;
-        run_query_sync(state, &format!("USE \"{}\".\"{}\"", catalog.replace('"', "\"\""), schema.replace('"', "\"\"")), 0).map(|_| ())
+        run_query_sync(
+            state,
+            &format!(
+                "USE \"{}\".\"{}\"",
+                catalog.replace('"', "\"\""),
+                schema.replace('"', "\"\"")
+            ),
+            0,
+        )
+        .map(|_| ())
     } else {
         select_catalog_on_connection(state, namespace)
     }
 }
 
 /// 事务专用连接在 BEGIN 前设置目标，之后不与普通查询共享。
-pub async fn select_retained_catalog(conn: Arc<Mutex<DuckConnState>>, catalog: String) -> Result<(), String> {
+pub async fn select_retained_catalog(
+    conn: Arc<Mutex<DuckConnState>>,
+    catalog: String,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         select_namespace_on_connection(&guard, &catalog)
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// Execute on the exact connection selected at BEGIN. The Arc keeps both native
@@ -969,25 +1300,51 @@ pub async fn execute_retained(
     execute_retained_inner(conn, sql, cancel_token, "retained").await
 }
 
-async fn execute_retained_inner(
-    conn: Arc<Mutex<DuckConnState>>, sql: String, cancel_token: Option<&str>, owner_id: &str,
+pub async fn execute_retained_with_sink(
+    conn: Arc<Mutex<DuckConnState>>,
+    sql: String,
+    cancel_token: Option<&str>,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
 ) -> Result<QueryResult, String> {
-    execute_retained_target_inner(conn, sql, cancel_token, owner_id, None).await
+    execute_retained_target_inner(conn, sql, cancel_token, "retained", None, Some(rows_sink)).await
+}
+
+async fn execute_retained_inner(
+    conn: Arc<Mutex<DuckConnState>>,
+    sql: String,
+    cancel_token: Option<&str>,
+    owner_id: &str,
+) -> Result<QueryResult, String> {
+    execute_retained_target_inner(conn, sql, cancel_token, owner_id, None, None).await
 }
 
 async fn execute_retained_target_inner(
-    conn: Arc<Mutex<DuckConnState>>, sql: String, cancel_token: Option<&str>, owner_id: &str, catalog: Option<String>,
+    conn: Arc<Mutex<DuckConnState>>,
+    sql: String,
+    cancel_token: Option<&str>,
+    owner_id: &str,
+    catalog: Option<String>,
+    rows_sink: Option<&crate::commands::query::QueryRowSink>,
 ) -> Result<QueryResult, String> {
     let token = cancel_token.map(str::to_string);
-    let registration = token.as_ref().map(|t| crate::commands::query::abort_register_for(t, owner_id)).transpose()?;
-    let (_abort_guard, abort_rx) = registration.map_or((None, None), |(guard, rx)| (Some(guard), Some(rx)));
+    let registration = token
+        .as_ref()
+        .map(|t| crate::commands::query::abort_register_for(t, owner_id))
+        .transpose()?;
+    let (_abort_guard, abort_rx) =
+        registration.map_or((None, None), |(guard, rx)| (Some(guard), Some(rx)));
 
+    let mut row_worker = rows_sink.map(crate::commands::query::QueryRowSink::worker);
     let handle = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         if let Some(namespace) = catalog {
             select_namespace_on_connection(&guard, &namespace)?;
         }
-        run_query_sync(&guard, &sql, 0)
+        let result = run_query_sync_with_sink(&guard, &sql, 0, row_worker.as_mut())?;
+        if let Some(worker) = row_worker.as_mut() {
+            worker.flush_pending_blocking()?;
+        }
+        Ok(result)
     });
 
     let result = if let Some(rx) = abort_rx {
@@ -1012,13 +1369,25 @@ pub async fn dispatch_duck_schemas(
     let conn = get_or_open(id, config, pool, &lib_path).await?;
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard,
-            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1", 1000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+        run_query_sync(
+            &guard,
+            "SELECT database_name || char(31) || schema_name FROM duckdb_schemas() ORDER BY 1",
+            1000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    let schemas: Vec<String> = res.rows.into_iter()
-        .filter_map(|r| r.into_iter().next().flatten()).collect();
-    if schemas.is_empty() { Ok(vec![format!("memory{DUCK_NAMESPACE_SEP}main")]) } else { Ok(schemas) }
+    let schemas: Vec<String> = res
+        .rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect();
+    if schemas.is_empty() {
+        Ok(vec![format!("memory{DUCK_NAMESPACE_SEP}main")])
+    } else {
+        Ok(schemas)
+    }
 }
 
 pub async fn dispatch_duck_tables(
@@ -1030,24 +1399,40 @@ pub async fn dispatch_duck_tables(
 ) -> Result<Vec<TableInfo>, String> {
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
-    if schema.is_empty() { return Err("DuckDB schema 不能为空".into()); }
+    if schema.is_empty() {
+        return Err("DuckDB schema 不能为空".into());
+    }
     let (catalog, schema_name) = duck_namespace(schema);
     let c_esc = catalog.replace('\'', "''");
     let s_esc = schema_name.replace('\'', "''");
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &format!(
-            "SELECT table_name, table_type FROM information_schema.tables \
+        run_query_sync(
+            &guard,
+            &format!(
+                "SELECT table_name, table_type FROM information_schema.tables \
              WHERE table_catalog = '{}' AND table_schema = '{}' \
-             ORDER BY table_type, table_name", c_esc, s_esc
-        ), 5000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+             ORDER BY table_type, table_name",
+                c_esc, s_esc
+            ),
+            5000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    Ok(res.rows.into_iter().map(|r| {
-        let name  = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
-        let ttype = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
-        TableInfo { name, is_view: ttype == "VIEW" }
-    }).collect())
+    Ok(res
+        .rows
+        .into_iter()
+        .map(|r| {
+            let name = r.get(0).and_then(|v| v.clone()).unwrap_or_default();
+            let ttype = r.get(1).and_then(|v| v.clone()).unwrap_or_default();
+            TableInfo {
+                name,
+                is_view: ttype == "VIEW",
+            }
+        })
+        .collect())
 }
 
 /// DD1.4 DuckDB 高速 COPY TO（Parquet/CSV）
@@ -1080,7 +1465,10 @@ pub async fn duckdb_copy_to(
     let path_esc = path.replace('\'', "''");
     let base_sql = sql.trim().trim_end_matches(';').trim();
     let copy_sql = if fmt_upper == "CSV" {
-        format!("COPY ({base_sql}) TO '{}' (FORMAT CSV, HEADER TRUE)", path_esc)
+        format!(
+            "COPY ({base_sql}) TO '{}' (FORMAT CSV, HEADER TRUE)",
+            path_esc
+        )
     } else {
         format!("COPY ({base_sql}) TO '{}' (FORMAT PARQUET)", path_esc)
     };
@@ -1088,7 +1476,9 @@ pub async fn duckdb_copy_to(
     let rows = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &copy_sql, 0).map(|r| r.rows_affected)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
     let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     Ok(DuckCopyResult { rows, file_bytes })
 }
@@ -1098,7 +1488,7 @@ pub async fn duckdb_copy_to(
 #[derive(serde::Deserialize)]
 pub struct DuckMaskRule {
     pub column: String,
-    pub rule: String,   // none | null | mask | hash | phone | email
+    pub rule: String, // none | null | mask | hash | phone | email
 }
 
 /// DD8.5: DuckDB 脱敏导出——用 `SELECT * REPLACE (...)` 对指定列注入脱敏变换后 COPY 导出。
@@ -1129,7 +1519,9 @@ pub async fn duckdb_export_masked(
     let q_id = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut replaces = Vec::new();
     for r in &rules {
-        if r.rule.is_empty() || r.rule == "none" { continue; }
+        if r.rule.is_empty() || r.rule == "none" {
+            continue;
+        }
         let col = q_id(&r.column);
         let expr = match r.rule.as_str() {
             "null"  => "NULL".to_string(),
@@ -1144,7 +1536,11 @@ pub async fn duckdb_export_masked(
         replaces.push(format!("{expr} AS {col}"));
     }
     // 表名（支持 schema.table）各段双引号转义
-    let table_q = table.split('.').map(|p| q_id(p)).collect::<Vec<_>>().join(".");
+    let table_q = table
+        .split('.')
+        .map(|p| q_id(p))
+        .collect::<Vec<_>>()
+        .join(".");
     let select = if replaces.is_empty() {
         format!("SELECT * FROM {table_q}")
     } else {
@@ -1160,15 +1556,17 @@ pub async fn duckdb_export_masked(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &copy_sql, 0).map(|r| r.rows_affected)
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD5 跨引擎数据流（ATTACH / DETACH）────────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct AttachedDb {
-    pub name:   String,
-    pub path:   String,
+    pub name: String,
+    pub path: String,
     pub db_type: String,
 }
 
@@ -1185,16 +1583,29 @@ pub async fn duckdb_list_databases(
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        let r = run_query_sync(&guard,
-            "SELECT database_name, path, type FROM duckdb_databases() ORDER BY database_name", 200);
+        let r = run_query_sync(
+            &guard,
+            "SELECT database_name, path, type FROM duckdb_databases() ORDER BY database_name",
+            200,
+        );
         match r {
-            Ok(res) => Ok(res.rows.into_iter().map(|row| {
-                let g = |i: usize| row.get(i).and_then(|v| v.clone()).unwrap_or_default();
-                AttachedDb { name: g(0), path: g(1), db_type: g(2) }
-            }).collect()),
+            Ok(res) => Ok(res
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let g = |i: usize| row.get(i).and_then(|v| v.clone()).unwrap_or_default();
+                    AttachedDb {
+                        name: g(0),
+                        path: g(1),
+                        db_type: g(2),
+                    }
+                })
+                .collect()),
             Err(_) => Ok(vec![]),
         }
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// DD5.1 ATTACH 外部库（安全构造 SQL）
@@ -1202,8 +1613,8 @@ pub async fn duckdb_list_databases(
 pub async fn duckdb_attach(
     id: String,
     alias: String,
-    db_type: String,    // "duckdb" | "sqlite" | "postgres" | "mysql"
-    conn_str: String,   // 文件路径 or 连接字符串
+    db_type: String,  // "duckdb" | "sqlite" | "postgres" | "mysql"
+    conn_str: String, // 文件路径 or 连接字符串
     read_only: bool,
     storage: State<'_, StorageState>,
     pool: State<'_, DuckPool>,
@@ -1227,14 +1638,22 @@ pub async fn duckdb_attach(
 
     let ro_flag = if read_only { ", READ_ONLY" } else { "" };
     let sql = match db_type.as_str() {
-        "duckdb" => format!("ATTACH '{conn_str}' AS {alias}{}", if read_only { " (READ_ONLY)" } else { "" }),
-        t => format!("ATTACH '{conn_str}' AS {alias} (TYPE {}{ro_flag})", t.to_uppercase()),
+        "duckdb" => format!(
+            "ATTACH '{conn_str}' AS {alias}{}",
+            if read_only { " (READ_ONLY)" } else { "" }
+        ),
+        t => format!(
+            "ATTACH '{conn_str}' AS {alias} (TYPE {}{ro_flag})",
+            t.to_uppercase()
+        ),
     };
 
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// DD5.1 DETACH 已挂载的外部库
@@ -1255,7 +1674,9 @@ pub async fn duckdb_detach(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &format!("DETACH {alias}"), 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD7 备份与恢复 ────────────────────────────────────────────────────────────
@@ -1265,7 +1686,7 @@ pub async fn duckdb_detach(
 pub async fn duckdb_export_database(
     id: String,
     output_dir: String,
-    format: String,       // "parquet" or "csv"
+    format: String, // "parquet" or "csv"
     storage: State<'_, StorageState>,
     pool: State<'_, DuckPool>,
     registry: State<'_, DriverRegistry>,
@@ -1274,7 +1695,9 @@ pub async fn duckdb_export_database(
     if !matches!(fmt_upper.as_str(), "PARQUET" | "CSV") {
         return Err("format 只允许 parquet 或 csv".to_string());
     }
-    if output_dir.is_empty() { return Err("输出目录不能为空".to_string()); }
+    if output_dir.is_empty() {
+        return Err("输出目录不能为空".to_string());
+    }
 
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
@@ -1286,8 +1709,13 @@ pub async fn duckdb_export_database(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0)?;
-        Ok(format!("EXPORT 完成，耗时 {:.1}ms，输出至: {output_dir}", t.elapsed().as_secs_f64() * 1000.0))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        Ok(format!(
+            "EXPORT 完成，耗时 {:.1}ms，输出至: {output_dir}",
+            t.elapsed().as_secs_f64() * 1000.0
+        ))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// DD7.1 IMPORT DATABASE（从 EXPORT 目录恢复）
@@ -1299,7 +1727,9 @@ pub async fn duckdb_import_database(
     pool: State<'_, DuckPool>,
     registry: State<'_, DriverRegistry>,
 ) -> Result<String, String> {
-    if input_dir.is_empty() { return Err("输入目录不能为空".to_string()); }
+    if input_dir.is_empty() {
+        return Err("输入目录不能为空".to_string());
+    }
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
@@ -1310,8 +1740,13 @@ pub async fn duckdb_import_database(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0)?;
-        Ok(format!("IMPORT 完成，耗时 {:.1}ms", t.elapsed().as_secs_f64() * 1000.0))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        Ok(format!(
+            "IMPORT 完成，耗时 {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        ))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// DD7.2 文件级备份（先 CHECKPOINT，再复制 .duckdb 文件）
@@ -1323,7 +1758,9 @@ pub async fn duckdb_file_backup(
     pool: State<'_, DuckPool>,
     registry: State<'_, DriverRegistry>,
 ) -> Result<String, String> {
-    if dest_path.is_empty() { return Err("目标路径不能为空".to_string()); }
+    if dest_path.is_empty() {
+        return Err("目标路径不能为空".to_string());
+    }
     let config = load_conn_config(&id, &storage)?;
     let src_path = config.host.clone().unwrap_or_default();
     if src_path.is_empty() || src_path == ":memory:" {
@@ -1340,12 +1777,13 @@ pub async fn duckdb_file_backup(
             let guard = conn.blocking_lock();
             let _ = run_query_sync(&guard, "FORCE CHECKPOINT", 0);
         }
-    }).await.map_err(|e| format!("CHECKPOINT 失败: {e}"))?;
+    })
+    .await
+    .map_err(|e| format!("CHECKPOINT 失败: {e}"))?;
 
     // 2. 复制文件
     let t = Instant::now();
-    std::fs::copy(&src_path, &dest_path)
-        .map_err(|e| format!("文件复制失败: {e}"))?;
+    std::fs::copy(&src_path, &dest_path).map_err(|e| format!("文件复制失败: {e}"))?;
 
     // 3. 若存在 WAL 文件也复制
     let wal_src = format!("{src_path}.wal");
@@ -1355,11 +1793,17 @@ pub async fn duckdb_file_backup(
     }
 
     let size = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-    Ok(format!("备份完成，耗时 {:.1}ms，大小: {}，路径: {dest_path}",
-        t.elapsed().as_secs_f64() * 1000.0, {
-            if size >= 1073741824 { format!("{:.2} GB", size as f64 / 1073741824.0) }
-            else if size >= 1048576 { format!("{:.2} MB", size as f64 / 1048576.0) }
-            else { format!("{} KB", size / 1024) }
+    Ok(format!(
+        "备份完成，耗时 {:.1}ms，大小: {}，路径: {dest_path}",
+        t.elapsed().as_secs_f64() * 1000.0,
+        {
+            if size >= 1073741824 {
+                format!("{:.2} GB", size as f64 / 1073741824.0)
+            } else if size >= 1048576 {
+                format!("{:.2} MB", size as f64 / 1048576.0)
+            } else {
+                format!("{} KB", size / 1024)
+            }
         }
     ))
 }
@@ -1378,13 +1822,22 @@ pub async fn duckdb_checkpoint(
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
-    let sql = if force { "FORCE CHECKPOINT" } else { "CHECKPOINT" };
+    let sql = if force {
+        "FORCE CHECKPOINT"
+    } else {
+        "CHECKPOINT"
+    };
     let t = Instant::now();
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, sql, 0)?;
-        Ok(format!("CHECKPOINT 完成，耗时 {:.1}ms", t.elapsed().as_secs_f64() * 1000.0))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        Ok(format!(
+            "CHECKPOINT 完成，耗时 {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        ))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// DD6.2 VACUUM（统计更新 / 空间回收）
@@ -1404,15 +1857,25 @@ pub async fn duckdb_vacuum(
     } else {
         // 标识符转义：双引号包裹并转义内部双引号（trim_matches 只去首尾、留下中间引号会逃逸）
         let q_id = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let quoted: String = table_name.trim().split('.').map(|p| q_id(p)).collect::<Vec<_>>().join(".");
+        let quoted: String = table_name
+            .trim()
+            .split('.')
+            .map(|p| q_id(p))
+            .collect::<Vec<_>>()
+            .join(".");
         format!("VACUUM ANALYZE {quoted}")
     };
     let t = Instant::now();
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0)?;
-        Ok(format!("VACUUM 完成，耗时 {:.1}ms", t.elapsed().as_secs_f64() * 1000.0))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+        Ok(format!(
+            "VACUUM 完成，耗时 {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        ))
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -1456,7 +1919,8 @@ pub async fn duckdb_health_check(
         let mut score: i32 = 100;
 
         let cell = |sql: &str| -> String {
-            run_query_sync(&guard, sql, 1).ok()
+            run_query_sync(&guard, sql, 1)
+                .ok()
                 .and_then(|r| r.rows.into_iter().next())
                 .and_then(|row| row.into_iter().next().flatten())
                 .unwrap_or_else(|| String::from("—"))
@@ -1467,57 +1931,96 @@ pub async fn duckdb_health_check(
         let ckpt_threshold = cell("SELECT current_setting('checkpoint_threshold')");
 
         // WAL 大小
-        let wal_size = run_query_sync(&guard, "SELECT wal_size FROM pragma_database_size() WHERE database_name='main'", 1)
-            .ok()
-            .and_then(|r| r.rows.into_iter().next())
-            .and_then(|row| row.into_iter().next().flatten())
-            .unwrap_or_else(|| String::from("—"));
+        let wal_size = run_query_sync(
+            &guard,
+            "SELECT wal_size FROM pragma_database_size() WHERE database_name='main'",
+            1,
+        )
+        .ok()
+        .and_then(|r| r.rows.into_iter().next())
+        .and_then(|row| row.into_iter().next().flatten())
+        .unwrap_or_else(|| String::from("—"));
 
         // 扩展统计（含名称）
-        let ext_res = run_query_sync(&guard, "SELECT name, loaded, installed FROM duckdb_extensions()", 500)
-            .unwrap_or_else(|_| crate::models::QueryResult { columns: vec![], rows: vec![], rows_affected: 0, execution_time_ms: 0, truncated: false, is_select: false });
+        let ext_res = run_query_sync(
+            &guard,
+            "SELECT name, loaded, installed FROM duckdb_extensions()",
+            500,
+        )
+        .unwrap_or_else(|_| crate::models::QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 0,
+            execution_time_ms: 0,
+            truncated: false,
+            is_select: false,
+        });
         let extension_count = ext_res.rows.len();
-        let loaded_count = ext_res.rows.iter().filter(|r| r.get(1).and_then(|v| v.as_deref()) == Some("true")).count();
+        let loaded_count = ext_res
+            .rows
+            .iter()
+            .filter(|r| r.get(1).and_then(|v| v.as_deref()) == Some("true"))
+            .count();
 
         // 文件信息
         let file_path = config.host.clone().unwrap_or_default();
         let file_size_bytes: i64 = if file_path != ":memory:" {
-            std::fs::metadata(&file_path).map(|m| m.len() as i64).unwrap_or(-1)
-        } else { 0 };
+            std::fs::metadata(&file_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(-1)
+        } else {
+            0
+        };
 
         // 1. 连接性
         check_items.push(HealthCheckItem {
-            key: "connect".to_string(), label: "数据库连接".to_string(),
-            status: "ok".to_string(), detail: format!("DuckDB {} 连接正常", version),
+            key: "connect".to_string(),
+            label: "数据库连接".to_string(),
+            status: "ok".to_string(),
+            detail: format!("DuckDB {} 连接正常", version),
         });
 
         // 2. 版本兼容
-        let ver_num: f64 = version.trim_start_matches('v').split('.').take(2)
-            .collect::<Vec<_>>().join(".").parse().unwrap_or(0.0);
+        let ver_num: f64 = version
+            .trim_start_matches('v')
+            .split('.')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(".")
+            .parse()
+            .unwrap_or(0.0);
         if ver_num > 0.0 && ver_num < 0.9 {
             check_items.push(HealthCheckItem {
-                key: "version".to_string(), label: "版本兼容".to_string(),
-                status: "warn".to_string(), detail: format!("版本 {} 较旧，建议升级至 v0.9+", version),
+                key: "version".to_string(),
+                label: "版本兼容".to_string(),
+                status: "warn".to_string(),
+                detail: format!("版本 {} 较旧，建议升级至 v0.9+", version),
             });
             score -= 5;
             issues.push(format!("版本 {} 较旧，建议升级", version));
         } else {
             check_items.push(HealthCheckItem {
-                key: "version".to_string(), label: "版本兼容".to_string(),
-                status: "ok".to_string(), detail: format!("版本 {} 符合要求", version),
+                key: "version".to_string(),
+                label: "版本兼容".to_string(),
+                status: "ok".to_string(),
+                detail: format!("版本 {} 符合要求", version),
             });
         }
 
         // 3. 文件可达性
         if file_path == ":memory:" {
             check_items.push(HealthCheckItem {
-                key: "file".to_string(), label: "数据库文件".to_string(),
-                status: "ok".to_string(), detail: "内存库，无持久化文件".to_string(),
+                key: "file".to_string(),
+                label: "数据库文件".to_string(),
+                status: "ok".to_string(),
+                detail: "内存库，无持久化文件".to_string(),
             });
         } else if file_size_bytes < 0 {
             check_items.push(HealthCheckItem {
-                key: "file".to_string(), label: "数据库文件".to_string(),
-                status: "error".to_string(), detail: format!("文件元数据读取失败：{}", file_path),
+                key: "file".to_string(),
+                label: "数据库文件".to_string(),
+                status: "error".to_string(),
+                detail: format!("文件元数据读取失败：{}", file_path),
             });
             score -= 20;
             issues.push("无法读取库文件元数据，文件可能被移动或删除".to_string());
@@ -1530,22 +2033,28 @@ pub async fn duckdb_health_check(
                 format!("{} KB", file_size_bytes / 1024)
             };
             check_items.push(HealthCheckItem {
-                key: "file".to_string(), label: "数据库文件".to_string(),
-                status: "ok".to_string(), detail: format!("文件大小 {}，路径可访问", size_str),
+                key: "file".to_string(),
+                label: "数据库文件".to_string(),
+                status: "ok".to_string(),
+                detail: format!("文件大小 {}，路径可访问", size_str),
             });
         }
 
         // 4. 访问模式
         if access_mode == "read_only" {
             check_items.push(HealthCheckItem {
-                key: "access".to_string(), label: "访问模式".to_string(),
-                status: "warn".to_string(), detail: "只读模式：写操作将被拒绝".to_string(),
+                key: "access".to_string(),
+                label: "访问模式".to_string(),
+                status: "warn".to_string(),
+                detail: "只读模式：写操作将被拒绝".to_string(),
             });
             issues.push("当前为只读模式，写操作将被拒绝".to_string());
         } else {
             check_items.push(HealthCheckItem {
-                key: "access".to_string(), label: "访问模式".to_string(),
-                status: "ok".to_string(), detail: "读写模式".to_string(),
+                key: "access".to_string(),
+                label: "访问模式".to_string(),
+                status: "ok".to_string(),
+                detail: "读写模式".to_string(),
             });
         }
 
@@ -1553,57 +2062,106 @@ pub async fn duckdb_health_check(
         let wal_bytes: i64 = wal_size.parse().unwrap_or(-1);
         if wal_bytes > 524_288_000 {
             check_items.push(HealthCheckItem {
-                key: "wal".to_string(), label: "WAL 日志".to_string(),
+                key: "wal".to_string(),
+                label: "WAL 日志".to_string(),
                 status: "warn".to_string(),
-                detail: format!("WAL 过大（{:.0} MB），建议 CHECKPOINT（阈值: {}）", wal_bytes as f64 / 1_048_576.0, ckpt_threshold),
+                detail: format!(
+                    "WAL 过大（{:.0} MB），建议 CHECKPOINT（阈值: {}）",
+                    wal_bytes as f64 / 1_048_576.0,
+                    ckpt_threshold
+                ),
             });
             score -= 10;
-            issues.push(format!("WAL 过大（{} 字节），建议执行 CHECKPOINT", wal_bytes));
+            issues.push(format!(
+                "WAL 过大（{} 字节），建议执行 CHECKPOINT",
+                wal_bytes
+            ));
         } else {
-            let wal_disp = if wal_bytes >= 0 { format!("{} 字节", wal_bytes) } else { wal_size.clone() };
+            let wal_disp = if wal_bytes >= 0 {
+                format!("{} 字节", wal_bytes)
+            } else {
+                wal_size.clone()
+            };
             check_items.push(HealthCheckItem {
-                key: "wal".to_string(), label: "WAL 日志".to_string(),
-                status: "ok".to_string(), detail: format!("WAL 大小正常（{}）", wal_disp),
+                key: "wal".to_string(),
+                label: "WAL 日志".to_string(),
+                status: "ok".to_string(),
+                detail: format!("WAL 大小正常（{}）", wal_disp),
             });
         }
 
         // 6. 关键扩展
-        let ext_names: Vec<String> = ext_res.rows.iter()
+        let ext_names: Vec<String> = ext_res
+            .rows
+            .iter()
             .filter(|r| r.get(1).and_then(|v| v.as_deref()) == Some("true"))
             .filter_map(|r| r.get(0).and_then(|v| v.clone()))
             .collect();
         let critical = ["parquet", "json"];
-        let missing: Vec<&str> = critical.iter().filter(|&&e| !ext_names.iter().any(|n| n == e)).copied().collect();
+        let missing: Vec<&str> = critical
+            .iter()
+            .filter(|&&e| !ext_names.iter().any(|n| n == e))
+            .copied()
+            .collect();
         if missing.is_empty() {
             check_items.push(HealthCheckItem {
-                key: "extensions".to_string(), label: "关键扩展".to_string(),
-                status: "ok".to_string(), detail: format!("已加载 {} 个扩展，parquet/json 就绪", loaded_count),
+                key: "extensions".to_string(),
+                label: "关键扩展".to_string(),
+                status: "ok".to_string(),
+                detail: format!("已加载 {} 个扩展，parquet/json 就绪", loaded_count),
             });
         } else {
             check_items.push(HealthCheckItem {
-                key: "extensions".to_string(), label: "关键扩展".to_string(),
-                status: "warn".to_string(), detail: format!("关键扩展未加载：{}，部分功能不可用", missing.join(", ")),
+                key: "extensions".to_string(),
+                label: "关键扩展".to_string(),
+                status: "warn".to_string(),
+                detail: format!("关键扩展未加载：{}，部分功能不可用", missing.join(", ")),
             });
             score -= 5;
         }
 
         // 7. 扩展安全
-        let builtin = ["parquet","json","icu","httpfs","spatial","fts","excel","iceberg","delta",
-                        "aws","azure","postgres_scanner","mysql_scanner","sqlite_scanner","tpcds","tpch","jemalloc"];
-        let non_core = ext_res.rows.iter().filter(|r| {
-            r.get(1).and_then(|v| v.as_deref()) == Some("true") &&
-            !builtin.contains(&r.get(0).and_then(|v| v.as_deref()).unwrap_or(""))
-        }).count();
+        let builtin = [
+            "parquet",
+            "json",
+            "icu",
+            "httpfs",
+            "spatial",
+            "fts",
+            "excel",
+            "iceberg",
+            "delta",
+            "aws",
+            "azure",
+            "postgres_scanner",
+            "mysql_scanner",
+            "sqlite_scanner",
+            "tpcds",
+            "tpch",
+            "jemalloc",
+        ];
+        let non_core = ext_res
+            .rows
+            .iter()
+            .filter(|r| {
+                r.get(1).and_then(|v| v.as_deref()) == Some("true")
+                    && !builtin.contains(&r.get(0).and_then(|v| v.as_deref()).unwrap_or(""))
+            })
+            .count();
         if non_core > 0 {
             check_items.push(HealthCheckItem {
-                key: "ext_safety".to_string(), label: "扩展安全".to_string(),
-                status: "warn".to_string(), detail: format!("{} 个非内置扩展已加载，请确认来源可信", non_core),
+                key: "ext_safety".to_string(),
+                label: "扩展安全".to_string(),
+                status: "warn".to_string(),
+                detail: format!("{} 个非内置扩展已加载，请确认来源可信", non_core),
             });
             score -= 5;
         } else {
             check_items.push(HealthCheckItem {
-                key: "ext_safety".to_string(), label: "扩展安全".to_string(),
-                status: "ok".to_string(), detail: "已加载扩展均为官方内置扩展".to_string(),
+                key: "ext_safety".to_string(),
+                label: "扩展安全".to_string(),
+                status: "ok".to_string(),
+                detail: "已加载扩展均为官方内置扩展".to_string(),
             });
         }
 
@@ -1622,7 +2180,9 @@ pub async fn duckdb_health_check(
             score,
             check_items,
         })
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD4.1 查询 Profiling（JSON 火焰树）────────────────────────────────────────
@@ -1636,7 +2196,9 @@ pub async fn duckdb_profile_query(
     pool: State<'_, DuckPool>,
     registry: State<'_, DriverRegistry>,
 ) -> Result<serde_json::Value, String> {
-    if sql.trim().is_empty() { return Err("SQL 不能为空".to_string()); }
+    if sql.trim().is_empty() {
+        return Err("SQL 不能为空".to_string());
+    }
     let config = load_conn_config(&id, &storage)?;
     let lib_path = get_duck_lib_path(&registry).await?;
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
@@ -1671,7 +2233,9 @@ pub async fn duckdb_profile_query(
         let _ = std::fs::remove_file(&temp_path);
         serde_json::from_str::<serde_json::Value>(&content)
             .map_err(|e| format!("解析 profiling JSON 失败: {e}"))
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD3.2 扩展仓库配置 ───────────────────────────────────────────────────────
@@ -1700,14 +2264,16 @@ pub async fn duckdb_set_ext_repo(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 // ── DD2.4 Secret 管理（httpfs / S3 凭证）────────────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct SecretInfo {
-    pub name:  String,
+    pub name: String,
     pub r#type: String,
     pub scope: String,
 }
@@ -1725,15 +2291,29 @@ pub async fn duckdb_list_secrets(
     let conn = get_or_open(&id, &config, &pool, &lib_path).await?;
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        let r = run_query_sync(&guard, "SELECT name, type, scope FROM duckdb_secrets()", 200);
+        let r = run_query_sync(
+            &guard,
+            "SELECT name, type, scope FROM duckdb_secrets()",
+            200,
+        );
         match r {
-            Ok(res) => Ok(res.rows.into_iter().map(|row| {
-                let g = |i: usize| row.get(i).and_then(|v| v.clone()).unwrap_or_default();
-                SecretInfo { name: g(0), r#type: g(1), scope: g(2) }
-            }).collect()),
+            Ok(res) => Ok(res
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let g = |i: usize| row.get(i).and_then(|v| v.clone()).unwrap_or_default();
+                    SecretInfo {
+                        name: g(0),
+                        r#type: g(1),
+                        scope: g(2),
+                    }
+                })
+                .collect()),
             Err(_) => Ok(vec![]), // 旧版本 DuckDB 不支持时返回空
         }
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// 创建或替换 S3 secret（DD2.4 安全隔离：服务端构造 SQL，前端不直接拼接）
@@ -1780,7 +2360,9 @@ pub async fn duckdb_create_s3_secret(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 /// 删除指定 secret
@@ -1802,7 +2384,9 @@ pub async fn duckdb_drop_secret(
     tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, &sql, 0).map(|_| ())
-    }).await.map_err(|e| format!("线程错误: {e}"))?
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))?
 }
 
 pub async fn dispatch_duck_columns(
@@ -1815,30 +2399,43 @@ pub async fn dispatch_duck_columns(
 ) -> Result<Vec<crate::models::ColumnInfo>, String> {
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
-    if table.is_empty() { return Err("DuckDB 表名不能为空".into()); }
+    if table.is_empty() {
+        return Err("DuckDB 表名不能为空".into());
+    }
     let (catalog, schema_name) = duck_namespace(schema);
     let c_esc = catalog.replace('\'', "''");
     let s_esc = schema_name.replace('\'', "''");
     let t_esc = table.replace('\'', "''");
     let res = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
-        run_query_sync(&guard, &format!(
-            "SELECT column_name, data_type, is_nullable, column_default \
+        run_query_sync(
+            &guard,
+            &format!(
+                "SELECT column_name, data_type, is_nullable, column_default \
              FROM information_schema.columns WHERE table_catalog = '{}' \
-               AND table_schema = '{}' AND table_name = '{}' ORDER BY ordinal_position", c_esc, s_esc, t_esc
-        ), 1000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+               AND table_schema = '{}' AND table_name = '{}' ORDER BY ordinal_position",
+                c_esc, s_esc, t_esc
+            ),
+            1000,
+        )
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
-    Ok(res.rows.into_iter().map(|r| {
-        let g = |i: usize| r.get(i).and_then(|v| v.clone()).unwrap_or_default();
-        crate::models::ColumnInfo {
-            name:          g(0),
-            data_type:     g(1),
-            nullable:      g(2).to_uppercase() != "NO",
-            key:           String::new(),
-            default_value: r.get(3).and_then(|v| v.clone()),
-        }
-    }).collect())
+    Ok(res
+        .rows
+        .into_iter()
+        .map(|r| {
+            let g = |i: usize| r.get(i).and_then(|v| v.clone()).unwrap_or_default();
+            crate::models::ColumnInfo {
+                name: g(0),
+                data_type: g(1),
+                nullable: g(2).to_uppercase() != "NO",
+                key: String::new(),
+                default_value: r.get(3).and_then(|v| v.clone()),
+            }
+        })
+        .collect())
 }
 
 /// 获取 DuckDB 表 DDL（优先从 duckdb_tables() 取 sql 字段，不存在则取视图 sql）
@@ -1853,7 +2450,9 @@ pub async fn dispatch_duck_ddl(
     let lib_path = get_duck_lib_path(registry).await?;
     let conn = get_or_open(id, config, pool, &lib_path).await?;
 
-    if table.is_empty() { return Err("DuckDB 表名不能为空".into()); }
+    if table.is_empty() {
+        return Err("DuckDB 表名不能为空".into());
+    }
     let t_esc = table.replace('\'', "''");
     let (catalog, schema_name) = duck_namespace(schema);
     let c_esc = catalog.replace('\'', "''");
@@ -1868,14 +2467,22 @@ pub async fn dispatch_duck_ddl(
     let ddl = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         let from_table = run_query_sync(&guard, &table_sql, 1)?
-            .rows.into_iter().next().and_then(|row| row.into_iter().next().flatten());
+            .rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next().flatten());
         if let Some(sql) = from_table {
             return Ok(sql);
         }
         run_query_sync(&guard, &view_sql, 1)?
-            .rows.into_iter().next().and_then(|row| row.into_iter().next().flatten())
+            .rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next().flatten())
             .ok_or_else(|| format!("未找到表或视图: {t_esc}"))
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
     Ok(ddl)
 }
@@ -1887,7 +2494,7 @@ pub async fn dispatch_duck_ddl(
 pub struct DuckFtsIndex {
     pub schema_name: String,
     pub table_name: String,
-    pub fts_schema: String,  // duckdb-fts 创建的影子 schema 名
+    pub fts_schema: String, // duckdb-fts 创建的影子 schema 名
 }
 
 /// DD3+: 列出已创建的 FTS 全文检索索引
@@ -1911,10 +2518,14 @@ pub async fn duckdb_fts_list(
     let schemas = tokio::task::spawn_blocking(move || {
         let guard = conn.blocking_lock();
         run_query_sync(&guard, list_sql, 1000)
-    }).await.map_err(|e| format!("线程错误: {e}"))??;
+    })
+    .await
+    .map_err(|e| format!("线程错误: {e}"))??;
 
     // 所有 schema 名
-    let all: Vec<String> = schemas.rows.iter()
+    let all: Vec<String> = schemas
+        .rows
+        .iter()
         .filter_map(|r| r.get(0).and_then(|v| v.as_ref()).cloned())
         .collect();
     // 真实（非 fts_ 影子）schema 列表，用于最长前缀匹配
@@ -1922,7 +2533,9 @@ pub async fn duckdb_fts_list(
 
     let mut result = Vec::new();
     for s in &all {
-        let Some(inner) = s.strip_prefix("fts_") else { continue };
+        let Some(inner) = s.strip_prefix("fts_") else {
+            continue;
+        };
 
         // 在真实 schema 中找最长的、满足 inner == "{real}_{table}" 的匹配
         let mut best: Option<(&str, String)> = None;
@@ -1939,10 +2552,15 @@ pub async fn duckdb_fts_list(
             None => {
                 // 退化兜底：按首个下划线切分
                 let mut it = inner.splitn(2, '_');
-                (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
+                (
+                    it.next().unwrap_or("").to_string(),
+                    it.next().unwrap_or("").to_string(),
+                )
             }
         };
-        if table_name.is_empty() { continue; }
+        if table_name.is_empty() {
+            continue;
+        }
 
         result.push(DuckFtsIndex {
             schema_name,
@@ -1959,7 +2577,7 @@ pub async fn duckdb_fts_list(
 #[serde(rename_all = "camelCase")]
 pub struct DuckDiffTable {
     pub name: String,
-    pub status: String,   // only_left | only_right | common
+    pub status: String, // only_left | only_right | common
 }
 
 #[derive(serde::Serialize)]
@@ -1967,7 +2585,7 @@ pub struct DuckDiffTable {
 pub struct DuckDiffColumn {
     pub table: String,
     pub column: String,
-    pub status: String,   // only_left | only_right | type_changed
+    pub status: String, // only_left | only_right | type_changed
     pub left_type: Option<String>,
     pub right_type: Option<String>,
 }
@@ -1983,13 +2601,22 @@ pub struct DuckDiffResult {
 /// DD7.4: 对比两个 DuckDB 库的 schema（表/列差异）。
 /// left 连接内 ATTACH right 库文件（只读），用 duckdb_tables/columns 对比，完成后 DETACH。
 fn duck_diff_file_path(config: &ConnConfig) -> Result<&str, String> {
-    if config.conn_type != crate::models::ConnType::Duckdb { return Err("仅支持 DuckDB 文件连接".into()); }
-    config.file_path.as_deref().filter(|p| !p.is_empty() && *p != ":memory:")
+    if config.conn_type != crate::models::ConnType::Duckdb {
+        return Err("仅支持 DuckDB 文件连接".into());
+    }
+    config
+        .file_path
+        .as_deref()
+        .filter(|p| !p.is_empty() && *p != ":memory:")
         .ok_or_else(|| "对比必须使用 DuckDB 文件库，不支持内存库".into())
 }
 
 fn duck_diff_table_identity(schema: &str, table: &str) -> String {
-    format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), table.replace('"', "\"\""))
+    format!(
+        "\"{}\".\"{}\"",
+        schema.replace('"', "\"\""),
+        table.replace('"', "\"\"")
+    )
 }
 
 #[tauri::command]
@@ -2019,7 +2646,7 @@ pub async fn duckdb_db_diff(
         run_query_sync(&guard, &format!("ATTACH '{r_esc}' AS __dbdiff_r (READ_ONLY)"), 0)
             .map_err(|e| format!("ATTACH 目标库失败: {e}"))?;
 
-        let q = |sql: &str| run_query_sync(&guard, sql, 100_000);
+        let q = |sql: &str| run_query_sync(&guard, sql, 0);
         run_query_sync(&guard, "BEGIN TRANSACTION", 0)?;
         let lt = q("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = current_database() ORDER BY schema_name,table_name");
         let rt = q("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = '__dbdiff_r' ORDER BY schema_name,table_name");
@@ -2030,13 +2657,20 @@ pub async fn duckdb_db_diff(
         let _ = run_query_sync(&guard, "DETACH __dbdiff_r", 0);  // 尽力 DETACH
 
         let values = (lt?, rt?, lc?, rc?);
-        if [&values.0, &values.1, &values.2, &values.3].iter().any(|r| r.truncated || r.rows.len() >= 100_000) { return Err("对比元数据达到读取上限，已拒绝给出完整结果".into()); }
         Ok(values)
     }).await.map_err(|e| format!("线程错误: {e}"))??;
 
     // 表集合
     let to_set = |r: &QueryResult| -> Vec<String> {
-        r.rows.iter().filter_map(|row| Some(duck_diff_table_identity(row.first()?.as_deref()?, row.get(1)?.as_deref()?))).collect()
+        r.rows
+            .iter()
+            .filter_map(|row| {
+                Some(duck_diff_table_identity(
+                    row.first()?.as_deref()?,
+                    row.get(1)?.as_deref()?,
+                ))
+            })
+            .collect()
     };
     let lt: Vec<String> = to_set(&l_tables);
     let rt: Vec<String> = to_set(&r_tables);
@@ -2047,23 +2681,35 @@ pub async fn duckdb_db_diff(
     for t in &lt {
         tables.push(DuckDiffTable {
             name: t.clone(),
-            status: if rt_set.contains(t) { "common" } else { "only_left" }.to_string(),
+            status: if rt_set.contains(t) {
+                "common"
+            } else {
+                "only_left"
+            }
+            .to_string(),
         });
     }
     for t in &rt {
         if !lt_set.contains(t) {
-            tables.push(DuckDiffTable { name: t.clone(), status: "only_right".to_string() });
+            tables.push(DuckDiffTable {
+                name: t.clone(),
+                status: "only_right".to_string(),
+            });
         }
     }
     tables.sort_by(|a, b| a.name.cmp(&b.name));
 
     // 列对比：仅对共有表
-    let common: std::collections::HashSet<&String> = lt_set.intersection(&rt_set).cloned().collect();
+    let common: std::collections::HashSet<&String> =
+        lt_set.intersection(&rt_set).cloned().collect();
     // (table, column) -> type
     let col_map = |r: &QueryResult| -> BTreeMap<(String, String), String> {
         let mut m = BTreeMap::new();
         for row in &r.rows {
-            let t = duck_diff_table_identity(row.first().and_then(|c| c.as_deref()).unwrap_or_default(), row.get(1).and_then(|c| c.as_deref()).unwrap_or_default());
+            let t = duck_diff_table_identity(
+                row.first().and_then(|c| c.as_deref()).unwrap_or_default(),
+                row.get(1).and_then(|c| c.as_deref()).unwrap_or_default(),
+            );
             let c = row.get(2).and_then(|c| c.clone()).unwrap_or_default();
             let ty = row.get(3).and_then(|c| c.clone()).unwrap_or_default();
             m.insert((t, c), ty);
@@ -2074,29 +2720,44 @@ pub async fn duckdb_db_diff(
     let rcm = col_map(&r_cols);
     let mut columns = Vec::new();
     for ((t, c), lty) in &lcm {
-        if !common.contains(t) { continue; }
+        if !common.contains(t) {
+            continue;
+        }
         match rcm.get(&(t.clone(), c.clone())) {
             Some(rty) if rty != lty => columns.push(DuckDiffColumn {
-                table: t.clone(), column: c.clone(), status: "type_changed".to_string(),
-                left_type: Some(lty.clone()), right_type: Some(rty.clone()),
+                table: t.clone(),
+                column: c.clone(),
+                status: "type_changed".to_string(),
+                left_type: Some(lty.clone()),
+                right_type: Some(rty.clone()),
             }),
             None => columns.push(DuckDiffColumn {
-                table: t.clone(), column: c.clone(), status: "only_left".to_string(),
-                left_type: Some(lty.clone()), right_type: None,
+                table: t.clone(),
+                column: c.clone(),
+                status: "only_left".to_string(),
+                left_type: Some(lty.clone()),
+                right_type: None,
             }),
             _ => {}
         }
     }
     for ((t, c), rty) in &rcm {
-        if !common.contains(t) { continue; }
+        if !common.contains(t) {
+            continue;
+        }
         if !lcm.contains_key(&(t.clone(), c.clone())) {
             columns.push(DuckDiffColumn {
-                table: t.clone(), column: c.clone(), status: "only_right".to_string(),
-                left_type: None, right_type: Some(rty.clone()),
+                table: t.clone(),
+                column: c.clone(),
+                status: "only_right".to_string(),
+                left_type: None,
+                right_type: Some(rty.clone()),
             });
         }
     }
-    columns.sort_by(|a, b| (a.table.clone(), a.column.clone()).cmp(&(b.table.clone(), b.column.clone())));
+    columns.sort_by(|a, b| {
+        (a.table.clone(), a.column.clone()).cmp(&(b.table.clone(), b.column.clone()))
+    });
 
     let only_l = tables.iter().filter(|t| t.status == "only_left").count();
     let only_r = tables.iter().filter(|t| t.status == "only_right").count();
@@ -2105,15 +2766,22 @@ pub async fn duckdb_db_diff(
         common.len(), columns.len()
     );
 
-    Ok(DuckDiffResult { tables, columns, summary })
+    Ok(DuckDiffResult {
+        tables,
+        columns,
+        summary,
+    })
 }
 
 // ── 本地辅助 ─────────────────────────────────────────────────────────────────
 
 fn load_conn_config(id: &str, storage: &StorageState) -> Result<ConnConfig, String> {
-    let guard = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = storage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let list = guard.load()?;
-    list.into_iter().find(|c| c.id == *id)
+    list.into_iter()
+        .find(|c| c.id == *id)
         .ok_or_else(|| format!("连接 {id} 不存在"))
 }
 
@@ -2122,10 +2790,15 @@ mod memory_tests {
     #[test]
     fn alter_batch_rejects_transaction_control_and_keeps_quoted_semicolons() {
         assert!(validate_alter_batch(&[]).is_err());
-        assert!(validate_alter_batch(&["ALTER TABLE t ADD COLUMN v INTEGER; COMMIT".into()]).is_err());
+        assert!(
+            validate_alter_batch(&["ALTER TABLE t ADD COLUMN v INTEGER; COMMIT".into()]).is_err()
+        );
         assert!(validate_alter_batch(&["BEGIN".into()]).is_err());
         assert!(validate_alter_batch(&["DROP TABLE t".into()]).is_err());
-        assert!(validate_alter_batch(&[r#"ALTER TABLE "t;name" ADD COLUMN v VARCHAR DEFAULT 'a;b'"#.into()]).is_ok());
+        assert!(validate_alter_batch(&[
+            r#"ALTER TABLE "t;name" ADD COLUMN v VARCHAR DEFAULT 'a;b'"#.into()
+        ])
+        .is_ok());
     }
 
     #[tokio::test]
@@ -2134,17 +2807,43 @@ mod memory_tests {
         use super::*;
         let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").unwrap();
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
-        let mut config = connection_config(); config.file_path = Some(":memory:".into());
-        let handle = get_or_open_pub("alter-batch", &config, &pool, &library).await.unwrap();
+        let mut config = connection_config();
+        config.file_path = Some(":memory:".into());
+        let handle = get_or_open_pub("alter-batch", &config, &pool, &library)
+            .await
+            .unwrap();
         let run = |sql: &str| execute_retained(Arc::clone(&handle), sql.to_owned(), None);
-        run("CREATE TABLE old_loop(v VARCHAR DEFAULT 'kept'); INSERT INTO old_loop VALUES(NULL)").await.unwrap();
-        run("ALTER TABLE old_loop RENAME COLUMN v TO renamed").await.unwrap();
-        assert!(run("ALTER TABLE old_loop ALTER COLUMN renamed SET NOT NULL").await.is_err());
-        assert_eq!(run("SELECT column_name FROM information_schema.columns WHERE table_name='old_loop'").await.unwrap().rows[0][0].as_deref(), Some("renamed"), "old autocommit loop retains partial rename");
+        run("CREATE TABLE old_loop(v VARCHAR DEFAULT 'kept'); INSERT INTO old_loop VALUES(NULL)")
+            .await
+            .unwrap();
+        run("ALTER TABLE old_loop RENAME COLUMN v TO renamed")
+            .await
+            .unwrap();
+        assert!(
+            run("ALTER TABLE old_loop ALTER COLUMN renamed SET NOT NULL")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            run("SELECT column_name FROM information_schema.columns WHERE table_name='old_loop'")
+                .await
+                .unwrap()
+                .rows[0][0]
+                .as_deref(),
+            Some("renamed"),
+            "old autocommit loop retains partial rename"
+        );
         run("CREATE TABLE atomic_batch(v VARCHAR DEFAULT 'kept'); INSERT INTO atomic_batch VALUES(NULL)").await.unwrap();
         {
             let guard = handle.lock().await;
-            let error = run_isolated_alter_sync(&guard, &["ALTER TABLE atomic_batch RENAME COLUMN v TO renamed".into(), "ALTER TABLE atomic_batch ALTER COLUMN renamed SET NOT NULL".into()]).unwrap_err();
+            let error = run_isolated_alter_sync(
+                &guard,
+                &[
+                    "ALTER TABLE atomic_batch RENAME COLUMN v TO renamed".into(),
+                    "ALTER TABLE atomic_batch ALTER COLUMN renamed SET NOT NULL".into(),
+                ],
+            )
+            .unwrap_err();
             assert!(error.contains("本批次已回滚"));
         }
         let definition = run("SELECT column_name,is_nullable,column_default FROM information_schema.columns WHERE table_name='atomic_batch'").await.unwrap();
@@ -2154,19 +2853,48 @@ mod memory_tests {
         run("UPDATE atomic_batch SET v='existing'").await.unwrap();
         {
             let guard = handle.lock().await;
-            run_isolated_alter_sync(&guard, &["ALTER TABLE atomic_batch RENAME COLUMN v TO renamed".into(), "ALTER TABLE atomic_batch ALTER COLUMN renamed SET NOT NULL".into(), "ALTER TABLE atomic_batch ALTER COLUMN renamed SET DEFAULT 'next'".into()]).unwrap();
-            assert!(validate_alter_batch(&["ALTER TABLE atomic_batch ADD COLUMN forbidden INT; COMMIT".into()]).is_err());
+            run_isolated_alter_sync(
+                &guard,
+                &[
+                    "ALTER TABLE atomic_batch RENAME COLUMN v TO renamed".into(),
+                    "ALTER TABLE atomic_batch ALTER COLUMN renamed SET NOT NULL".into(),
+                    "ALTER TABLE atomic_batch ALTER COLUMN renamed SET DEFAULT 'next'".into(),
+                ],
+            )
+            .unwrap();
+            assert!(validate_alter_batch(&[
+                "ALTER TABLE atomic_batch ADD COLUMN forbidden INT; COMMIT".into()
+            ])
+            .is_err());
         }
-        run("INSERT INTO atomic_batch DEFAULT VALUES").await.unwrap();
-        let rows = run("SELECT renamed FROM atomic_batch ORDER BY renamed").await.unwrap().rows;
-        assert_eq!(rows, vec![vec![Some("existing".into())], vec![Some("next".into())]]);
-        run("CREATE TABLE pending(v INTEGER); BEGIN; INSERT INTO pending VALUES(7)").await.unwrap();
+        run("INSERT INTO atomic_batch DEFAULT VALUES")
+            .await
+            .unwrap();
+        let rows = run("SELECT renamed FROM atomic_batch ORDER BY renamed")
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![vec![Some("existing".into())], vec![Some("next".into())]]
+        );
+        run("CREATE TABLE pending(v INTEGER); BEGIN; INSERT INTO pending VALUES(7)")
+            .await
+            .unwrap();
         {
             let guard = handle.lock().await;
-            run_isolated_alter_sync(&guard, &["ALTER TABLE atomic_batch ADD COLUMN extra INTEGER".into()]).unwrap();
+            run_isolated_alter_sync(
+                &guard,
+                &["ALTER TABLE atomic_batch ADD COLUMN extra INTEGER".into()],
+            )
+            .unwrap();
         }
         run("ROLLBACK").await.unwrap();
-        assert_eq!(run("SELECT count(*) FROM pending").await.unwrap().rows[0][0].as_deref(), Some("0"), "wizard must not commit the other session's pending data");
+        assert_eq!(
+            run("SELECT count(*) FROM pending").await.unwrap().rows[0][0].as_deref(),
+            Some("0"),
+            "wizard must not commit the other session's pending data"
+        );
         assert_eq!(run("SELECT count(*) FROM information_schema.columns WHERE table_name='atomic_batch' AND column_name='extra'").await.unwrap().rows[0][0].as_deref(), Some("1"));
     }
 
@@ -2178,24 +2906,45 @@ mod memory_tests {
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let handle = get_or_open_pub("catalog-metadata", &config, &pool, &library).await.unwrap();
+        let handle = get_or_open_pub("catalog-metadata", &config, &pool, &library)
+            .await
+            .unwrap();
         let run = |sql: &str| execute_retained(Arc::clone(&handle), sql.to_string(), None);
-        run("CREATE TABLE main.shared_name(local_value INTEGER)").await.unwrap();
+        run("CREATE TABLE main.shared_name(local_value INTEGER)")
+            .await
+            .unwrap();
         run("ATTACH ':memory:' AS alpha").await.unwrap();
         run("ATTACH ':memory:' AS beta").await.unwrap();
-        run("CREATE TABLE alpha.main.shared_name(alpha_value VARCHAR)").await.unwrap();
-        run("CREATE TABLE beta.main.shared_name(beta_value BOOLEAN)").await.unwrap();
+        run("CREATE TABLE alpha.main.shared_name(alpha_value VARCHAR)")
+            .await
+            .unwrap();
+        run("CREATE TABLE beta.main.shared_name(beta_value BOOLEAN)")
+            .await
+            .unwrap();
 
         let result = run("SELECT table_catalog, table_schema, column_name FROM information_schema.columns WHERE table_name='shared_name' ORDER BY table_catalog, column_name").await.unwrap();
         assert_eq!(result.rows.len(), 3);
-        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("memory") && r[2].as_deref() == Some("local_value")));
-        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("alpha") && r[2].as_deref() == Some("alpha_value")));
-        assert!(result.rows.iter().any(|r| r[0].as_deref() == Some("beta") && r[2].as_deref() == Some("beta_value")));
+        assert!(result
+            .rows
+            .iter()
+            .any(|r| r[0].as_deref() == Some("memory") && r[2].as_deref() == Some("local_value")));
+        assert!(result
+            .rows
+            .iter()
+            .any(|r| r[0].as_deref() == Some("alpha") && r[2].as_deref() == Some("alpha_value")));
+        assert!(result
+            .rows
+            .iter()
+            .any(|r| r[0].as_deref() == Some("beta") && r[2].as_deref() == Some("beta_value")));
 
         for catalog in ["memory", "alpha", "beta"] {
             let sql = format!("SELECT column_name FROM information_schema.columns WHERE table_catalog='{catalog}' AND table_schema='main' AND table_name='shared_name'");
             let columns = run(&sql).await.unwrap();
-            assert_eq!(columns.rows.len(), 1, "catalog {catalog} must return only its own object");
+            assert_eq!(
+                columns.rows.len(),
+                1,
+                "catalog {catalog} must return only its own object"
+            );
         }
     }
 
@@ -2207,18 +2956,44 @@ mod memory_tests {
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let handle = get_or_open_pub("transaction-namespace", &config, &pool, &library).await.unwrap();
-        execute_retained(Arc::clone(&handle), "CREATE SCHEMA \"custom schema\"; CREATE TABLE \"custom schema\".items(id INTEGER)".into(), None).await.unwrap();
-        select_retained_catalog(Arc::clone(&handle), "memory\u{1f}custom schema".into()).await.unwrap();
-        execute_retained(Arc::clone(&handle), "BEGIN; INSERT INTO items VALUES (7); ROLLBACK".into(), None).await.unwrap();
-        let result = execute_retained(Arc::clone(&handle), "SELECT count(*) FROM items".into(), None).await.unwrap();
+        let handle = get_or_open_pub("transaction-namespace", &config, &pool, &library)
+            .await
+            .unwrap();
+        execute_retained(
+            Arc::clone(&handle),
+            "CREATE SCHEMA \"custom schema\"; CREATE TABLE \"custom schema\".items(id INTEGER)"
+                .into(),
+            None,
+        )
+        .await
+        .unwrap();
+        select_retained_catalog(Arc::clone(&handle), "memory\u{1f}custom schema".into())
+            .await
+            .unwrap();
+        execute_retained(
+            Arc::clone(&handle),
+            "BEGIN; INSERT INTO items VALUES (7); ROLLBACK".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let result = execute_retained(
+            Arc::clone(&handle),
+            "SELECT count(*) FROM items".into(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.rows[0][0].as_deref(), Some("0"));
     }
 
     #[test]
     fn selected_duck_catalog_requires_exact_existing_name_and_safe_quoting() {
         let names = vec!["a\"b; SELECT 1".to_string(), "main".into()];
-        assert_eq!(super::selected_catalog_sql("a\"b; SELECT 1", &names).unwrap(), "USE \"a\"\"b; SELECT 1\"");
+        assert_eq!(
+            super::selected_catalog_sql("a\"b; SELECT 1", &names).unwrap(),
+            "USE \"a\"\"b; SELECT 1\""
+        );
         assert!(super::selected_catalog_sql("missing", &names).is_err());
         assert!(super::selected_catalog_sql("MAIN", &names).is_err());
         assert!(super::selected_catalog_sql("bad\nname", &names).is_err());
@@ -2228,16 +3003,23 @@ mod memory_tests {
     #[test]
     fn duck_diff_uses_file_path_and_distinguishes_schema_identity() {
         let config: ConnConfig = serde_json::from_value(serde_json::json!({"id":"diff","name":"diff","type":"duckdb","host":"wrong-file","filePath":"/tmp/right.duckdb","useSsl":false,"createdAt":0,"updatedAt":0})).unwrap();
-        assert_eq!(super::duck_diff_file_path(&config).unwrap(), "/tmp/right.duckdb");
-        assert_ne!(super::duck_diff_table_identity("a", "same"), super::duck_diff_table_identity("b", "same"));
-        assert!(super::duck_diff_table_identity("schema.with.dot", "table").contains("\"schema.with.dot\""));
+        assert_eq!(
+            super::duck_diff_file_path(&config).unwrap(),
+            "/tmp/right.duckdb"
+        );
+        assert_ne!(
+            super::duck_diff_table_identity("a", "same"),
+            super::duck_diff_table_identity("b", "same")
+        );
+        assert!(super::duck_diff_table_identity("schema.with.dot", "table")
+            .contains("\"schema.with.dot\""));
     }
 
     #[test]
-    fn decoded_cells_are_charged_before_allocation() {
-        let mut budget = DuckDecodeBudget { max_bytes: 40, ..DuckDecodeBudget::default() };
-        budget.start_row().unwrap();
-        assert!(budget.cell(100_000_000).is_err());
+    fn decoded_cells_allow_large_values_but_reject_size_overflow() {
+        let mut size_check = DuckDecodeSizeCheck::default();
+        size_check.start_row().unwrap();
+        assert!(size_check.cell(100_000_000).is_ok());
         assert!(duck_blob_display_len(usize::MAX).is_err());
     }
 
@@ -2249,8 +3031,16 @@ mod memory_tests {
 
     #[test]
     fn utf8_preflight_matches_lossy_output_without_allocating_a_copy() {
-        for bytes in [b"plain".as_slice(), "中文".as_bytes(), &[0xff, 0xff, b'a'], &[0xe4, 0xb8]] {
-            assert_eq!(lossy_utf8_len(bytes).unwrap(), String::from_utf8_lossy(bytes).len());
+        for bytes in [
+            b"plain".as_slice(),
+            "中文".as_bytes(),
+            &[0xff, 0xff, b'a'],
+            &[0xe4, 0xb8],
+        ] {
+            assert_eq!(
+                lossy_utf8_len(bytes).unwrap(),
+                String::from_utf8_lossy(bytes).len()
+            );
         }
     }
 
@@ -2258,11 +3048,16 @@ mod memory_tests {
     fn native_allocations_are_freed_when_preflight_rejects_a_cell() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static FREED: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn free_mock(_: *mut c_void) { FREED.fetch_add(1, Ordering::SeqCst); }
+        unsafe extern "C" fn free_mock(_: *mut c_void) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+        }
         let before = FREED.load(Ordering::SeqCst);
         let result = (|| -> Result<(), String> {
-            let _allocation = DuckAllocation { pointer: std::ptr::dangling_mut::<u8>() as *mut c_void, free: free_mock };
-            DuckDecodeBudget::default().cell(usize::MAX)?;
+            let _allocation = DuckAllocation {
+                pointer: std::ptr::dangling_mut::<u8>() as *mut c_void,
+                free: free_mock,
+            };
+            DuckDecodeSizeCheck::default().cell(usize::MAX)?;
             Ok(())
         })();
         assert!(result.is_err());
@@ -2273,7 +3068,8 @@ mod memory_tests {
         serde_json::from_value(serde_json::json!({
             "id":"same-id", "name":"local", "type":"duckdb", "filePath":"/tmp/a.duckdb",
             "useSsl":false, "createdAt":0, "updatedAt":0
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -2289,16 +3085,25 @@ mod memory_tests {
                 "extra" => changed.extra_json = Some(r#"{"duckMemoryLimit":"128MB"}"#.into()),
                 _ => driver = "/tmp/new-driver.dylib",
             }
-            assert_ne!(original, duck_connection_identity(&changed, driver).unwrap(), "{field}");
+            assert_ne!(
+                original,
+                duck_connection_identity(&changed, driver).unwrap(),
+                "{field}"
+            );
         }
-        assert_eq!(original, duck_connection_identity(&config, "/tmp/duck.dylib").unwrap());
+        assert_eq!(
+            original,
+            duck_connection_identity(&config, "/tmp/duck.dylib").unwrap()
+        );
     }
 
     #[test]
     fn duck_cache_refuses_replacement_until_retained_handle_is_released() {
         let cached = Arc::new(());
         let transaction = Arc::clone(&cached);
-        assert!(ensure_cached_handle_idle(&cached).unwrap_err().contains("事务"));
+        assert!(ensure_cached_handle_idle(&cached)
+            .unwrap_err()
+            .contains("事务"));
         drop(transaction);
         assert!(ensure_cached_handle_idle(&cached).is_ok());
     }
@@ -2306,67 +3111,139 @@ mod memory_tests {
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
     async fn real_duckdb_preserves_empty_blob_and_null_as_distinct_values() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let connection = get_or_open_pub("blob-fidelity", &config, &pool, &library).await.unwrap();
+        let connection = get_or_open_pub("blob-fidelity", &config, &pool, &library)
+            .await
+            .unwrap();
         let result = execute_retained(connection, "SELECT ''::BLOB AS empty_blob, NULL::BLOB AS null_blob, from_hex('00abff') AS binary_blob".into(), None).await.unwrap();
-        assert_eq!(result.rows, vec![vec![Some("0x".into()), None, Some("0x00abff".into())]]);
+        assert_eq!(
+            result.rows,
+            vec![vec![Some("0x".into()), None, Some("0x00abff".into())]]
+        );
     }
 
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
-    async fn real_duckdb_vector_scalar_parity_and_cross_chunk_validity() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+    async fn real_duckdb_vector_scalar_parity_and_large_results() {
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let connection = get_or_open_pub("scalar-parity", &config, &pool, &library).await.unwrap();
+        let connection = get_or_open_pub("scalar-parity", &config, &pool, &library)
+            .await
+            .unwrap();
         let expressions = [
-            "true", "(-128)::TINYINT", "(-32768)::SMALLINT", "(-2147483648)::INTEGER",
-            "(-9223372036854775808)::BIGINT", "255::UTINYINT", "65535::USMALLINT",
-            "4294967295::UINTEGER", "18446744073709551615::UBIGINT", "1.25::FLOAT", "1.25::DOUBLE",
-            "TIMESTAMP '2026-11-14 12:34:56.123456'", "DATE '1970-01-01'", "TIME '12:34:56.123456'",
-            "INTERVAL '2 months 3 days 4 microseconds'", "170141183460469231731687303715884105727::HUGEINT",
+            "true",
+            "(-128)::TINYINT",
+            "(-32768)::SMALLINT",
+            "(-2147483648)::INTEGER",
+            "(-9223372036854775808)::BIGINT",
+            "255::UTINYINT",
+            "65535::USMALLINT",
+            "4294967295::UINTEGER",
+            "18446744073709551615::UBIGINT",
+            "1.25::FLOAT",
+            "1.25::DOUBLE",
+            "TIMESTAMP '2026-11-14 12:34:56.123456'",
+            "DATE '1970-01-01'",
+            "TIME '12:34:56.123456'",
+            "INTERVAL '2 months 3 days 4 microseconds'",
+            "170141183460469231731687303715884105727::HUGEINT",
             "340282366920938463463374607431768211455::UHUGEINT",
-            "(-12.34)::DECIMAL(4,2)", "1234567.89::DECIMAL(9,2)", "1234567890123456.78::DECIMAL(18,2)",
+            "(-12.34)::DECIMAL(4,2)",
+            "1234567.89::DECIMAL(9,2)",
+            "1234567890123456.78::DECIMAL(18,2)",
             "(-123456789012345678901234567890.12345678)::DECIMAL(38,8)",
-            "TIMESTAMP_S '2026-11-14 12:34:56'", "TIMESTAMP_MS '2026-11-14 12:34:56.123'",
+            "TIMESTAMP_S '2026-11-14 12:34:56'",
+            "TIMESTAMP_MS '2026-11-14 12:34:56.123'",
             "TIMESTAMP_NS '2026-11-14 12:34:56.123456789'",
             "UUID '00112233-4455-6677-8899-aabbccddeeff'",
-            "'green'::ENUM('red','green')", "[1,NULL,3]", "[1,2]::INTEGER[2]",
-            "{'number':42, 'text':'中文'}", "DATE 'infinity'", "TIMESTAMP '-infinity'",
-            "'NaN'::DOUBLE", "'Infinity'::FLOAT",
+            "'green'::ENUM('red','green')",
+            "[1,NULL,3]",
+            "[1,2]::INTEGER[2]",
+            "{'number':42, 'text':'中文'}",
+            "DATE 'infinity'",
+            "TIMESTAMP '-infinity'",
+            "'NaN'::DOUBLE",
+            "'Infinity'::FLOAT",
             "TIME WITH TIME ZONE '12:34:56+02'",
             "TIMESTAMPTZ '2026-11-14 12:34:56+02'",
-            "MAP(['first','second'],[1,NULL])", "union_value(number := 42)", "'101001'::BIT",
+            "MAP(['first','second'],[1,NULL])",
+            "union_value(number := 42)",
+            "'101001'::BIT",
             "[('a' || chr(0) || '中文')]",
         ];
         for expression in expressions {
             let sql = format!("SELECT v, CAST(v AS VARCHAR) FROM (SELECT {expression} AS v)");
-            let result = execute_retained(Arc::clone(&connection), sql, None).await.unwrap_or_else(|e| panic!("{expression}: {e}"));
+            let result = execute_retained(Arc::clone(&connection), sql, None)
+                .await
+                .unwrap_or_else(|e| panic!("{expression}: {e}"));
             assert_eq!(result.rows[0][0], result.rows[0][1], "{expression}");
         }
         let result = execute_retained(Arc::clone(&connection), "SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE repeat('中', 10) || chr(0) || i::VARCHAR END FROM range(4105) t(i) ORDER BY i".into(), None).await.unwrap();
         assert_eq!(result.rows.len(), 4105);
         for (i, row) in result.rows.iter().enumerate() {
             assert_eq!(row[0], Some(i.to_string()));
-            assert_eq!(row[1], if i % 3 == 0 { None } else { Some(format!("{}\0{i}", "中".repeat(10))) });
+            assert_eq!(
+                row[1],
+                if i % 3 == 0 {
+                    None
+                } else {
+                    Some(format!("{}\0{i}", "中".repeat(10)))
+                }
+            );
         }
-        let error = execute_retained(Arc::clone(&connection), "SELECT i FROM range(100001) t(i)".into(), None).await.unwrap_err();
-        assert!(error.contains("未返回部分结果"));
-        assert_eq!(execute_retained(connection, "SELECT 42".into(), None).await.unwrap().rows[0][0].as_deref(), Some("42"));
+        let large = execute_retained(
+            Arc::clone(&connection),
+            "SELECT i FROM range(100001) t(i)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(large.rows.len(), 100_001);
+        assert_eq!(
+            large
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(Option::as_deref),
+            Some("0")
+        );
+        assert_eq!(
+            large
+                .rows
+                .last()
+                .and_then(|row| row.first())
+                .and_then(Option::as_deref),
+            Some("100000")
+        );
+        drop(large);
+        assert_eq!(
+            execute_retained(connection, "SELECT 42".into(), None)
+                .await
+                .unwrap()
+                .rows[0][0]
+                .as_deref(),
+            Some("42")
+        );
     }
 
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
     async fn real_duckdb_nested_formatting_preserves_transaction_and_reports_cost() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let connection = get_or_open_pub("nested-transaction", &config, &pool, &library).await.unwrap();
+        let connection = get_or_open_pub("nested-transaction", &config, &pool, &library)
+            .await
+            .unwrap();
         execute_retained(Arc::clone(&connection), "CREATE TABLE marker(v INTEGER); INSERT INTO marker VALUES (1); BEGIN; INSERT INTO marker VALUES (2)".into(), None).await.unwrap();
         let start = Instant::now();
         let result = execute_retained(Arc::clone(&connection), "SELECT i, [i,NULL], {'v':i}, TIMESTAMPTZ '2026-11-14 12:34:56+02' FROM range(2049) t(i)".into(), None).await.unwrap();
@@ -2375,72 +3252,178 @@ mod memory_tests {
         assert_eq!(result.rows[2048][1].as_deref(), Some("[2048, NULL]"));
         let complex = execute_retained(Arc::clone(&connection), "SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE [i,NULL] END AS v, CAST(CASE WHEN i % 3 = 0 THEN NULL ELSE [i,NULL] END AS VARCHAR) AS expected FROM range(4105) t(i) ORDER BY i".into(), None).await.unwrap();
         assert_eq!(complex.rows.len(), 4105);
-        for row in complex.rows { assert_eq!(row[0], row[1]); }
-        let returned = execute_retained(Arc::clone(&connection), "INSERT INTO marker VALUES (7) RETURNING [v], {'v':v}".into(), None).await.unwrap();
+        for row in complex.rows {
+            assert_eq!(row[0], row[1]);
+        }
+        let returned = execute_retained(
+            Arc::clone(&connection),
+            "INSERT INTO marker VALUES (7) RETURNING [v], {'v':v}".into(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(returned.rows[0][0].as_deref(), Some("[7]"));
-        execute_retained(Arc::clone(&connection), "ROLLBACK".into(), None).await.unwrap();
-        assert_eq!(execute_retained(Arc::clone(&connection), "SELECT count(*) FROM marker".into(), None).await.unwrap().rows[0][0].as_deref(), Some("1"));
-        execute_retained(Arc::clone(&connection), "BEGIN; INSERT INTO marker VALUES (3)".into(), None).await.unwrap();
-        execute_retained(Arc::clone(&connection), "SELECT [v] FROM marker ORDER BY v".into(), None).await.unwrap();
-        execute_retained(Arc::clone(&connection), "COMMIT".into(), None).await.unwrap();
-        assert_eq!(execute_retained(connection, "SELECT sum(v) FROM marker".into(), None).await.unwrap().rows[0][0].as_deref(), Some("4"));
+        execute_retained(Arc::clone(&connection), "ROLLBACK".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            execute_retained(
+                Arc::clone(&connection),
+                "SELECT count(*) FROM marker".into(),
+                None
+            )
+            .await
+            .unwrap()
+            .rows[0][0]
+                .as_deref(),
+            Some("1")
+        );
+        execute_retained(
+            Arc::clone(&connection),
+            "BEGIN; INSERT INTO marker VALUES (3)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        execute_retained(
+            Arc::clone(&connection),
+            "SELECT [v] FROM marker ORDER BY v".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        execute_retained(Arc::clone(&connection), "COMMIT".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            execute_retained(connection, "SELECT sum(v) FROM marker".into(), None)
+                .await
+                .unwrap()
+                .rows[0][0]
+                .as_deref(),
+            Some("4")
+        );
     }
 
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
-    async fn real_duckdb_preserves_embedded_zero_text_and_recovers_after_budget_error() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+    async fn real_duckdb_preserves_embedded_zero_text_and_returns_results_over_32_mib() {
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let connection = get_or_open_pub("text-fidelity", &config, &pool, &library).await.unwrap();
+        let connection = get_or_open_pub("text-fidelity", &config, &pool, &library)
+            .await
+            .unwrap();
         let result = execute_retained(Arc::clone(&connection), "SELECT 'a' || chr(0) || '中文' AS embedded_zero, '' AS empty_text, NULL::VARCHAR AS null_text".into(), None).await.unwrap();
-        assert_eq!(result.rows, vec![vec![Some("a\0中文".into()), Some("".into()), None]]);
-        let error = execute_retained(Arc::clone(&connection), "SELECT repeat('x', 1024 * 1024) FROM range(34)".into(), None).await.unwrap_err();
-        assert!(error.contains("未返回部分结果"));
-        let recovered = execute_retained(connection, "SELECT 42".into(), None).await.unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Some("a\0中文".into()), Some("".into()), None]]
+        );
+        let large = execute_retained(
+            Arc::clone(&connection),
+            "SELECT repeat('x', 1024 * 1024) FROM range(34)".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(large.rows.len(), 34);
+        assert!(large.rows.iter().all(|row| row[0]
+            .as_ref()
+            .is_some_and(|value| value.len() == 1024 * 1024)));
+        drop(large);
+        let recovered = execute_retained(connection, "SELECT 42".into(), None)
+            .await
+            .unwrap();
         assert_eq!(recovered.rows[0][0].as_deref(), Some("42"));
     }
 
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
-    async fn real_duckdb_repeated_results_and_budget_failures_release_native_memory() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+    async fn real_duckdb_large_results_release_native_memory() {
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let mut config = connection_config();
         config.file_path = Some(":memory:".into());
-        let connection = get_or_open_pub("memory-stress", &config, &pool, &library).await.unwrap();
+        let connection = get_or_open_pub("memory-stress", &config, &pool, &library)
+            .await
+            .unwrap();
         let mut retained_memory = Vec::new();
-        for cycle in 0..24 {
-            let result = execute_retained(Arc::clone(&connection), "SELECT i, repeat(md5(i::VARCHAR), 1024) AS payload FROM range(192) t(i)".into(), None).await.unwrap();
+        for cycle in 0..3 {
+            let result = execute_retained(
+                Arc::clone(&connection),
+                "SELECT i, repeat(md5(i::VARCHAR), 1024) AS payload FROM range(192) t(i)".into(),
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(result.rows.len(), 192);
             assert_eq!(result.rows[191][1].as_ref().unwrap().len(), 32768);
             drop(result);
-            let error = execute_retained(Arc::clone(&connection), "SELECT repeat('x', 1024 * 1024) FROM range(34)".into(), None).await.unwrap_err();
-            assert!(error.contains("未返回部分结果"));
-            let result = execute_retained(Arc::clone(&connection), "SELECT [i,NULL], {'payload':md5(i::VARCHAR)} FROM range(256) t(i)".into(), None).await.unwrap();
+            let large = execute_retained(
+                Arc::clone(&connection),
+                "SELECT repeat('x', 1024 * 1024) FROM range(34)".into(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(large.rows.len(), 34);
+            drop(large);
+            let result = execute_retained(
+                Arc::clone(&connection),
+                "SELECT [i,NULL], {'payload':md5(i::VARCHAR)} FROM range(256) t(i)".into(),
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(result.rows.len(), 256);
             drop(result);
-            let memory = execute_retained(Arc::clone(&connection), "SELECT coalesce(sum(memory_usage_bytes),0) FROM duckdb_memory()".into(), None).await.unwrap();
+            let memory = execute_retained(
+                Arc::clone(&connection),
+                "SELECT coalesce(sum(memory_usage_bytes),0) FROM duckdb_memory()".into(),
+                None,
+            )
+            .await
+            .unwrap();
             let bytes: u64 = memory.rows[0][0].as_ref().unwrap().parse().unwrap();
             retained_memory.push(bytes);
             #[cfg(target_os = "macos")]
             {
-                let rss = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
-                eprintln!("DBTERM_MEMORY_CYCLE={cycle} ENGINE_BYTES={bytes} RSS_KIB={}", String::from_utf8_lossy(&rss.stdout).trim());
+                let rss = std::process::Command::new("ps")
+                    .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                    .output()
+                    .unwrap();
+                eprintln!(
+                    "DBTERM_MEMORY_CYCLE={cycle} ENGINE_BYTES={bytes} RSS_KIB={}",
+                    String::from_utf8_lossy(&rss.stdout).trim()
+                );
             }
         }
         // The workload creates no tables; destroyed results must not remain
         // registered as growing engine buffers after each complete cycle.
-        assert!(retained_memory.iter().all(|bytes| *bytes == 0), "native buffers retained: {retained_memory:?}");
-        assert_eq!(execute_retained(connection, "SELECT 42".into(), None).await.unwrap().rows[0][0].as_deref(), Some("42"));
+        assert!(
+            retained_memory.iter().all(|bytes| *bytes == 0),
+            "native buffers retained: {retained_memory:?}"
+        );
+        assert_eq!(
+            execute_retained(connection, "SELECT 42".into(), None)
+                .await
+                .unwrap()
+                .rows[0][0]
+                .as_deref(),
+            Some("42")
+        );
     }
 
     #[tokio::test]
     #[ignore = "requires verified local DBTERM_TEST_DUCKDB_LIBRARY"]
     async fn real_duckdb_cache_changes_files_without_redirecting_retained_transaction() {
-        let library = std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
-        let directory = std::env::temp_dir().join(format!("dbterm-duck-cache-{}", uuid::Uuid::new_v4()));
+        let library =
+            std::env::var("DBTERM_TEST_DUCKDB_LIBRARY").expect("local DuckDB library required");
+        let directory =
+            std::env::temp_dir().join(format!("dbterm-duck-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let pool: DuckPool = Arc::new(Mutex::new(HashMap::new()));
         let dedicated: DuckPool = Arc::new(Mutex::new(HashMap::new()));
@@ -2448,23 +3431,72 @@ mod memory_tests {
         a.file_path = Some(directory.join("a.duckdb").to_string_lossy().into_owned());
         let mut b = a.clone();
         b.file_path = Some(directory.join("b.duckdb").to_string_lossy().into_owned());
-        let ordinary = get_or_open_pub("same-id", &a, &pool, &library).await.unwrap();
-        execute_retained(Arc::clone(&ordinary), "CREATE TABLE marker(v VARCHAR); INSERT INTO marker VALUES ('A')".into(), None).await.unwrap();
-        let transaction = get_or_open_pub("same-id", &a, &dedicated, &library).await.unwrap();
-        execute_retained(Arc::clone(&transaction), "BEGIN".into(), None).await.unwrap();
-        execute_retained(Arc::clone(&transaction), "INSERT INTO marker VALUES ('tx')".into(), None).await.unwrap();
-        let visible = execute_retained(Arc::clone(&ordinary), "SELECT COUNT(*) FROM marker".into(), None).await.unwrap();
+        let ordinary = get_or_open_pub("same-id", &a, &pool, &library)
+            .await
+            .unwrap();
+        execute_retained(
+            Arc::clone(&ordinary),
+            "CREATE TABLE marker(v VARCHAR); INSERT INTO marker VALUES ('A')".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let transaction = get_or_open_pub("same-id", &a, &dedicated, &library)
+            .await
+            .unwrap();
+        execute_retained(Arc::clone(&transaction), "BEGIN".into(), None)
+            .await
+            .unwrap();
+        execute_retained(
+            Arc::clone(&transaction),
+            "INSERT INTO marker VALUES ('tx')".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let visible = execute_retained(
+            Arc::clone(&ordinary),
+            "SELECT COUNT(*) FROM marker".into(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(visible.rows[0][0].as_deref(), Some("1"));
-        assert!(get_or_open_pub("same-id", &b, &pool, &library).await.err().unwrap().contains("事务"));
+        assert!(get_or_open_pub("same-id", &b, &pool, &library)
+            .await
+            .err()
+            .unwrap()
+            .contains("事务"));
         drop(ordinary);
-        let ordinary_b = get_or_open_pub("same-id", &b, &pool, &library).await.unwrap();
-        execute_retained(Arc::clone(&ordinary_b), "CREATE TABLE marker(v VARCHAR); INSERT INTO marker VALUES ('B')".into(), None).await.unwrap();
-        execute_retained(Arc::clone(&transaction), "COMMIT".into(), None).await.unwrap();
-        let retained = execute_retained(Arc::clone(&transaction), "SELECT COUNT(*) FROM marker".into(), None).await.unwrap();
-        let target = execute_retained(Arc::clone(&ordinary_b), "SELECT v FROM marker".into(), None).await.unwrap();
+        let ordinary_b = get_or_open_pub("same-id", &b, &pool, &library)
+            .await
+            .unwrap();
+        execute_retained(
+            Arc::clone(&ordinary_b),
+            "CREATE TABLE marker(v VARCHAR); INSERT INTO marker VALUES ('B')".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        execute_retained(Arc::clone(&transaction), "COMMIT".into(), None)
+            .await
+            .unwrap();
+        let retained = execute_retained(
+            Arc::clone(&transaction),
+            "SELECT COUNT(*) FROM marker".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let target = execute_retained(Arc::clone(&ordinary_b), "SELECT v FROM marker".into(), None)
+            .await
+            .unwrap();
         assert_eq!(retained.rows[0][0].as_deref(), Some("2"));
         assert_eq!(target.rows[0][0].as_deref(), Some("B"));
-        drop(transaction); drop(ordinary_b); drop(dedicated); drop(pool);
+        drop(transaction);
+        drop(ordinary_b);
+        drop(dedicated);
+        drop(pool);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

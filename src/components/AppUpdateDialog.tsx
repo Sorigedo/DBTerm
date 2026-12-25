@@ -63,9 +63,13 @@ export default function AppUpdateDialog() {
     <div className="cdlg-overlay app-update-overlay">
       <div ref={panel} className="cdlg-box app-update-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descId}>
         <button className="app-update-dialog__close" disabled={installing} aria-label="关闭更新提醒" onClick={() => dismissUpdatePrompt()}><X size={18} /></button>
-        <div className="app-update-dialog__icon">{ready ? <CheckCircle2 size={24} /> : <Download size={24} />}</div>
-        <h2 id={titleId}>{ready ? '更新已准备就绪' : downloading ? '正在下载更新' : '发现新版本'}</h2>
-        <p id={descId} className="app-update-dialog__intro">{ready ? '安装包已下载完成，退出当前应用后即可安装。' : `DBTerm ${release.latestVersion.replace(/^v/, '')} 已发布，欢迎更新体验。`}</p>
+        <div className="app-update-dialog__header">
+          <div className="app-update-dialog__icon">{ready ? <CheckCircle2 size={24} /> : <Download size={24} />}</div>
+          <div className="app-update-dialog__heading">
+            <h2 id={titleId}>{ready ? '更新已准备就绪' : downloading ? '正在下载更新' : '发现新版本'}</h2>
+            <p id={descId} className="app-update-dialog__intro">{ready ? '安装包已下载完成，退出当前应用后即可安装。' : `DBTerm ${release.latestVersion.replace(/^v/, '')} 已发布，欢迎更新体验。`}</p>
+          </div>
+        </div>
         <div className="app-update-dialog__versions"><span>当前版本 <b>{release.currentVersion}</b></span><span aria-hidden="true">→</span><span>最新版本 <b>{release.latestVersion.replace(/^v/, '')}</b></span></div>
         {releaseNotes.length > 0 && <section className="app-update-dialog__changes" aria-labelledby={`${titleId}-changes`}>
           <div className="app-update-dialog__changes-title" id={`${titleId}-changes`}><ListChecks size={15} /> 本次更新</div>

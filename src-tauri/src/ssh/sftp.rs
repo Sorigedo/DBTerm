@@ -3,6 +3,10 @@
 //! 安全：所有路径直接走 SFTP 协议报文，无 shell 拼接，从根本上消除命令注入面。
 //! 性能：每个连接缓存一条 SSH+SFTP 会话复用，避免每次文件操作重新握手认证。
 
+pub mod archive;
+pub mod deploy;
+mod resume;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -583,7 +587,7 @@ impl LocalDownloadStage {
     async fn file(target: &Path) -> Result<(Self, tokio::fs::File), String> {
         let path = Self::temporary_path(target)?;
         let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)] options.mode(0o600);
         let file = options.open(&path).await.map_err(|e| format!("创建下载临时文件失败: {e}"))?;
         Ok((Self { path, directory: false, committed: false, original_directory: None }, file))
@@ -833,17 +837,30 @@ pub async fn download(
     };
 
     session_guard.conn = conn.clone();
-    let total = file.metadata().await.ok().and_then(|m| m.size).unwrap_or(0);
+    let original = file.metadata().await.ok();
+    let total = original.as_ref().and_then(|m| m.size).unwrap_or(0);
     let mut remote = tokio::io::BufReader::with_capacity(CHUNK * 4, file);
     if cancel.load(Ordering::Relaxed) { return Err("传输已取消".to_string()); }
     let (stage, mut local) = LocalDownloadStage::file(&local_path).await?;
 
     let mut emitter = ProgressEmitter::new(app, &config.id, transfer_id, &filename, "download", total);
     let mut transferred: u64 = 0;
-    if let Err(error) = copy_download_stream(&mut remote, &mut local, &cancel, &mut transferred,
-        |n| emitter.tick(n)).await {
-        emitter.finish(transferred, Some(error.clone()));
-        return Err(error);
+    let first = copy_download_stream(&mut remote, &mut local, &cancel, &mut transferred,
+        |n| emitter.tick(n)).await;
+    if let Err(error) = first {
+        if !error.starts_with("读取远程文件") || (!is_transport_err(&error) && !error.contains("超时"))
+            || cancel.load(Ordering::Relaxed) {
+            emitter.finish(transferred, Some(error.clone()));
+            return Err(error);
+        }
+        drop(remote);
+        invalidate_session(&config.id, &conn);
+        let (retry, _) = acquire(config, password).await?;
+        session_guard.conn = retry.clone();
+        let file = resume::download(&retry.sftp, remote_path, original.as_ref(), &mut local, transferred).await?;
+        let mut reader = tokio::io::BufReader::with_capacity(CHUNK * 4, file);
+        copy_download_stream(&mut reader, &mut local, &cancel, &mut transferred, |n| emitter.tick(n)).await?;
+        if transferred != total { return Err("续传后文件大小不一致，原文件未修改".into()); }
     }
     drop(local);
     if cancel.load(Ordering::Relaxed) {
@@ -857,6 +874,26 @@ pub async fn download(
     Ok(local_path.to_string_lossy().into_owned())
 }
 
+pub async fn compare_deployment(
+    config: &ConnConfig, password: Option<&str>, root: &Path, base: &str,
+    rules: &[String], transfer_id: &str,
+) -> Result<deploy::Report, String> {
+    let (cancel, _guard) = register_cancel(transfer_id);
+    let (conn, _) = acquire(config, password).await?;
+    let result = deploy::compare(&conn.sftp, root, base, rules, &cancel).await;
+    if matches!(&result, Err(e) if is_transport_err(e)) { invalidate_session(&config.id, &conn); }
+    result
+}
+
+pub async fn upload_deployment(
+    config: &ConnConfig, password: Option<&str>, root: &Path, base: &str,
+    change: &deploy::Change, transfer_id: &str, app: &tauri::AppHandle,
+) -> Result<(), String> {
+    let (conn, _) = acquire(config, password).await?;
+    let (local, remote) = deploy::prepare(&conn.sftp, root, base, change).await?;
+    upload_checked(config, password, &local, &remote, transfer_id, app, Some(change)).await
+}
+
 /// 从本地路径流式上传到远程
 pub async fn upload(
     config: &ConnConfig,
@@ -866,6 +903,15 @@ pub async fn upload(
     transfer_id: &str,
     app: &tauri::AppHandle,
 ) -> Result<(), String> {
+    upload_checked(config, password, local_path, remote_path, transfer_id, app, None).await
+}
+
+async fn upload_checked(
+    config: &ConnConfig, password: Option<&str>, local_path: &Path, remote_path: &str,
+    transfer_id: &str, app: &tauri::AppHandle, expected: Option<&deploy::Change>,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = expected.map(|_| Sha256::new());
     validate_sftp_path(remote_path)?;
     if !local_path.is_absolute() {
         return Err("本地路径必须是绝对路径".to_string());
@@ -884,63 +930,63 @@ pub async fn upload(
 
     let mut local = tokio::fs::File::open(local_path).await
         .map_err(|e| format!("打开本地文件失败: {e}"))?;
+    if let Some(change) = expected {
+        use tokio::io::AsyncSeekExt;
+        let actual = deploy::digest(&mut local, &cancel).await?;
+        if change.local.as_ref() != Some(&actual) {
+            return Err("本地文件在比较后发生了变化，请重新比较".into());
+        }
+        local.rewind().await.map_err(|e| e.to_string())?;
+    }
     let (conn, _) = acquire(config, password).await?;
     let mut session_guard = TransferSessionGuard::new(&config.id, &conn);
     let (temporary, file) = create_upload_temp(&conn.sftp, remote_path).await?;
-    let mut remote = tokio::io::BufWriter::with_capacity(CHUNK * 4, file);
-
     let mut emitter = ProgressEmitter::new(app, &config.id, transfer_id, &filename, "upload", total);
-    let mut buf = vec![0u8; CHUNK];
-    let mut transferred: u64 = 0;
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            emitter.finish(transferred, Some("已取消".to_string()));
-            cleanup_upload_temp(&conn.sftp, &temporary).await;
-            return Err("传输已取消".to_string());
-        }
-        let n = match local.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
-                emitter.finish(transferred, Some(e.to_string()));
-                cleanup_upload_temp(&conn.sftp, &temporary).await;
-                return Err(format!("读取本地文件失败: {e}"));
-            }
-        };
-        if n == 0 { break; }
-        let write = tokio::time::timeout(std::time::Duration::from_secs(60), remote.write_all(&buf[..n])).await;
-        let write_error = match write {
-            Err(_) => Some("写入远程文件超时".to_string()),
-            Ok(Err(e)) => Some(format!("写入远程文件失败: {e}")),
-            Ok(Ok(())) => None,
-        };
-        if let Some(error) = write_error {
-            emitter.finish(transferred, Some(error.clone()));
+    let mut checkpoint = resume::Checkpoint::default();
+    let mut tick = |pos| { if pos >= emitter.last_bytes { emitter.tick(pos); } };
+    let first = checkpoint.send(&mut local, file, &cancel, &mut tick, &mut digest).await;
+    if let Err(error) = first {
+        if cancel.load(Ordering::Relaxed) || error.starts_with("读取本地文件")
+            || (!is_transport_err(&error) && !error.contains("超时")) {
             cleanup_upload_temp(&conn.sftp, &temporary).await;
             return Err(error);
         }
-        transferred += n as u64;
-        emitter.tick(transferred);
+        invalidate_session(&config.id, &conn);
+        let (retry, _) = acquire(config, password).await
+            .map_err(|e| format!("{e}；远端临时文件可能残留于 {temporary}"))?;
+        session_guard.conn = retry.clone();
+        let result = async {
+            let file = checkpoint.reopen(&retry.sftp, &temporary, &mut local, &meta, &mut digest).await?;
+            checkpoint.send(&mut local, file, &cancel, &mut tick, &mut digest).await
+        }.await;
+        if let Err(error) = result {
+            cleanup_upload_temp(&retry.sftp, &temporary).await;
+            return Err(format!("续传失败：{error}"));
+        }
     }
-    if let Err(e) = remote.flush().await {
-        cleanup_upload_temp(&conn.sftp, &temporary).await;
-        return Err(format!("刷新远程文件失败: {e}"));
-    }
-    if let Err(e) = remote.into_inner().shutdown().await {
-        cleanup_upload_temp(&conn.sftp, &temporary).await;
-        return Err(format!("关闭上传文件失败: {e}"));
+    let conn = session_guard.conn.clone();
+    if let (Some(expected), Some(hash)) = (expected, digest) {
+        let actual = format!("{:x}", hash.finalize());
+        if expected.local.as_ref() != Some(&actual) {
+            cleanup_upload_temp(&conn.sftp, &temporary).await;
+            return Err("本地文件在比较后发生了变化，请重新比较".into());
+        }
+        if let Err(error) = deploy::verify_target(&conn.sftp, remote_path, expected, &cancel).await {
+            cleanup_upload_temp(&conn.sftp, &temporary).await;
+            return Err(error);
+        }
     }
     if let Err(e) = commit_upload_unless_cancelled(&conn.sftp, &temporary, remote_path, &cancel).await {
         if e != "传输已取消" && is_transport_err(&e) {
             return Err(format!("{e}；远端临时文件可能残留于 {temporary}"));
         }
         cleanup_upload_temp(&conn.sftp, &temporary).await;
-        emitter.finish(transferred, Some(e.clone()));
+        emitter.finish(total, Some(e.clone()));
         return Err(e);
     }
     session_guard.succeed();
     drop(conn);
-    emitter.finish(transferred, None);
+    emitter.finish(total, None);
     Ok(())
 }
 

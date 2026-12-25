@@ -66,8 +66,8 @@ export default function TunnelPanel({ sessionId, onClose }: Props) {
   const hasTunnels = allTabTunnels.length > 0
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: 'var(--surface)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
+    <div className="ssh-panel">
+      <div className="ssh-panel__header" style={{ gap: 8 }}>
         <GitBranch size={14} color="var(--accent)" />
         <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-bright)', flex: 1 }}>端口转发</span>
         <button onClick={() => { /* zustand 订阅自动更新 */ }}

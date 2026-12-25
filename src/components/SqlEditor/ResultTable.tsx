@@ -23,10 +23,11 @@ import { formatDateQuickValue, resolveDateQuickFillKind, type DateQuickFillKind 
 import { planAtomicSave } from './atomicSavePlan'
 import { createSaveLifecycle } from './saveLifecycle'
 import { stageCellUpdate } from './stagedCellUpdates'
-import { isResultViewSettled, narrowResultCandidates, projectResultView, sourceIndexAt, visibleIndexOf, viewRangeSourceIndices } from './resultRowIdentity'
+import { isResultViewSettled, narrowResultCandidates, projectResultView, sourceIndexAt, visibleIndexOf } from './resultRowIdentity'
 import { buildRollbackUpdates, requireRollbackScalarType } from './rollbackSql'
 import { selectResultSqlStrategy } from './resultSqlStrategy'
-import { formatSelectedRowsTsv } from './resultClipboard'
+import { collectSortedRowIndices, formatIndexedRowsInChunks, formatSelectedRowsTsv } from './resultClipboard'
+import { emptyResultRowSelection, isResultRowSelected, iterateResultRowSelection, rangeResultRowSelection, resultRowSelectionSize, singleResultRowSelection, toggleResultRowSelection } from './rowSelection'
 import { compareResultCellValues } from './resultSort'
 import { boundedRowBatches, boundedTextChunks } from './exportDialogStrategy'
 import { formatResultTextChunks } from './resultExport'
@@ -55,6 +56,7 @@ const GRID_ROW_HEIGHT = 28
 const GRID_OVERSCAN = 12
 const GRID_DEFAULT_COL_WIDTH = 180
 const TEXT_PREVIEW_ROW_LIMIT = 2000
+const ASYNC_COPY_ROW_THRESHOLD = 1000
 export const CELL_PREVIEW_THRESHOLD = 160
 
 /** 只有确实会被网格截断的文本才启用单击预览。 */
@@ -367,7 +369,7 @@ export default function ResultTable({
     filterMatchIndex.current = index
     const absRow = sourceIndexAt(resultView, index)
     const col = deferredFilterCol >= 0 ? deferredFilterCol : Math.max(0, filteredRows[index].findIndex(value => (value ?? '').toLowerCase().includes(deferredFilterText.trim().toLowerCase())))
-    setFocusedCell({ absRow, col }); setSelectedRows(new Set([String(absRow)]))
+    setFocusedCell({ absRow, col }); setSelectedRows(singleResultRowSelection(String(absRow)))
     if (viewMode === 'form') setFormIdx(index)
     if (tableScrollRef.current) { tableScrollRef.current.scrollTop = index * GRID_ROW_HEIGHT; syncGridViewport() }
   }
@@ -484,11 +486,17 @@ export default function ResultTable({
   }
 
   // 多选
-  const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set())
+  const [selectedRows, setSelectedRows] = useState(emptyResultRowSelection)
   const lastClickedRow = useRef<string | null>(null)
 
   // 行号栏：点击/拖拽选行 + 右键行菜单（Navicat 风格）
-  const rowDragRef = useRef<{ anchor: number } | null>(null)
+  const rowDragRef = useRef<{ anchorVisible: number } | null>(null)
+  const rowDragFocusRef = useRef<number | null>(null)
+  const pendingRowDragFocusRef = useRef<number | null>(null)
+  const pointerSelectionRaf = useRef<number | null>(null)
+  const [rowDragPreview, setRowDragPreview] = useState<{ start: number; end: number } | null>(null)
+  const cellDragRef = useRef(false)
+  const pendingCellDragFocusRef = useRef<{ r: number; v: number } | null>(null)
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number } | null>(null)
   const [rowMenuSub, setRowMenuSub] = useState<{ x: number; y: number } | null>(null) // 「复制为」子菜单（fixed 定位，避开父菜单 overflow:hidden 裁剪）
   const [textMenu, setTextMenu] = useState<{ x: number; y: number } | null>(null) // JSON/文本/表单 右键复制菜单
@@ -499,22 +507,20 @@ export default function ResultTable({
     return () => window.removeEventListener('mousedown', close)
   }, [textMenu])
   useEffect(() => {
-    const up = () => { rowDragRef.current = null; cellDragRef.current = false }
-    window.addEventListener('mouseup', up)
-    return () => {
-      window.removeEventListener('mouseup', up)
-      document.body.classList.remove('column-dragging')
-      setColDragPreview(null)
-    }
-  }, [])
-  useEffect(() => {
     if (!rowMenu) return
     const close = () => { setRowMenu(null); setRowMenuSub(null) }
     window.addEventListener('mousedown', close)
     return () => window.removeEventListener('mousedown', close)
   }, [rowMenu])
   const selectRowRange = useCallback((a: number, b: number) => {
-    setSelectedRows(new Set(viewRangeSourceIndices(resultView, a, b).map(String)))
+    const first = visibleIndexOf(resultView, a)
+    const last = visibleIndexOf(resultView, b)
+    setSelectedRows(first < 0 || last < 0
+      ? emptyResultRowSelection()
+      : rangeResultRowSelection(first, last, resultView.sourceIndices))
+  }, [resultView])
+  const selectVisibleRowRange = useCallback((a: number, b: number) => {
+    setSelectedRows(rangeResultRowSelection(a, b, resultView.sourceIndices))
   }, [resultView])
   const blurEditorOrInput = () => {
     const ae = document.activeElement as HTMLElement | null
@@ -527,23 +533,74 @@ export default function ResultTable({
     if (t.closest('input, textarea, button')) return
     e.preventDefault() // Shift 扩选也必须阻止浏览器原生文字选区
     if (e.shiftKey && cellSel) {
+      rowDragRef.current = null
+      rowDragFocusRef.current = null
+      setRowDragPreview(null)
       setCellSel({ a: cellSel.a, f: { r, v } })
       setFocusedCell({ absRow: sourceIndexAt(resultView, r), col: colOrderRef.current[v] ?? v })
-      if (selectedRows.size) setSelectedRows(new Set())
+      if (resultRowSelectionSize(selectedRows)) setSelectedRows(emptyResultRowSelection())
       return
     }
     // SQL 编辑器保留焦点时会导致 Mod+C 被输入框保护逻辑跳过。
     blurEditorOrInput()
+    rowDragRef.current = null
+    rowDragFocusRef.current = null
+    pendingRowDragFocusRef.current = null
+    setRowDragPreview(null)
     cellDragRef.current = true
     setCellSel({ a: { r, v }, f: { r, v } })
     setFocusedCell({ absRow: sourceIndexAt(resultView, r), col: colOrderRef.current[v] ?? v })
-    if (selectedRows.size) setSelectedRows(new Set())   // 选单元格清整行选择（互斥）
+    if (resultRowSelectionSize(selectedRows)) setSelectedRows(emptyResultRowSelection())   // 选单元格清整行选择（互斥）
   }
   function onCellMouseEnter(r: number, v: number) {
     if (!cellDragRef.current) return
-    setCellSel(s => s ? { a: s.a, f: { r, v } } : { a: { r, v }, f: { r, v } })
+    pendingCellDragFocusRef.current = { r, v }
+    schedulePointerSelection()
   }
-  const onRownumMouseDown = useCallback((absRow: number, e: React.MouseEvent) => {
+  function schedulePointerSelection() {
+    if (pointerSelectionRaf.current !== null) return
+    pointerSelectionRaf.current = requestAnimationFrame(flushPointerSelectionPreview)
+  }
+  function flushPointerSelectionPreview() {
+    if (pointerSelectionRaf.current !== null) {
+      cancelAnimationFrame(pointerSelectionRaf.current)
+      pointerSelectionRaf.current = null
+    }
+    const rowFocus = pendingRowDragFocusRef.current
+    pendingRowDragFocusRef.current = null
+    if (rowFocus !== null && rowDragRef.current) {
+      setRowDragPreview({ start: rowDragRef.current.anchorVisible, end: rowFocus })
+    }
+    const cellFocus = pendingCellDragFocusRef.current
+    pendingCellDragFocusRef.current = null
+    if (cellFocus) {
+      setCellSel(selection => selection ? { a: selection.a, f: cellFocus } : { a: cellFocus, f: cellFocus })
+      setFocusedCell({ absRow: sourceIndexAt(resultView, cellFocus.r), col: colOrderRef.current[cellFocus.v] ?? cellFocus.v })
+    }
+  }
+  const pointerSelectionRef = useRef({ preview: flushPointerSelectionPreview, selectRange: selectVisibleRowRange })
+  pointerSelectionRef.current = { preview: flushPointerSelectionPreview, selectRange: selectVisibleRowRange }
+  useEffect(() => {
+    const up = () => {
+      pointerSelectionRef.current.preview()
+      const drag = rowDragRef.current
+      if (drag) {
+        pointerSelectionRef.current.selectRange(drag.anchorVisible, rowDragFocusRef.current ?? drag.anchorVisible)
+        setRowDragPreview(null)
+        rowDragRef.current = null
+        rowDragFocusRef.current = null
+      }
+      cellDragRef.current = false
+    }
+    window.addEventListener('mouseup', up)
+    return () => {
+      window.removeEventListener('mouseup', up)
+      if (pointerSelectionRaf.current !== null) cancelAnimationFrame(pointerSelectionRaf.current)
+      document.body.classList.remove('column-dragging')
+      setColDragPreview(null)
+    }
+  }, [])
+  const onRownumMouseDown = useCallback((absRow: number, visibleIndex: number, e: React.MouseEvent) => {
     if (e.button !== 0) return
     e.preventDefault()
     // preventDefault 会保留原焦点（常为编辑器）→ 让结果区快捷键(复制/Space 等)失效；主动失焦
@@ -551,25 +608,36 @@ export default function ResultTable({
     window.getSelection()?.removeAllRanges()
     setFocusedCell(null)   // 选行与选单元格互斥
     setCellSel(null)
+    cellDragRef.current = false
+    pendingCellDragFocusRef.current = null
     if (e.shiftKey && lastClickedRow.current !== null) {
+      rowDragRef.current = null
+      rowDragFocusRef.current = null
+      pendingRowDragFocusRef.current = null
+      setRowDragPreview(null)
       const a = parseInt(lastClickedRow.current, 10)
       if (!isNaN(a)) selectRowRange(a, absRow)
     } else if (e.ctrlKey || e.metaKey) {
-      setSelectedRows(prev => {
-        const n = new Set(prev)
-        n.has(String(absRow)) ? n.delete(String(absRow)) : n.add(String(absRow))
-        return n
-      })
+      rowDragRef.current = null
+      rowDragFocusRef.current = null
+      pendingRowDragFocusRef.current = null
+      setRowDragPreview(null)
+      setSelectedRows(prev => toggleResultRowSelection(prev, String(absRow), visibleIndex))
       lastClickedRow.current = String(absRow)
     } else {
-      setSelectedRows(new Set([String(absRow)]))
+      setSelectedRows(singleResultRowSelection(String(absRow)))
       lastClickedRow.current = String(absRow)
-      rowDragRef.current = { anchor: absRow }
+      rowDragRef.current = { anchorVisible: visibleIndex }
+      rowDragFocusRef.current = visibleIndex
+      setRowDragPreview({ start: visibleIndex, end: visibleIndex })
     }
   }, [selectRowRange])
-  const onRownumEnter = useCallback((absRow: number) => {
-    if (rowDragRef.current) selectRowRange(rowDragRef.current.anchor, absRow)
-  }, [selectRowRange])
+  const onRownumEnter = useCallback((_absRow: number, visibleIndex: number) => {
+    if (!rowDragRef.current) return
+    rowDragFocusRef.current = visibleIndex
+    pendingRowDragFocusRef.current = visibleIndex
+    schedulePointerSelection()
+  }, [])
 
   // 行内编辑（双击 → 暂存 update）
   const [editing, setEditing] = useState<{ absRow: number; col: number; val: string; initialVal: string } | null>(null)
@@ -596,7 +664,12 @@ export default function ResultTable({
   const [focusedCell, setFocusedCell] = useState<{ absRow: number; col: number } | null>(null)
   // 单元格矩形区域选择（按可视行/列位置 r/v）：鼠标划过即框选；整行用左侧窄边 gutter
   const [cellSel, setCellSel] = useState<{ a: { r: number; v: number }; f: { r: number; v: number } } | null>(null)
-  const cellDragRef = useRef(false)
+  const cellSelectionBounds = useMemo(() => cellSel ? {
+    r0: Math.min(cellSel.a.r, cellSel.f.r),
+    r1: Math.max(cellSel.a.r, cellSel.f.r),
+    v0: Math.min(cellSel.a.v, cellSel.f.v),
+    v1: Math.max(cellSel.a.v, cellSel.f.v),
+  } : null, [cellSel])
   // 供原生 copy 事件读取当前可视行/列（避免在其 deps 里引用尚未声明的 pageRows）
   const pageRowsRef = useRef<(string | null)[][]>([])
   const colOrderRef = useRef<number[]>([])
@@ -613,11 +686,30 @@ export default function ResultTable({
     }
     return lines.join('\n')
   }
+  async function copyCellSelection(sel: { a: { r: number; v: number }; f: { r: number; v: number } }) {
+    const r0 = Math.min(sel.a.r, sel.f.r), r1 = Math.max(sel.a.r, sel.f.r)
+    const v0 = Math.min(sel.a.v, sel.f.v), v1 = Math.max(sel.a.v, sel.f.v)
+    const rowCount = r1 - r0 + 1
+    const columnCount = v1 - v0 + 1
+    const text = rowCount > ASYNC_COPY_ROW_THRESHOLD || rowCount * columnCount > 20_000
+      ? await formatIndexedRowsInChunks(rowCount, offset => {
+          const row = pageRowsRef.current[r0 + offset]
+          if (!row) return ''
+          const values: string[] = []
+          for (let v = v0; v <= v1; v++) values.push(row[colOrderRef.current[v]] ?? '')
+          return values.join('\t')
+        })
+      : cellSelToTsv(sel)
+    if (await copyText(text)) toast.success('已复制选中单元格')
+  }
+  function cellSelectionNeedsAsync(sel: { a: { r: number; v: number }; f: { r: number; v: number } }) {
+    const rowCount = Math.abs(sel.a.r - sel.f.r) + 1
+    const columnCount = Math.abs(sel.a.v - sel.f.v) + 1
+    return rowCount > ASYNC_COPY_ROW_THRESHOLD || rowCount * columnCount > 20_000
+  }
   const cellInSel = (r: number, v: number) => {
-    if (!cellSel) return false
-    const r0 = Math.min(cellSel.a.r, cellSel.f.r), r1 = Math.max(cellSel.a.r, cellSel.f.r)
-    const v0 = Math.min(cellSel.a.v, cellSel.f.v), v1 = Math.max(cellSel.a.v, cellSel.f.v)
-    return r >= r0 && r <= r1 && v >= v0 && v <= v1
+    const bounds = cellSelectionBounds
+    return bounds !== null && r >= bounds.r0 && r <= bounds.r1 && v >= bounds.v0 && v <= bounds.v1
   }
 
   // 新增行 — 暂存 insert 的行内编辑
@@ -633,7 +725,7 @@ export default function ResultTable({
     setEditing(null)
     setInsertEditing(null)
     setStagedChanges([])
-    setSelectedRows(new Set())
+    setSelectedRows(emptyResultRowSelection())
     setFilterText('')
     setFilterCol(-1)
     setSortCol(-1)
@@ -643,6 +735,10 @@ export default function ResultTable({
     setGridScrollTop(0)
     tableScrollRef.current?.scrollTo({ top: 0 })
     lastClickedRow.current = null
+    setRowDragPreview(null)
+    rowDragRef.current = null
+    rowDragFocusRef.current = null
+    pendingRowDragFocusRef.current = null
   }, [result, connectionId, editCtx?.schema, editCtx?.table, dbResultDefaultView, dbResultFilterDefaultOpen])
   useEffect(() => { setSaveNeedsRefresh(false) }, [result, connectionId, editCtx?.schema, editCtx?.table])
   useEffect(() => {
@@ -652,7 +748,15 @@ export default function ResultTable({
     setRowMenu(null)
     setFormIdx(0)
     rowDragRef.current = null
+    rowDragFocusRef.current = null
+    pendingRowDragFocusRef.current = null
+    setRowDragPreview(null)
     cellDragRef.current = false
+    pendingCellDragFocusRef.current = null
+    if (pointerSelectionRaf.current !== null) {
+      cancelAnimationFrame(pointerSelectionRaf.current)
+      pointerSelectionRaf.current = null
+    }
   }, [filterText, filterCol, sortCol, sortAsc])
 
   // 关闭右键菜单（点击别处）
@@ -690,7 +794,7 @@ export default function ResultTable({
     if (!editCtx || !result || saveLifecycle.busy || saveNeedsRefresh) return
     setStagedChanges((prev) => {
       const next = [...prev]
-      for (const key of selectedRows) {
+      for (const key of iterateResultRowSelection(selectedRows)) {
         if (key.startsWith('insert-')) {
           // 删除暂存的 insert
           const idx = next.findIndex((c) => c.type === 'insert' && c.tempId === key)
@@ -711,7 +815,7 @@ export default function ResultTable({
       }
       return next
     })
-    setSelectedRows(new Set())
+    setSelectedRows(emptyResultRowSelection())
   }, [editCtx, result, selectedRows, getPkValues, saveLifecycle, saveNeedsRefresh])
 
   // 双击单元格 → 暂存 update（而非立即提交）
@@ -777,6 +881,7 @@ export default function ResultTable({
     const deletes = stagedChanges.filter((c): c is Extract<StagedChange, { type: 'delete' }> => c.type === 'delete')
     const updates = stagedChanges.filter((c): c is Extract<StagedChange, { type: 'update' }> => c.type === 'update')
     let dispatched = false
+    let commitReceiptShown = false
     setCommitting(true)
     const outcome = await saveLifecycle.run({
       confirm: () => requireProdConfirm(conn, `提交 ${stagedChanges.length} 项数据变更到 ${editCtx.schema}.${editCtx.table}`),
@@ -827,7 +932,9 @@ export default function ResultTable({
       },
       committed: () => {
         setStagedChanges([])
-        setSelectedRows(new Set())
+        setSelectedRows(emptyResultRowSelection())
+        commitReceiptShown = true
+        toast.success('已提交变更，正在刷新结果')
       },
       followUp: async () => {
       let archiveWarning: unknown
@@ -861,7 +968,7 @@ export default function ResultTable({
     })
     if (outcome.status === 'committed') {
       if (outcome.warning) toast.warning('数据已提交，但刷新或本地记录失败；请刷新核对，勿重复提交：' + String(outcome.warning))
-      else toast.success('已提交变更')
+      else if (!commitReceiptShown) toast.success('已提交变更')
     } else if (outcome.status === 'failed') {
       if (dispatched && isCurrent()) setSaveNeedsRefresh(true)
       toast.error((dispatched ? '保存未获成功确认，请先刷新核对数据库后再编辑，勿直接重试：' : '提交失败：') + String(outcome.error))
@@ -874,7 +981,7 @@ export default function ResultTable({
   const rollbackAll = useCallback(() => {
     if (saveLifecycle.busy) return
     setStagedChanges([])
-    setSelectedRows(new Set())
+    setSelectedRows(emptyResultRowSelection())
   }, [])
 
   // ──────────────────────────────────────────────
@@ -882,13 +989,13 @@ export default function ResultTable({
   // ──────────────────────────────────────────────
   // 选中行的数据（按行号升序）
   const selectedRowData = useCallback(() => {
-    const idxs = [...selectedRows].map(k => parseInt(k, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b)
+    const idxs = [...iterateResultRowSelection(selectedRows)].map(k => parseInt(k, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b)
     return idxs.map(i => result?.rows[i]).filter((row): row is (string | null)[] => !!row)
   }, [selectedRows, result])
 
   // 生成选中行文本（多格式），不写剪贴板
   const buildRowsText = useCallback((fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md'): string => {
-    if (!result || selectedRows.size === 0) return ''
+    if (!result || resultRowSelectionSize(selectedRows) === 0) return ''
     const rows = selectedRowData()
     if (!rows.length) return ''
     const cols = result.columns
@@ -904,12 +1011,54 @@ export default function ResultTable({
     return [h, d, ...rows.map(r => `| ${r.map(v => (v ?? 'NULL').replace(/\|/g, '\\|')).join(' | ')} |`)].join('\n')
   }, [selectedRowData, result, editCtx, resultSql])
 
+  const buildRowsTextAsync = useCallback(async (fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md'): Promise<string> => {
+    if (!result || resultRowSelectionSize(selectedRows) === 0) return ''
+    const indices = await collectSortedRowIndices(iterateResultRowSelection(selectedRows), result.rows.length)
+    if (indices.length === 0) return ''
+    const columns = result.columns
+    const rowAt = (index: number) => result.rows[indices[index]] ?? []
+    if (fmt === 'tsv') {
+      return formatIndexedRowsInChunks(indices.length, index => rowAt(index).map(value => value ?? '').join('\t'))
+    }
+    if (fmt === 'csv') {
+      const body = await formatIndexedRowsInChunks(indices.length, index => rowAt(index).map(csvEscape).join(','))
+      return `${columns.map(csvEscape).join(',')}\n${body}`
+    }
+    if (fmt === 'json') {
+      const formatObject = (index: number) => JSON.stringify(
+        Object.fromEntries(columns.map((column, columnIndex) => [column, rowAt(index)[columnIndex]])),
+        null,
+        2,
+      )
+      if (indices.length === 1) return formatObject(0)
+      const objects = await formatIndexedRowsInChunks(indices.length, index =>
+        formatObject(index).split('\n').map(line => `  ${line}`).join('\n'),
+        ',\n',
+      )
+      return `[\n${objects}\n]`
+    }
+    if (fmt === 'sql') {
+      const tableName = editCtx ? resultSql.tableRef(editCtx.schema, editCtx.table) : 'your_table'
+      return formatIndexedRowsInChunks(indices.length, index =>
+        resultSql.buildInsertSql(tableName, columns, rowAt(index)),
+      )
+    }
+    const header = `| ${columns.join(' | ')} |\n| ${columns.map(() => '---').join(' | ')} |\n`
+    const body = await formatIndexedRowsInChunks(indices.length, index =>
+      `| ${rowAt(index).map(value => (value ?? 'NULL').replace(/\|/g, '\\|')).join(' | ')} |`,
+    )
+    return `${header}${body}`
+  }, [selectedRows, result, editCtx, resultSql])
+
   // 复制选中行（写剪贴板 + 提示）——供右键菜单/导出菜单显式调用
-  const copyRows = useCallback((fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md') => {
-    const text = buildRowsText(fmt)
+  const copyRows = useCallback(async (fmt: 'tsv' | 'csv' | 'json' | 'sql' | 'md') => {
+    const selectedCount = resultRowSelectionSize(selectedRows)
+    const text = selectedCount > ASYNC_COPY_ROW_THRESHOLD
+      ? await buildRowsTextAsync(fmt)
+      : buildRowsText(fmt)
     if (!text) return
-    navigator.clipboard.writeText(text).then(() => toast.success(`已复制 ${selectedRows.size} 行`)).catch(() => {})
-  }, [buildRowsText, selectedRows])
+    if (await copyText(text)) toast.success(`已复制 ${selectedCount} 行`)
+  }, [buildRowsText, buildRowsTextAsync, selectedRows])
 
   // 复制当前结果集（包含列名）。过滤/排序后按当前可见结果复制，避免用户
   // 误以为工具栏按钮只复制当前虚拟滚动窗口中的几行。
@@ -918,10 +1067,10 @@ export default function ResultTable({
     const tsvCell = (value: string) => /[\t\n\r"]/.test(value)
       ? `"${value.replace(/"/g, '""')}"`
       : value
-    const text = [
-      result.columns.map(tsvCell).join('\t'),
-      ...filteredRows.map(row => row.map(v => tsvCell(v ?? '')).join('\t')),
-    ].join('\n')
+    const body = await formatIndexedRowsInChunks(filteredRows.length, index =>
+      filteredRows[index].map(value => tsvCell(value ?? '')).join('\t'),
+    )
+    const text = `${result.columns.map(tsvCell).join('\t')}\n${body}`
     if (await copyText(text)) toast.success(`已复制全部 ${filteredRows.length} 行`)
     else toast.error('复制失败，请检查剪贴板权限')
   }, [result, filteredRows])
@@ -934,16 +1083,24 @@ export default function ResultTable({
         inputSelection: false,
         editorOrInput: isInEditorOrInput(e.target),
         textSelection: hasWindowTextSelection(),
-        selectedRows: selectedRows.size > 0,
+        selectedRows: resultRowSelectionSize(selectedRows) > 0,
         cellSelection: Boolean(cellSel),
         focusedCell: Boolean(focusedCell),
       })
       if (mode === 'ignore-editor' || mode === 'text-selection') return
       if (mode === 'rows') {
+        const selectedCount = resultRowSelectionSize(selectedRows)
+        if (selectedCount > ASYNC_COPY_ROW_THRESHOLD) {
+          e.preventDefault()
+          void copyRows(viewMode === 'json' ? 'json' : 'tsv')
+          return
+        }
         const t = buildRowsText(viewMode === 'json' ? 'json' : 'tsv')
-        if (t) { e.preventDefault(); e.clipboardData?.setData('text/plain', t); toast.success(`已复制 ${selectedRows.size} 行`) }
+        if (t) { e.preventDefault(); e.clipboardData?.setData('text/plain', t); toast.success(`已复制 ${selectedCount} 行`) }
       } else if (mode === 'cells' && cellSel) {
-        e.preventDefault(); e.clipboardData?.setData('text/plain', cellSelToTsv(cellSel)); toast.success('已复制选中单元格')
+        e.preventDefault()
+        if (cellSelectionNeedsAsync(cellSel)) void copyCellSelection(cellSel)
+        else { e.clipboardData?.setData('text/plain', cellSelToTsv(cellSel)); toast.success('已复制选中单元格') }
       } else if (mode === 'focused-cell' && focusedCell && result) {
         e.preventDefault()
         e.clipboardData?.setData('text/plain', result.rows[focusedCell.absRow]?.[focusedCell.col] ?? '')
@@ -952,13 +1109,13 @@ export default function ResultTable({
     }
     document.addEventListener('copy', onCopy)
     return () => document.removeEventListener('copy', onCopy)
-  }, [selectedRows, focusedCell, cellSel, result, viewMode, buildRowsText])
+  }, [selectedRows, focusedCell, cellSel, result, viewMode, buildRowsText, copyRows])
 
   // 行号栏右键 → 行菜单
   const onRowCtxMenu = useCallback((e: React.MouseEvent, absRow: number) => {
     e.preventDefault(); e.stopPropagation()
-    if (!selectedRows.has(String(absRow))) {
-      setSelectedRows(new Set([String(absRow)]))
+    if (!isResultRowSelected(selectedRows, String(absRow))) {
+      setSelectedRows(singleResultRowSelection(String(absRow)))
       lastClickedRow.current = String(absRow)
     }
     setRowMenu({ x: e.clientX, y: e.clientY }); setRowMenuSub(null)
@@ -975,7 +1132,7 @@ export default function ResultTable({
       }
     },
     tableAddRow:   () => { if (editCtx) addInsertRow() },
-    tableDelRow:   () => { if (editCtx && selectedRows.size > 0) deleteSelectedRows() },
+    tableDelRow:   () => { if (editCtx && resultRowSelectionSize(selectedRows) > 0) deleteSelectedRows() },
     tableCommit:   () => { if (stagedChanges.length > 0) commitAll() },
     tableRowDetail: () => {
       if (!filteredRows.length) return
@@ -991,8 +1148,8 @@ export default function ResultTable({
     tableCopyRow: () => {
       if (copyInputSelection()) return
       if (isInEditorOrInput()) return
-      if (selectedRows.size > 0) { copyRows(viewMode === 'json' ? 'json' : 'tsv'); return }
-      if (cellSel) { navigator.clipboard.writeText(cellSelToTsv(cellSel)).then(() => toast.success('已复制选中单元格')).catch(() => {}); return }
+      if (resultRowSelectionSize(selectedRows) > 0) { copyRows(viewMode === 'json' ? 'json' : 'tsv'); return }
+      if (cellSel) { void copyCellSelection(cellSel); return }
       if (focusedCell && result) {
         const row = result.rows[focusedCell.absRow] ?? []
         navigator.clipboard.writeText(row.map(v => v ?? '').join('\t')).then(() => toast.success('已复制整行')).catch(() => {})
@@ -1001,7 +1158,7 @@ export default function ResultTable({
       if (copyWindowSelection()) return
     },
     tableCopyInsert: () => {
-      if (selectedRows.size > 0) { copyRows('sql'); return }
+      if (resultRowSelectionSize(selectedRows) > 0) { copyRows('sql'); return }
       if (isInEditorOrInput()) return
       if (!focusedCell || !result) return
       const row = result.rows[focusedCell.absRow] ?? []
@@ -1030,6 +1187,9 @@ export default function ResultTable({
       bottomPad: Math.max(0, (rowCount - end) * GRID_ROW_HEIGHT),
     }
 	  }, [resultView, gridScrollTop, gridViewportH])
+  const rowDragPreviewRange = rowDragPreview
+    ? { start: Math.min(rowDragPreview.start, rowDragPreview.end), end: Math.max(rowDragPreview.start, rowDragPreview.end) }
+    : null
   const gridTableWidth = 6 + colOrder.reduce((sum, ci) => sum + (colWidths.get(ci) ?? GRID_DEFAULT_COL_WIDTH), 0)
 
   // Mod+A：全选当前结果区所有单元格（仅激活标签响应；编辑器/输入框内不拦）
@@ -1039,7 +1199,7 @@ export default function ResultTable({
       if (isInEditorOrInput(e.target)) return
       if (pageRows.length === 0 || colOrder.length === 0) return
       e.preventDefault()
-      setSelectedRows(new Set())
+      setSelectedRows(emptyResultRowSelection())
       setFocusedCell(null)
       setCellSel({ a: { r: 0, v: 0 }, f: { r: pageRows.length - 1, v: colOrder.length - 1 } })
     }
@@ -1058,18 +1218,18 @@ export default function ResultTable({
         inputSelection: false,
         editorOrInput: isInEditorOrInput(e.target),
         textSelection: textSelectionOutsideGrid() || hasWindowTextSelection(),
-        selectedRows: selectedRows.size > 0,
+        selectedRows: resultRowSelectionSize(selectedRows) > 0,
         cellSelection: Boolean(cellSel),
         focusedCell: Boolean(focusedCell),
       })
       if (mode === 'ignore-editor' || mode === 'text-selection') return
       if (mode === 'rows') {
-        const t = buildRowsText(viewMode === 'json' ? 'json' : 'tsv')
-        if (t) { e.preventDefault(); navigator.clipboard.writeText(t).then(() => toast.success(`已复制 ${selectedRows.size} 行`)).catch(() => {}) }
+        e.preventDefault()
+        void copyRows(viewMode === 'json' ? 'json' : 'tsv')
         return
       }
       if (mode === 'cells' && cellSel) {
-        e.preventDefault(); navigator.clipboard.writeText(cellSelToTsv(cellSel)).then(() => toast.success('已复制选中单元格')).catch(() => {})
+        e.preventDefault(); void copyCellSelection(cellSel)
         return
       }
       if (mode === 'focused-cell' && focusedCell && result) {
@@ -1079,7 +1239,7 @@ export default function ResultTable({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, selectedRows, focusedCell, cellSel, result, viewMode, buildRowsText])
+  }, [active, selectedRows, focusedCell, cellSel, result, viewMode, copyRows])
 
   const insertRows = useMemo(
     () => stagedChanges.filter((c) => c.type === 'insert') as Extract<StagedChange, { type: 'insert' }>[],
@@ -1105,17 +1265,9 @@ export default function ResultTable({
   // ──────────────────────────────────────────────
   const exportResult = useCallback(async (format: 'csv' | 'json' | 'sql' | 'md' | 'xlsx') => {
     if (!result || result.rows.length === 0) return
-    const selectedIndices = exportOnlySelected && selectedRows.size > 0
-      ? [...selectedRows].map(key => Number.parseInt(key, 10)).filter(index => Number.isSafeInteger(index) && index >= 0 && index < result.rows.length).sort((a, b) => a - b)
-      : null
-    const totalRows = selectedIndices?.length ?? result.rows.length
-    const exportRows = function* (): Generator<(string | null)[]> {
-      if (selectedIndices) {
-        for (const index of selectedIndices) yield result.rows[index]
-      } else {
-        yield* result.rows
-      }
-    }
+    const selectedCount = resultRowSelectionSize(selectedRows)
+    const selectedOnly = exportOnlySelected && selectedCount > 0
+    const totalRows = selectedOnly ? selectedCount : result.rows.length
     try {
       const { save } = await import('@tauri-apps/plugin-dialog')
       const path = await save({
@@ -1130,6 +1282,16 @@ export default function ResultTable({
         totalRows,
         message: format === 'xlsx' ? '正在生成 Excel 文件…' : '正在生成导出文件…',
         run: async taskId => {
+          const selectedIndices = selectedOnly
+            ? await collectSortedRowIndices(iterateResultRowSelection(selectedRows), result.rows.length)
+            : null
+          const exportRows = function* (): Generator<(string | null)[]> {
+            if (selectedIndices) {
+              for (const index of selectedIndices) yield result.rows[index]
+            } else {
+              yield* result.rows
+            }
+          }
           const { invoke } = await import('@tauri-apps/api/core')
           const exportId = `result${taskId.replace(/[^A-Za-z0-9]/g, '')}`
           if (format === 'xlsx') {
@@ -1334,12 +1496,12 @@ export default function ResultTable({
   }
 
   const hasEditable = !!editCtx
-  const selectedCount = selectedRows.size
+  const selectedCount = resultRowSelectionSize(selectedRows)
 
 
   // 行内详情目标行：优先聚焦单元格所在行，否则首个选中行
   const detailSourceRow = focusedCell?.absRow ?? (() => {
-    for (const k of selectedRows) { const n = parseInt(k, 10); if (!isNaN(n)) return n }
+    for (const k of iterateResultRowSelection(selectedRows)) { const n = parseInt(k, 10); if (!isNaN(n)) return n }
     return null
   })()
   const detailRow = detailSourceRow === null ? null : visibleIndexOf(resultView, detailSourceRow)
@@ -1464,7 +1626,7 @@ export default function ResultTable({
       </div>
       ) : (
     <div className="result-table-scroll" ref={tableScrollRef} onScroll={onGridScroll}
-      onMouseDown={e => { if (e.target === e.currentTarget) { setCellSel(null); setFocusedCell(null); setSelectedRows(new Set()) } }}>
+      onMouseDown={e => { if (e.target === e.currentTarget) { setCellSel(null); setFocusedCell(null); setSelectedRows(emptyResultRowSelection()) } }}>
 	        <table className="result-table" style={{ width: gridTableWidth, minWidth: gridTableWidth }}>
           <colgroup>
             <col style={{ width: 6, minWidth: 6 }} />
@@ -1524,7 +1686,8 @@ export default function ResultTable({
             {virtualGrid.rows.map(({ row, absRow, visibleIndex }) => {
               const rowKey = String(absRow)
               const isDeleted = deletedAbsRows.has(absRow)
-              const isSelected = selectedRows.has(rowKey)
+            const isSelected = isResultRowSelected(selectedRows, rowKey)
+                || Boolean(rowDragPreviewRange && visibleIndex >= rowDragPreviewRange.start && visibleIndex <= rowDragPreviewRange.end)
 
               return (
                 <tr
@@ -1534,10 +1697,10 @@ export default function ResultTable({
                   <td
                     className="result-td result-td--rownum result-td--gutter"
                     data-tip="点击/拖拽选择行 · 双击查看详情 · 右键更多"
-                    onMouseDown={(e) => onRownumMouseDown(absRow, e)}
-                    onMouseEnter={() => onRownumEnter(absRow)}
+                    onMouseDown={(e) => onRownumMouseDown(absRow, visibleIndex, e)}
+                    onMouseEnter={() => onRownumEnter(absRow, visibleIndex)}
                     onDoubleClick={() => showForm(visibleIndex)}
-                    onContextMenu={(e) => onRowCtxMenu(e, absRow)}
+              onContextMenu={(e) => onRowCtxMenu(e, absRow)}
                   />
                   {/* 行号栏只留窄间隔，不显示序号 */}
                   {colOrder.map((ci, vi) => {
@@ -1612,7 +1775,7 @@ export default function ResultTable({
 
             {/* 暂存的 insert 行 */}
             {insertRows.map((ins) => {
-              const isSelected = selectedRows.has(ins.tempId)
+              const isSelected = isResultRowSelected(selectedRows, ins.tempId)
               return (
                 <tr
                   key={ins.tempId}
@@ -1727,7 +1890,7 @@ export default function ResultTable({
         <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 12 }}>
           <span className="result-statusbar__info">
             {selectedCount === 1
-              ? `第 ${parseInt([...selectedRows][0], 10) + 1} 行 共 ${result.rows.length} 行`
+              ? `第 ${parseInt(iterateResultRowSelection(selectedRows).next().value ?? '0', 10) + 1} 行 共 ${result.rows.length} 行`
               : selectedCount > 1
               ? `选中 ${selectedCount} 行 共 ${result.rows.length} 行`
               : focusedCell
@@ -1855,9 +2018,9 @@ export default function ResultTable({
       {rowMenu && createPortal(
         <div className="cell-ctx-menu" style={{ position: 'fixed', left: Math.min(rowMenu.x, window.innerWidth - 220), top: Math.min(rowMenu.y, window.innerHeight - 240), zIndex: 9999 }}
           onMouseDown={(e) => e.stopPropagation()}>
-          <div className="cell-ctx-menu__hint">已选 {selectedRows.size} 行</div>
-          <button className="cell-ctx-menu__item" onClick={() => {
-            const first = selectedRowData().length ? [...selectedRows].map(k => parseInt(k, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b)[0] : null
+          <div className="cell-ctx-menu__hint">已选 {resultRowSelectionSize(selectedRows)} 行</div>
+          <button className="cell-ctx-menu__item" onClick={async () => {
+            const first = (await collectSortedRowIndices(iterateResultRowSelection(selectedRows), result?.rows.length ?? 0))[0] ?? null
             if (first != null) showForm(Math.max(0, visibleIndexOf(resultView, first)))
             setRowMenu(null)
           }}>查看行详情</button>

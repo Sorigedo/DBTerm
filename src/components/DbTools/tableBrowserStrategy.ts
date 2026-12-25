@@ -384,3 +384,14 @@ export function selectTableBrowserStrategy(connType?: ConnType | string): TableB
   if (connType?.toLowerCase() === 'oracle') return ORACLE
   return (connType ? STRATEGIES[connType as ConnType] : undefined) ?? UNSUPPORTED
 }
+
+export type TemporalKind = 'date' | 'time' | 'datetime'
+
+export function temporalKind(connType: string, type = ''): TemporalKind | undefined {
+  const name = type.trim().toLowerCase().replace(/^nullable\((.*)\)$/, '$1')
+  if (connType === 'sqlServer' && /^timestamp\b/.test(name)) return // rowversion
+  if (/^date\b/.test(name)) return connType === 'oracle' ? 'datetime' : 'date'
+  if (/^date32\b/.test(name)) return 'date'
+  if (/^(time|time64|timetz)\b/.test(name)) return 'time'
+  if (/^(datetime|datetime2|datetime64|datetimeoffset|smalldatetime|timestamp|timestamptz)\b/.test(name)) return 'datetime'
+}

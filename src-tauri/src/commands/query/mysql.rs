@@ -37,29 +37,33 @@ pub(super) fn validate_inline_edit(engine: Option<&str>, kind: &str) -> Result<(
     Ok(())
 }
 
-pub(super) async fn require_atomic_table(
+async fn lock_table_metadata(
     conn: &mut sqlx::mysql::MySqlConnection,
     schema: &str,
     table: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let schema = if schema.is_empty() {
         sqlx::query_scalar::<_, Option<String>>("SELECT DATABASE()")
             .fetch_one(&mut *conn).await.map_err(|e| format!("读取当前数据库失败: {e}"))?
             .ok_or_else(|| "未选定数据库，已拒绝写入".to_string())?
     } else { schema.to_string() };
     let target = format!("{}.{}", quote_ident(&schema), quote_ident(table));
-    sqlx::query(&format!("SELECT * FROM {target} LIMIT 0"))
-        .execute(&mut *conn).await.map_err(|e| format!("取得表元数据锁失败，已拒绝写入: {e}"))?;
+    // 只有已转义的标识符，无绑定值，直接执行以省去一次预处理往返。
+    sqlx::Executor::execute(&mut *conn, format!("SELECT * FROM {target} LIMIT 0").as_str()).await.map_err(|e| format!("取得表元数据锁失败，已拒绝写入: {e}"))?;
+    Ok(schema)
+}
+
+pub(super) async fn require_atomic_table(
+    conn: &mut sqlx::mysql::MySqlConnection,
+    schema: &str,
+    table: &str,
+) -> Result<(), String> {
+    let schema = lock_table_metadata(conn, schema, table).await?;
     let (engine, kind): (Option<String>, String) = sqlx::query_as(
         "SELECT CAST(ENGINE AS CHAR), CAST(TABLE_TYPE AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?")
         .bind(&schema).bind(table).fetch_one(&mut *conn).await
         .map_err(|e| format!("核验表引擎失败，已拒绝写入: {e}"))?;
     validate_inline_edit(engine.as_deref(), &kind)?;
-    let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode").fetch_one(&mut *conn).await
-        .map_err(|e| format!("核验严格模式失败，已拒绝写入: {e}"))?;
-    if !mode.split(',').any(|mode| matches!(mode, "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES")) {
-        return Err("当前连接未开启严格 SQL 模式，无法防止数据静默截断，已拒绝写入".into());
-    }
     Ok(())
 }
 
@@ -513,7 +517,8 @@ pub(super) fn admin_query(
     owner_id: String,
     start: Instant,
     context: Option<MysqlStatementContext>,
-) -> futures::future::BoxFuture<'static, Result<QueryResult, String>> {
+    mut rows_sink: Option<&mut super::QueryRowSink>,
+) -> futures::future::BoxFuture<'_, Result<QueryResult, String>> {
     Box::pin(async move {
         use sqlx::{Column, Executor, Row};
         if let Some(db) = database.as_deref().filter(|s| !s.is_empty()) {
@@ -534,7 +539,7 @@ pub(super) fn admin_query(
             let mut data = Vec::new();
             let mut affected = 0u64;
             let mut saw_result = false;
-            let mut budget = super::super::query_result_budget::ResultBudget::default();
+            let mut streamed_rows = 0u64;
             for statement in statements {
                 let head = super::strip_leading_comments(&statement).trim_start().to_uppercase();
                 let returns_rows = super::is_query_stmt(&statement)
@@ -544,14 +549,17 @@ pub(super) fn admin_query(
                     use futures::TryStreamExt;
                     while let Some(row) = stream.try_next().await.map_err(|e| format!("执行失败: {e}"))? {
                         if columns.is_empty() { columns = row.columns().iter().map(|c| c.name().to_string()).collect(); }
-                        budget.start_row()?;
                         let mut decoded = Vec::new();
                         for i in 0..row.columns().len() {
                             let cell = super::mysql_cell(&row, i);
-                            budget.cell(cell.as_deref())?;
                             decoded.push(cell);
                         }
-                        data.push(decoded);
+                        if let Some(sink) = rows_sink.as_deref_mut() {
+                            sink.push(decoded).await?;
+                            streamed_rows = streamed_rows.saturating_add(1);
+                        } else {
+                            data.push(decoded);
+                        }
                         saw_result = true;
                     }
                     drop(stream);
@@ -570,7 +578,7 @@ pub(super) fn admin_query(
                     affected = affected.saturating_add(result.rows_affected());
                 }
             }
-            let row_count = data.len() as u64;
+            let row_count = if rows_sink.is_some() { streamed_rows } else { data.len() as u64 };
             Ok(QueryResult { columns, rows: data,
                 rows_affected: if saw_result { row_count } else { affected },
                 execution_time_ms: start.elapsed().as_millis() as u64,
@@ -593,6 +601,7 @@ pub(super) async fn execute_context_request(
     cancel_token: Option<String>,
     context: Option<MysqlStatementContext>,
     validate_only: Option<bool>,
+    rows_sink: Option<&mut super::QueryRowSink>,
 ) -> Result<QueryResult, String> {
     if validate_only == Some(true) {
         return context_validate_only(context.as_ref());
@@ -613,11 +622,20 @@ pub(super) async fn execute_context_request(
         config.id.clone(),
         std::time::Instant::now(),
         Some(context),
+        rows_sink,
     )
     .await
 }
 
 pub(super) async fn query(config: &ConnConfig, password: Option<&str>, sql: &str, cancel_token: Option<&str>) -> Result<QueryResult, String> {
+    query_inner(config, password, sql, cancel_token, None).await
+}
+
+pub(super) async fn query_with_sink(config: &ConnConfig, password: Option<&str>, sql: &str, cancel_token: Option<&str>, rows_sink: &mut super::QueryRowSink) -> Result<QueryResult, String> {
+    query_inner(config, password, sql, cancel_token, Some(rows_sink)).await
+}
+
+async fn query_inner(config: &ConnConfig, password: Option<&str>, sql: &str, cancel_token: Option<&str>, mut rows_sink: Option<&mut super::QueryRowSink>) -> Result<QueryResult, String> {
     use sqlx::Column;
     let tagged = super::tag_sql(sql);
     let pool = pool(config, password).await?;
@@ -625,7 +643,7 @@ pub(super) async fn query(config: &ConnConfig, password: Option<&str>, sql: &str
     if needs_text_protocol(sql) {
         let conn = pool.acquire().await.map_err(|e| format!("获取连接失败: {e}"))?.detach();
         let start = Instant::now();
-        return admin_query(conn, None, tagged, config.database.clone(), cancel_token.map(str::to_string), config.id.clone(), start, None).await;
+        return admin_query(conn, None, tagged, config.database.clone(), cancel_token.map(str::to_string), config.id.clone(), start, None, rows_sink).await;
     }
 
     let mut conn = super::QueryLease::new(pool.acquire().await.map_err(|e| format!("获取连接失败: {e}"))?);
@@ -641,8 +659,8 @@ pub(super) async fn query(config: &ConnConfig, password: Option<&str>, sql: &str
     let (_abort_guard, abort_rx) = registration.map_or((None, None), |(guard, rx)| (Some(guard), Some(rx)));
     let run = async {
         if super::is_query_stmt(sql) {
-            let (mut columns, data) = super::collect_query_rows(
-                sqlx::query(&tagged).fetch(&mut *conn), cell,
+            let (mut columns, data) = super::collect_query_rows_with_sink(
+                sqlx::query(&tagged).fetch(&mut *conn), cell, rows_sink.as_deref_mut(),
             ).await?;
             if columns.is_empty() {
                 use sqlx::Executor;
@@ -678,8 +696,18 @@ pub(super) async fn query(config: &ConnConfig, password: Option<&str>, sql: &str
 }
 
 pub(crate) fn cell(row: &sqlx::mysql::MySqlRow, i: usize) -> Option<String> {
-    use sqlx::Row;
-    if matches!(row.try_get::<Option<String>, _>(i), Ok(None)) { return None; }
+    use sqlx::{Column, Decode, Row, TypeInfo, ValueRef};
+    let Ok(raw) = row.try_get_raw(i) else { return Some("(bin)".into()); };
+    if raw.is_null() {
+        // SQLx 将二进制协议的零日期也标为 NULL，但它仍有一个长度为 0 的日期包。
+        let kind = row.column(i).type_info().name();
+        if matches!(kind, "DATE" | "DATETIME" | "TIMESTAMP")
+            && matches!(<&[u8] as Decode<sqlx::MySql>>::decode(raw), Ok([0]))
+        {
+            return Some(if kind == "DATE" { "0000-00-00" } else { "0000-00-00 00:00:00" }.into());
+        }
+        return None;
+    }
     None
         .or_else(|| row.try_get::<i8,  _>(i).ok().map(|v| v.to_string()))
         .or_else(|| row.try_get::<i16, _>(i).ok().map(|v| v.to_string()))
@@ -1009,9 +1037,33 @@ pub(super) async fn update_cells(
     let (mut conn, _tunnel) = connect(config, password).await?;
     let mut tx = conn.begin().await.map_err(|e| e.to_string())?;
     let result: Result<(), String> = async {
-        require_atomic_table(&mut tx, schema, table).await?;
+        let database = lock_table_metadata(&mut tx, schema, table).await?;
         let target = if schema.is_empty() { quote_ident(table) }
             else { format!("{}.{}", quote_ident(schema), quote_ident(table)) };
+        // 同一事务已持有元数据锁，按本批涉及的列一次读取类型和生成列标记。
+        let columns: std::collections::BTreeSet<_> = changes.iter()
+            .flat_map(|change| change.columns.iter().chain(&change.pk_columns)).collect();
+        let mut metadata = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT CAST(t.ENGINE AS CHAR), CAST(t.TABLE_TYPE AS CHAR), CAST(c.COLUMN_NAME AS CHAR), \
+                    CAST(c.DATA_TYPE AS CHAR), CAST(c.EXTRA AS CHAR) \
+             FROM information_schema.TABLES t JOIN information_schema.COLUMNS c \
+               ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME \
+             WHERE t.TABLE_SCHEMA=");
+        metadata.push_bind(&database).push(" AND t.TABLE_NAME=").push_bind(table);
+        if !columns.is_empty() && columns.len() <= 4096 {
+            metadata.push(" AND c.COLUMN_NAME IN (");
+            let mut names = metadata.separated(",");
+            for column in columns { names.push_bind(column); }
+            metadata.push(")");
+        }
+        let fields = metadata.build_query_as::<(Option<String>, String, String, String, String)>()
+            .fetch_all(&mut *tx).await.map_err(|e| format!("核验表引擎及列类型失败，已拒绝写入: {e}"))?;
+        if fields.is_empty() { return Err("无法读取表或列信息，已拒绝写入".into()); }
+        let mut column_meta = std::collections::HashMap::with_capacity(fields.len());
+        for (engine, table_type, name, kind, extra) in fields {
+            validate_inline_edit(engine.as_deref(), &table_type)?;
+            column_meta.insert(name, (kind, extra));
+        }
         for change in changes {
             let expected = super::validate_update_baseline(change)?;
             let (sql, predicate) = cell_update_sql(&target, change);
@@ -1038,14 +1090,15 @@ pub(super) async fn update_cells(
                 }
                 if cell(&rows[0], i) != *value { return Err(super::update_conflict()); }
             }
-            let schema_name = if schema.is_empty() {
-                sqlx::query_scalar::<_, String>("SELECT DATABASE()")
-                    .fetch_one(&mut *tx).await.map_err(|e| e.to_string())?
-            } else { schema.to_string() };
             for column in change.columns.iter().chain(&change.pk_columns) {
-                let (kind, extra): (String, String) = sqlx::query_as(
-                    "SELECT CAST(DATA_TYPE AS CHAR),CAST(EXTRA AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?"
-                ).bind(&schema_name).bind(table).bind(column).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+                // 列名大小写与元数据不一致时，沿用服务器的列名比较规则。
+                if !column_meta.contains_key(column) {
+                    let info = sqlx::query_as::<_, (String, String)>(
+                        "SELECT CAST(DATA_TYPE AS CHAR), CAST(EXTRA AS CHAR) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?"
+                    ).bind(&database).bind(table).bind(column).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+                    column_meta.insert(column.clone(), info);
+                }
+                let (kind, extra) = &column_meta[column];
                 if matches!(kind.as_str(), "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit") {
                     return Err("该字段显示值不能恢复精确并发基线，已拒绝覆盖；请使用显式 SQL".into());
                 }

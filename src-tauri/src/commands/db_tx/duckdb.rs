@@ -45,6 +45,14 @@ pub(super) async fn execute(
     execute_retained(handle, sql, None).await
 }
 
+pub(super) async fn execute_with_sink(
+    handle: Arc<AsyncMutex<DuckConnState>>,
+    sql: String,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    duckdb::execute_retained_with_sink(handle, sql, None, rows_sink).await
+}
+
 pub(super) async fn finish(
     handle: Arc<AsyncMutex<DuckConnState>>,
     commit: bool,

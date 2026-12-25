@@ -2318,11 +2318,86 @@ mod archive_tests {
         }
         writer.finish().unwrap();
 
+        let (compression, row_count, compressed_is_smaller, repeated_value_present) = {
+            let file = std::fs::File::open(&output).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            let mut sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
+            let compression = sheet.compression();
+            let compressed_size = sheet.compressed_size();
+            let uncompressed_size = sheet.size();
+            let mut xml = String::new();
+            sheet.read_to_string(&mut xml).unwrap();
+            (
+                compression,
+                xml.matches("<row r=\"").count(),
+                compressed_size < uncompressed_size,
+                xml.contains("repeated-export-value-"),
+            )
+        };
+        assert_eq!(compression, zip::CompressionMethod::Deflated);
+        assert_eq!(row_count, 33, "XLSX must contain the header and every data row");
+        assert!(compressed_is_smaller, "XLSX worksheet should be smaller after compression");
+        assert!(repeated_value_present);
+        std::fs::remove_file(output).ok();
+    }
+
+    #[test]
+    fn xlsx_writer_keeps_twenty_thousand_short_rows_compact() {
+        let id = unique_id("xlsx-20k-compact");
+        let output = std::env::temp_dir().join(format!("{id}.xlsx"));
+        let file = std::fs::File::create(&output).unwrap();
+        let mut writer = XlsxWriter::new(file).unwrap();
+        writer
+            .write_header(&[Some("id".into()), Some("value".into())])
+            .unwrap();
+        for index in 0..20_000 {
+            writer
+                .write_row(&[
+                    Some(format!("row{index:06}")),
+                    Some(format!("value-{index}")),
+                ])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let file_bytes = std::fs::metadata(&output).unwrap().len();
+        assert!(file_bytes < 4 * 1024 * 1024, "20,000 short rows produced {file_bytes} bytes");
         let file = std::fs::File::open(&output).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
-        let sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
+        let mut sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
         assert_eq!(sheet.compression(), zip::CompressionMethod::Deflated);
-        assert!(sheet.compressed_size() < sheet.size());
+        let compressed_size = sheet.compressed_size();
+        let uncompressed_size = sheet.size();
+        let mut xml = String::new();
+        sheet.read_to_string(&mut xml).unwrap();
+        assert!(compressed_size < uncompressed_size);
+        assert_eq!(xml.matches("<row r=\"").count(), 20_001);
+        assert!(xml.contains("row000000"));
+        assert!(xml.contains("value-19999"));
+        std::fs::remove_file(output).ok();
+    }
+
+    #[test]
+    fn xlsx_formula_like_strings_remain_text_cells() {
+        let output = std::env::temp_dir().join(format!("{}.xlsx", unique_id("xlsx-formula-text")));
+        let mut writer = XlsxWriter::new(std::fs::File::create(&output).unwrap()).unwrap();
+        writer.write_header(&[Some("value".into())]).unwrap();
+        for value in ["=1+1", "+SUM(A1)", "@SUM(A1)"] {
+            writer.write_row(&[Some(value.into())]).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        let mut sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        assert!(!sheet.contains("<f>"));
+        for value in ["=1+1", "+SUM(A1)", "@SUM(A1)"] {
+            assert!(sheet.contains(&format!("<t xml:space=\"preserve\">{value}</t>")));
+        }
         std::fs::remove_file(output).ok();
     }
 

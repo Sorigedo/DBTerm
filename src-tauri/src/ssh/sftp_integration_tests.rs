@@ -40,7 +40,8 @@ struct TestSftp {
 impl Default for TestSftp {
     fn default() -> Self {
         let mut attrs = FileAttributes::empty();
-        attrs.permissions = Some(0o755);
+        attrs.permissions = Some(0o100755);
+        attrs.mtime = Some(42);
         attrs.uid = Some(1000);
         attrs.gid = Some(1001);
         Self { read: false, files: HashMap::from([("/existing".into(), b"original".to_vec())]),
@@ -59,6 +60,12 @@ impl russh_sftp::server::Handler for TestSftp {
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         if !self.files.contains_key(&path) { return Err(StatusCode::NoSuchFile); }
         Ok(Attrs { id, attrs: self.attributes.get(&path).unwrap().clone() })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        let mut result = self.lstat(id, handle.clone()).await?;
+        result.attrs.size = Some(self.files[&handle].len() as u64);
+        Ok(result)
     }
 
     async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, Self::Error> {
@@ -198,6 +205,7 @@ async fn loopback_sftp_recovers_closed_channel_and_changed_configuration() {
         // closed SFTP channel rather than checking the SSH handle alone.
         assert_eq!(list_dir(&config, password, "/").await.unwrap().len(), 1);
         let (replacement, _) = acquire(&config, password).await.unwrap();
+        check_deployment_and_resume(&replacement.sftp).await;
         assert!(!Arc::ptr_eq(&old, &replacement));
 
         config.updated_at = 2;
@@ -363,4 +371,53 @@ async fn loopback_sftp_recovers_closed_channel_and_changed_configuration() {
     server.abort();
     invalidate(&config.id);
     result.expect("SFTP reconnect/config-change must finish without deadlocking");
+}
+
+async fn check_deployment_and_resume(sftp: &SftpSession) {
+    let root = std::env::temp_dir().join(format!("dbterm-deploy-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/code.php"), b"new").unwrap();
+    std::fs::write(root.join("src/.env.prod"), b"private").unwrap();
+    std::fs::write(root.join("debug.log"), b"private").unwrap();
+    let cancel = AtomicBool::new(false);
+    let rules = vec![".env.*".into(), "*.log".into()];
+    let report = deploy::compare(sftp, &root, "/", &rules, &cancel).await.unwrap();
+    assert_eq!(report.excluded, 2);
+    assert_eq!(report.changes.len(), 2);
+    assert_eq!(report.changes[0].kind, "remote");
+    assert_eq!(report.changes[1].path, "src/code.php");
+    let mut unsafe_change = report.changes[1].clone();
+    unsafe_change.path = "../escape".into();
+    assert!(deploy::prepare(sftp, &root, "/", &unsafe_change).await.is_err());
+    let source = root.join("existing");
+    std::fs::write(&source, b"original").unwrap();
+    assert_eq!(deploy::compare(sftp, &root, "/", &rules, &cancel).await.unwrap().equal, 1);
+    std::fs::write(&source, b"modified").unwrap();
+    let report = deploy::compare(sftp, &root, "/", &rules, &cancel).await.unwrap();
+    let mut change = report.changes[0].clone();
+    assert_eq!(change.kind, "modified");
+    deploy::verify_target(sftp, "/existing", &change, &cancel).await.unwrap();
+    change.remote = None;
+    assert!(deploy::verify_target(sftp, "/existing", &change, &cancel).await.is_err());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(deploy::compare(sftp, &root, "/", &rules, &cancel).await.is_err());
+
+    let (stage, mut local) = LocalDownloadStage::file(&source).await.unwrap();
+    local.write_all(b"orig").await.unwrap();
+    let mut original = sftp.open("/existing").await.unwrap().metadata().await.unwrap();
+    original.mtime = Some(43);
+    assert!(resume::download(sftp, "/existing", Some(&original), &mut local, 4).await.is_err());
+    original.mtime = Some(42);
+    let mut resumed = resume::download(sftp, "/existing", Some(&original), &mut local, 4).await.unwrap();
+    tokio::io::copy(&mut resumed, &mut local).await.unwrap();
+    local.flush().await.unwrap();
+    drop(local);
+    stage.commit(&source).await.unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(0o100755);
+    // The fixture rejects the first setstat on each connection.
+    assert!(sftp.set_metadata("/existing", attrs).await.is_err());
+    resume::check_upload_resume(sftp, &root).await;
+    std::fs::remove_dir_all(root).unwrap();
 }

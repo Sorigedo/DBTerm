@@ -93,7 +93,6 @@ async fn fetch_rows(conn: &mut MySqlConnection, sql: &str) -> Result<RowBatch, S
     let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream
         .try_next()
         .await
@@ -106,7 +105,6 @@ async fn fetch_rows(conn: &mut MySqlConnection, sql: &str) -> Result<RowBatch, S
                 .map(|column| column.name().to_owned())
                 .collect();
         }
-        budget.start_row()?;
         let mut values = Vec::with_capacity(columns.len());
         for index in 0..columns.len() {
             let kind = row.column(index).type_info().name().to_ascii_uppercase();
@@ -145,7 +143,6 @@ async fn fetch_rows(conn: &mut MySqlConnection, sql: &str) -> Result<RowBatch, S
                     }
                 }
             };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);

@@ -973,6 +973,22 @@ fn convert_document_file_blocking(
 /// 退出守卫标志：仅当前端确认「仍要退出」后置 true，届时不再拦截退出。
 static EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
+/// Dock 退出时主窗口可能已最小化，只有需要确认时才唤起它。
+#[tauri::command]
+fn show_quit_confirmation(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可显示退出确认".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        window.app_handle().show().map_err(|e| e.to_string())?;
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 前端确认「仍要退出」后调用：标记已确认并触发真正退出。
 #[tauri::command]
 fn confirm_app_exit(app: tauri::AppHandle) {
@@ -1232,9 +1248,13 @@ pub fn run() {
             commands::ssh::cancel_sftp_transfer,
             commands::ssh::download_dir,
             commands::ssh::download_dir_to,
+            commands::ssh::create_ssh_archive,
+            commands::ssh::compare_ssh_directories,
+            commands::ssh::upload_ssh_change,
             commands::ssh::upload_dir,
             // 远程文件在线编辑
             commands::ssh::read_remote_file,
+            commands::ssh::preview_local_text,
             commands::ssh::write_remote_file,
             // SSH Config 导入
             commands::ssh::parse_ssh_config,
@@ -1257,6 +1277,8 @@ pub fn run() {
             commands::pty::list_path_commands,
             // SQL 编辑器
             commands::query::execute_query,
+            commands::query::execute_query_stream,
+            commands::query::ack_query_rows,
             commands::query::list_schemas,
             commands::query::list_tables,
             commands::query::list_ss_db_schemas,
@@ -1367,6 +1389,7 @@ pub fn run() {
             // DB 持久事务
             commands::db_tx::db_begin_tx,
             commands::db_tx::db_exec_in_tx,
+            commands::db_tx::db_exec_in_tx_stream,
             commands::db_tx::db_commit_tx,
             commands::db_tx::db_rollback_tx,
             commands::db_tx::db_tx_status,
@@ -1742,6 +1765,7 @@ pub fn run() {
             commands::app_update::install_app_update,
             current_os,
             open_url,
+            show_quit_confirmation,
             confirm_app_exit,
         ])
         .build(tauri::generate_context!())

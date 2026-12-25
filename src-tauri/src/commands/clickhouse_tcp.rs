@@ -200,26 +200,40 @@ fn clean_temporal(s: &str) -> String {
 
 /// 执行 SQL，收集所有数据块为 (列名, 行)
 async fn fetch(client: &Client, sql: &str) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
+    fetch_inner(client, sql, None).await
+}
+
+async fn fetch_with_sink(
+    client: &Client,
+    sql: &str,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<Vec<String>, String> {
+    fetch_inner(client, sql, Some(rows_sink)).await.map(|(columns, _)| columns)
+}
+
+async fn fetch_inner(
+    client: &Client,
+    sql: &str,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
+) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String> {
     let mut stream = client.query_raw(sql).await
         .map_err(|e| format!("ClickHouse 查询失败：{e}"))?;
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    let mut budget = super::query_result_budget::ResultBudget::default();
     while let Some(block) = stream.next().await {
         let block = block.map_err(|e| format!("ClickHouse 读取数据块失败：{e}"))?;
         if columns.is_empty() && !block.column_types.is_empty() {
             columns = block.column_types.keys().cloned().collect();
         }
         for i in 0..block.rows as usize {
-            budget.start_row()?;
             let mut row = Vec::with_capacity(columns.len());
             for col in &columns {
                 let cell = block.column_data.get(col).and_then(|vals| vals.get(i));
                 let value = cell.and_then(value_to_string);
-                budget.cell(value.as_deref())?;
                 row.push(value);
             }
-            rows.push(row);
+            if let Some(sink) = rows_sink.as_deref_mut() { sink.push(row).await?; }
+            else { rows.push(row); }
         }
     }
     Ok((columns, rows))
@@ -236,6 +250,25 @@ pub async fn query(config: &ConnConfig, password: Option<&str>, sql: &str) -> Re
         is_select: !columns.is_empty(),
         columns,
         rows,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated: false,
+    })
+}
+
+pub async fn query_with_sink(
+    config: &ConnConfig,
+    password: Option<&str>,
+    sql: &str,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    let client = connect(config, password).await?;
+    let start = Instant::now();
+    let columns = fetch_with_sink(&client, sql, rows_sink).await?;
+    Ok(QueryResult {
+        rows_affected: if columns.is_empty() { 0 } else { rows_sink.rows_sent() },
+        is_select: !columns.is_empty(),
+        columns,
+        rows: Vec::new(),
         execution_time_ms: start.elapsed().as_millis() as u64,
         truncated: false,
     })

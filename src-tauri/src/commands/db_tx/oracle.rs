@@ -48,6 +48,22 @@ pub(super) async fn execute(
     oracle_exec_in_tx(conn_id, sql, oracle_tx_pool, Instant::now()).await
 }
 
+pub(super) async fn execute_with_sink(
+    conn_id: &str,
+    sql: String,
+    oracle_tx_pool: &OracleTxPool,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<QueryResult, String> {
+    crate::commands::oracle::oracle_exec_in_tx_with_sink(
+        conn_id,
+        sql,
+        oracle_tx_pool,
+        Instant::now(),
+        rows_sink,
+    )
+    .await
+}
+
 pub(super) async fn finish(
     conn_id: &str,
     commit: bool,

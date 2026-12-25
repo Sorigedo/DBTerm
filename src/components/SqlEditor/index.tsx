@@ -109,7 +109,6 @@ import { buildExplainSql } from './explainStrategy.ts'
 import { formatDuration } from '../../utils/formatDuration'
 import { appendAuditLog } from '../../utils/auditLog'
 import { markBatchCancelledFrom, markBatchSkippedFrom, updateBatchItem } from './queryBatchCancel'
-import { BatchResultBudget } from './queryBatchMemory'
 import { hasMysqlDelimiterDirective, hasMysqlUserPreparedStmt, hasMysqlUserVariable, isMysqlOnlyScript, splitSqlStatements, stripSqlComments } from './sqlSplit'
 import { canReuseExecutedResult } from './exportReuse'
 import { applySqlVariables, findSqlVariables, type SqlVariable } from './sqlVariables'
@@ -153,6 +152,34 @@ interface QueryResult {
   executionTimeMs: number
   truncated?: boolean
   isSelect?: boolean
+}
+
+async function invokeQueryWithRows(
+  command: 'execute_query_stream' | 'db_exec_in_tx_stream',
+  args: Record<string, unknown>,
+): Promise<QueryResult> {
+  const { Channel, invoke } = await import('@tauri-apps/api/core')
+  const rows: (string | null)[][] = []
+  let markDone!: () => void
+  const streamDone = new Promise<void>(resolve => { markDone = resolve })
+  const rowsChannel = new Channel<{
+    rows: (string | null)[][]
+    done: boolean
+    streamId: string
+    sequence: number
+  }>(chunk => {
+    try {
+      for (const row of chunk.rows) rows.push(row)
+      if (chunk.done) markDone()
+    } finally {
+      if (!chunk.done) {
+        void invoke('ack_query_rows', { streamId: chunk.streamId, sequence: chunk.sequence })
+      }
+    }
+  })
+  const result = await invoke<QueryResult>(command, { ...args, rowsChannel })
+  await streamDone
+  return { ...result, rows }
 }
 
 interface MultiResult {
@@ -216,16 +243,10 @@ const cjkPunctMark = Decoration.mark({
   attributes: { title: '疑似中文/全角标点，请替换为英文 SQL 符号' },
 })
 
-function isSqlCjkPunctuation(ch: string): boolean {
-  const cp = ch.codePointAt(0) ?? 0
-  return (cp >= 0x3001 && cp <= 0x303F)
-    || (cp >= 0xFF01 && cp <= 0xFF0F)
-    || (cp >= 0xFF1A && cp <= 0xFF20)
-    || (cp >= 0xFF3B && cp <= 0xFF40)
-    || (cp >= 0xFF5B && cp <= 0xFF65)
-}
+const sqlCjkPunctuation = /[\u3001-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]/
 
 function cjkPunctDecorations(doc: string): DecorationSet {
+  if (!sqlCjkPunctuation.test(doc)) return Decoration.none
   const ranges: Range<Decoration>[] = []
   let quote: "'" | '"' | '`' | '[' | null = null
   let lineComment = false
@@ -293,12 +314,8 @@ function cjkPunctDecorations(doc: string): DecorationSet {
       continue
     }
 
-    const cp = doc.codePointAt(i)
-    if (cp === undefined) break
-    const char = String.fromCodePoint(cp)
-    const size = char.length
-    if (isSqlCjkPunctuation(char)) ranges.push(cjkPunctMark.range(i, i + size))
-    i += size
+    if (sqlCjkPunctuation.test(ch)) ranges.push(cjkPunctMark.range(i, i + 1))
+    i++
   }
   return Decoration.set(ranges, true)
 }
@@ -865,6 +882,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
   // 表名/例程名 悬停下划线
   const tableHoverExt = useMemo(() => EditorView.domEventHandlers({
     mousemove(e, view) {
+      if (e.buttons !== 0) return false
       const pos = view.posAtCoords({ x: e.clientX, y: e.clientY })
       let next: { from: number; to: number } | null = null
       if (pos != null) {
@@ -1380,30 +1398,8 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
         }
         return outcome
       }
-      const batchBudget = new BatchResultBudget()
       for (let si = 0; si < stmts.length; si++) {
         const s = stmts[si]
-        const memoryStop = batchBudget.beforeNextStatement()
-        if (memoryStop) {
-          let transactionDetail = ''
-          if (scriptOpenedTx && executeInTx) {
-            try {
-              await inv('db_rollback_tx', { id: connectionId })
-              executeInTx = false
-              scriptOpenedTx = false
-              setTxActive(false)
-              transactionDetail = ' 本脚本开启的事务已回滚。'
-            } catch (e) {
-              transactionDetail = ` 回滚未确认：${String(e)}；请检查事务状态，勿重复执行写操作。`
-            }
-          } else if (executeInTx) {
-            transactionDetail = ' 当前手动事务保持打开，请检查已执行语句后提交或回滚。'
-          }
-          const detail = memoryStop + transactionDetail
-          setMultiResults(prev => markBatchSkippedFrom(prev, si, detail))
-          toast.warning(detail)
-          break
-        }
         if (cancelRequestedRef.current) {
           await rollbackScriptTx()
           setMultiResults(prev => markBatchCancelledFrom(prev, si))
@@ -1457,7 +1453,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
               scriptOpenedTx = true
               setTxActive(true)
             }
-            res = await inv<QueryResult>(executeInTx ? 'db_exec_in_tx' : 'execute_query', executeInTx
+            res = await invokeQueryWithRows(executeInTx ? 'db_exec_in_tx_stream' : 'execute_query_stream', executeInTx
               ? { id: connectionId, sql: markSql(s, token), cancelToken: token ?? undefined, rowLimit: effectiveLimit ?? undefined }
                 : {
                   id: connectionId,
@@ -1469,7 +1465,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
           }
           if (cancelRequestedRef.current) {
             await rollbackScriptTx()
-            batchBudget.retain(res)
             setMultiResults(prev => {
               updateBatchItem(prev, si, r => ({ ...r, result: res }))
               return markBatchCancelledFrom(prev, si + 1)
@@ -1477,7 +1472,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
             addHistory(connectionId, s, true, { executionTimeMs: res.executionTimeMs, rowsAffected: res.rowsAffected })
             break
           }
-          batchBudget.retain(res)
           // 每条结果立即保留，界面按帧合并刷新，避免大批次每条重建整个结果视图。
           setMultiResults(prev => updateBatchItem(prev, si, r => ({ ...r, result: res })))
           addHistory(connectionId, s, true, { executionTimeMs: res.executionTimeMs, rowsAffected: res.rowsAffected })
@@ -1574,8 +1568,7 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
     setError('')
     setResult(null)
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
-      const res = await invoke<QueryResult>(executeInTx ? 'db_exec_in_tx' : 'execute_query', executeInTx
+      const res = await invokeQueryWithRows(executeInTx ? 'db_exec_in_tx_stream' : 'execute_query_stream', executeInTx
         ? { id: connectionId, sql: markSql(trimmed, token), cancelToken: token ?? undefined, rowLimit: effectiveLimit ?? undefined }
         : {
             id: connectionId,
@@ -1670,12 +1663,11 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
       }
     }
     try {
-      const { invoke } = await import('@tauri-apps/api/core')
       cancelRequestedRef.current = false
       const token = CANCELABLE_TYPES.has(connType) ? newCancelToken() : null
       runTokenRef.current = token
       setRunToken(token)
-      const res = await invoke<QueryResult>(executeInTx ? 'db_exec_in_tx' : 'execute_query', executeInTx
+      const res = await invokeQueryWithRows(executeInTx ? 'db_exec_in_tx_stream' : 'execute_query_stream', executeInTx
         ? { id: connectionId, sql: markSql(trimmed, token), cancelToken: token ?? undefined, rowLimit: queryLimit ?? undefined }
         : { id: connectionId, sql: markSql(trimmed, token), database: executionSchema || undefined, cancelToken: token ?? undefined, rowLimit: queryLimit ?? undefined })
       setResult(res)
@@ -2262,9 +2254,6 @@ export default function SqlEditor({ tabId, connectionId, connType, onRunningChan
 
         {/* Editor */}
         <div className="sql-editor-wrap" onKeyDown={handleKeyDown}
-          onBlurCapture={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) flushQueryStorePersistence()
-          }}
           onContextMenu={(e) => {
             e.preventDefault()
             setEditorCtx({ x: e.clientX, y: e.clientY, hasSel: !!getSelectedSql() })

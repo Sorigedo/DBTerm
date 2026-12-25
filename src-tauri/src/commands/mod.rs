@@ -18,7 +18,6 @@ pub mod db_dba;
 pub mod db_tx;
 pub mod pty;
 pub mod query;
-pub(crate) mod query_result_budget;
 pub mod redis;
 pub mod sqlite_admin;
 pub mod ssh;

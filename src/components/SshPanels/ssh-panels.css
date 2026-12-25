@@ -1,0 +1,39 @@
+/* 抽屉沿用工作区底色，工具栏和展开内容单独分层。 */
+.workspace-body .ssh-side-panel, .ssh-side-panel > .ssh-panel { background: var(--bg); }
+.ssh-side-panel .ssh-panel__header {
+  background: var(--surface-2);
+  border-bottom-color: var(--border);
+}
+.ssh-side-panel .ssh-panel__title > svg { color: var(--accent); }
+
+.ssh-side-panel .perf-info-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.ssh-side-panel .perf-info-item {
+  background: var(--bg);
+  border-radius: 0;
+  transition: none;
+  gap: 4px;
+}
+.ssh-side-panel .perf-info-val {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.ssh-side-panel .perf-info-item--link:hover { background: var(--surface-hover); }
+.ssh-side-panel .perf-section-title {
+  color: var(--text);
+  font-size: 11px;
+  letter-spacing: normal;
+}
+.ssh-side-panel .perf-section-title[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+.ssh-side-panel .perf-section-body {
+  min-width: 0;
+  padding-top: 10px;
+  background: var(--bg);
+}
+.ssh-side-panel .perf-cpu-row { gap: 6px; }
+.ssh-side-panel :is(.perf-cpu-row, .perf-core-row) .perf-bar { flex: 1; }

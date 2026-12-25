@@ -31,7 +31,7 @@
 //! supporting SSL/TLS, SSH tunneling, and database-specific options.
 
 use std::time::{Duration, Instant};
-use tauri::State;
+use tauri::{ipc::Channel, State};
 use tracing::instrument;
 use crate::{
     models::{ColumnInfo, ConnConfig, ConnType, QueryResult, TableInfo},
@@ -191,6 +191,7 @@ pub fn invalidate_mysql_pool(id: &str) {
 }
 
 /// 取得（或惰性建立）该连接的 MySQL 连接池；隧道已死则重建。
+#[cfg(test)]
 async fn mysql_pool(config: &ConnConfig, password: Option<&str>) -> Result<sqlx::mysql::MySqlPool, String> {
     mysql::pool(config, password).await
 }
@@ -279,6 +280,26 @@ pub async fn execute_query(
     registry: State<'_, DriverRegistry>,
     ss_pool: State<'_, SsPool>,
 ) -> Result<QueryResult, String> {
+    execute_query_inner(
+        id, sql, database, row_limit, cancel_token, mysql_context,
+        mysql_context_validate_only, storage, duck_pool, registry, ss_pool, None,
+    ).await
+}
+
+async fn execute_query_inner(
+    id: String,
+    sql: String,
+    database: Option<String>,
+    row_limit: Option<u64>,
+    cancel_token: Option<String>,
+    mysql_context: Option<MysqlStatementContext>,
+    mysql_context_validate_only: Option<bool>,
+    storage: State<'_, StorageState>,
+    duck_pool: State<'_, DuckPool>,
+    registry: State<'_, DriverRegistry>,
+    ss_pool: State<'_, SsPool>,
+    mut rows_sink: Option<&mut QueryRowSink>,
+) -> Result<QueryResult, String> {
     let (mut config, password) = load_conn(&id, &storage)?;
     validate_cancel_token(cancel_token.as_deref())?;
     // 集中只读护栏（fail-closed）：只读连接拒绝非查询语句。覆盖所有引擎——
@@ -303,30 +324,246 @@ pub async fn execute_query(
             cancel_token,
             mysql_context,
             mysql_context_validate_only,
+            rows_sink.take(),
         ).await;
     }
 
     let (effective_sql, limit_applied) = apply_query_row_limit(&sql, row_limit, &config.conn_type);
     if config.conn_type == ConnType::SqlServer {
-        let mut r = dispatch_ss_query(&id, &config, &effective_sql, &ss_pool).await?;
+        let mut r = if let Some(sink) = rows_sink.as_deref_mut() {
+            super::sqlserver::dispatch_ss_query_with_sink(&id, &config, &effective_sql, &ss_pool, sink).await?
+        } else {
+            dispatch_ss_query(&id, &config, &effective_sql, &ss_pool).await?
+        };
         r.truncated = limit_applied;
         return Ok(r);
     }
     if config.conn_type == ConnType::Oracle {
-        let mut r = super::oracle::execute_query_in_schema_impl(config, effective_sql, password, &*registry, selected_schema).await?;
+        let mut r = if let Some(sink) = rows_sink.as_deref_mut() {
+            super::oracle::execute_query_in_schema_stream(config, effective_sql, password, &*registry, selected_schema, sink).await?
+        } else {
+            super::oracle::execute_query_in_schema_impl(config, effective_sql, password, &*registry, selected_schema).await?
+        };
         r.truncated = limit_applied;
         return Ok(r);
     }
 
     if config.conn_type == ConnType::Duckdb {
-        let mut r = dispatch_duck_query_with_target(&id, &config, &effective_sql, &duck_pool, &registry, cancel_token.as_deref(), selected_schema.as_deref()).await?;
+        let mut r = if let Some(sink) = rows_sink.as_deref_mut() {
+            super::duckdb::dispatch_duck_query_with_target_and_sink(&id, &config, &effective_sql, &duck_pool, &registry, cancel_token.as_deref(), selected_schema.as_deref(), sink).await?
+        } else {
+            dispatch_duck_query_with_target(&id, &config, &effective_sql, &duck_pool, &registry, cancel_token.as_deref(), selected_schema.as_deref()).await?
+        };
         r.truncated = limit_applied;
         return Ok(r);
     }
     drop(storage);
-    let mut r = dispatch_query(&config, password.as_deref(), &effective_sql, cancel_token.as_deref()).await?;
+    let mut r = if let Some(sink) = rows_sink.as_deref_mut() {
+        strategy::execute_with_sink(&config, password.as_deref(), &effective_sql, cancel_token.as_deref(), sink).await?
+    } else {
+        dispatch_query(&config, password.as_deref(), &effective_sql, cancel_token.as_deref()).await?
+    };
     r.truncated = limit_applied;
     Ok(r)
+}
+
+const QUERY_ROW_CHANNEL_BATCH_ROWS: usize = 256;
+const QUERY_ROW_CHANNEL_TARGET_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueryRowsChunk {
+    rows: Vec<Vec<Option<String>>>,
+    done: bool,
+    stream_id: String,
+    sequence: u64,
+}
+
+type QueryRowAckKey = (String, u64);
+
+enum QueryRowAckSender {
+    Async(tokio::sync::oneshot::Sender<()>),
+    Blocking(std::sync::mpsc::SyncSender<()>),
+}
+
+fn query_row_acknowledgements() -> &'static std::sync::Mutex<std::collections::HashMap<QueryRowAckKey, QueryRowAckSender>> {
+    static ACKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<QueryRowAckKey, QueryRowAckSender>>> = std::sync::OnceLock::new();
+    ACKS.get_or_init(Default::default)
+}
+
+#[tauri::command]
+pub fn ack_query_rows(stream_id: String, sequence: u64) {
+    let key = (stream_id, sequence);
+    let sender = query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    match sender {
+        Some(QueryRowAckSender::Async(sender)) => { let _ = sender.send(()); }
+        Some(QueryRowAckSender::Blocking(sender)) => { let _ = sender.send(()); }
+        None => {}
+    }
+}
+
+struct QueryRowStream {
+    id: String,
+    next_sequence: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for QueryRowStream {
+    fn drop(&mut self) {
+        query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|(stream_id, _), _| stream_id != &self.id);
+    }
+}
+
+pub(crate) struct QueryRowSink {
+    channel: Channel<QueryRowsChunk>,
+    stream: std::sync::Arc<QueryRowStream>,
+    batch: Vec<Vec<Option<String>>>,
+    batch_bytes: usize,
+    rows_sent: u64,
+}
+
+impl QueryRowSink {
+    pub(crate) fn new(channel: Channel<QueryRowsChunk>) -> Self {
+        Self {
+            channel,
+            stream: std::sync::Arc::new(QueryRowStream {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                next_sequence: std::sync::atomic::AtomicU64::new(0),
+            }),
+            batch: Vec::with_capacity(QUERY_ROW_CHANNEL_BATCH_ROWS),
+            batch_bytes: 0,
+            rows_sent: 0,
+        }
+    }
+
+    pub(crate) async fn push(&mut self, row: Vec<Option<String>>) -> Result<(), String> {
+        let row_bytes = row.iter().flatten().fold(0usize, |size, value| {
+            size.saturating_add(value.len()).saturating_add(24)
+        });
+        if !self.batch.is_empty()
+            && (self.batch.len() >= QUERY_ROW_CHANNEL_BATCH_ROWS
+                || self.batch_bytes.saturating_add(row_bytes) > QUERY_ROW_CHANNEL_TARGET_BYTES)
+        {
+            self.flush(false).await?;
+        }
+        self.batch_bytes = self.batch_bytes.saturating_add(row_bytes);
+        self.batch.push(row);
+        self.rows_sent = self.rows_sent.saturating_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn push_blocking(&mut self, row: Vec<Option<String>>) -> Result<(), String> {
+        let row_bytes = row.iter().flatten().fold(0usize, |size, value| {
+            size.saturating_add(value.len()).saturating_add(24)
+        });
+        if !self.batch.is_empty()
+            && (self.batch.len() >= QUERY_ROW_CHANNEL_BATCH_ROWS
+                || self.batch_bytes.saturating_add(row_bytes) > QUERY_ROW_CHANNEL_TARGET_BYTES)
+        {
+            self.flush_blocking(false)?;
+        }
+        self.batch_bytes = self.batch_bytes.saturating_add(row_bytes);
+        self.batch.push(row);
+        self.rows_sent = self.rows_sent.saturating_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn rows_sent(&self) -> u64 { self.rows_sent }
+
+    pub(crate) fn worker(&self) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            stream: self.stream.clone(),
+            batch: Vec::with_capacity(QUERY_ROW_CHANNEL_BATCH_ROWS),
+            batch_bytes: 0,
+            rows_sent: 0,
+        }
+    }
+
+    fn take_chunk(&mut self, done: bool) -> QueryRowsChunk {
+        let rows = std::mem::replace(&mut self.batch, Vec::with_capacity(QUERY_ROW_CHANNEL_BATCH_ROWS));
+        self.batch_bytes = 0;
+        let sequence = self.stream.next_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        QueryRowsChunk { rows, done, stream_id: self.stream.id.clone(), sequence }
+    }
+
+    async fn flush(&mut self, done: bool) -> Result<(), String> {
+        let chunk = self.take_chunk(done);
+        if done {
+            return self.channel.send(chunk).map_err(|e| format!("发送查询结果失败: {e}"));
+        }
+        let key = (chunk.stream_id.clone(), chunk.sequence);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), QueryRowAckSender::Async(sender));
+        if let Err(error) = self.channel.send(chunk) {
+            query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return Err(format!("发送查询结果失败: {error}"));
+        }
+        receiver.await.map_err(|_| "查询结果接收端已关闭".to_string())
+    }
+
+    fn flush_blocking(&mut self, done: bool) -> Result<(), String> {
+        let chunk = self.take_chunk(done);
+        if done {
+            return self.channel.send(chunk).map_err(|e| format!("发送查询结果失败: {e}"));
+        }
+        let key = (chunk.stream_id.clone(), chunk.sequence);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), QueryRowAckSender::Blocking(sender));
+        if let Err(error) = self.channel.send(chunk) {
+            query_row_acknowledgements().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return Err(format!("发送查询结果失败: {error}"));
+        }
+        receiver.recv().map_err(|_| "查询结果接收端已关闭".to_string())
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<(), String> {
+        self.flush(true).await
+    }
+
+    pub(crate) fn flush_pending_blocking(&mut self) -> Result<(), String> {
+        if self.batch.is_empty() { return Ok(()); }
+        self.flush_blocking(false)
+    }
+}
+
+pub(crate) async fn push_materialized_rows(result: &mut QueryResult, sink: &mut QueryRowSink) -> Result<(), String> {
+    for row in std::mem::take(&mut result.rows) { sink.push(row).await?; }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn execute_query_stream(
+    id: String,
+    sql: String,
+    database: Option<String>,
+    row_limit: Option<u64>,
+    cancel_token: Option<String>,
+    mysql_context: Option<MysqlStatementContext>,
+    mysql_context_validate_only: Option<bool>,
+    storage: State<'_, StorageState>,
+    duck_pool: State<'_, DuckPool>,
+    registry: State<'_, DriverRegistry>,
+    ss_pool: State<'_, SsPool>,
+    rows_channel: Channel<QueryRowsChunk>,
+) -> Result<QueryResult, String> {
+    let mut sink = QueryRowSink::new(rows_channel);
+    let result = execute_query_inner(
+        id,
+        sql,
+        database,
+        row_limit,
+        cancel_token,
+        mysql_context,
+        mysql_context_validate_only,
+        storage,
+        duck_pool,
+        registry,
+        ss_pool,
+        Some(&mut sink),
+    ).await?;
+    sink.finish().await?;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -700,8 +937,7 @@ pub(crate) async fn mysql_require_atomic_table(
     mysql::require_atomic_table(conn, schema, table).await
 }
 
-#[cfg(test)]
-fn validate_mysql_inline_edit(engine: Option<&str>, kind: &str) -> Result<(), String> {
+pub(crate) fn validate_mysql_inline_edit(engine: Option<&str>, kind: &str) -> Result<(), String> {
     mysql::validate_inline_edit(engine, kind)
 }
 
@@ -858,9 +1094,18 @@ pub(crate) fn is_read_only_safe_stmt(sql: &str, kind: &ConnType) -> bool {
     !needs_app_guard || !contains_write_keyword(sql)
 }
 
-/// Decode one driver row at a time; never retain both full raw and decoded results.
-/// Overflow returns an error instead of presenting an incomplete result as complete.
+/// Decode one driver row at a time without imposing an application row or byte limit.
 pub(crate) async fn collect_query_rows<S, R, F>(mut stream: S, mut decode: F)
+    -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String>
+where
+    S: futures::Stream<Item = Result<R, sqlx::Error>> + Unpin,
+    R: sqlx::Row,
+    F: FnMut(&R, usize) -> Option<String>,
+{
+    collect_query_rows_with_sink(&mut stream, &mut decode, None).await
+}
+
+pub(crate) async fn collect_query_rows_with_sink<S, R, F>(mut stream: S, mut decode: F, mut rows_sink: Option<&mut QueryRowSink>)
     -> Result<(Vec<String>, Vec<Vec<Option<String>>>), String>
 where
     S: futures::Stream<Item = Result<R, sqlx::Error>> + Unpin,
@@ -869,19 +1114,17 @@ where
 {
     use futures::TryStreamExt;
     use sqlx::Column;
-    let mut budget = super::query_result_budget::ResultBudget::default();
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     while let Some(row) = stream.try_next().await.map_err(|e| format!("读取查询结果失败: {e}"))? {
-        budget.start_row()?;
         if columns.is_empty() { columns = row.columns().iter().map(|c| c.name().to_string()).collect(); }
         let mut decoded = Vec::new();
         for i in 0..row.columns().len() {
             let cell = decode(&row, i);
-            budget.cell(cell.as_deref())?;
             decoded.push(cell);
         }
-        rows.push(decoded);
+        if let Some(sink) = rows_sink.as_deref_mut() { sink.push(decoded).await?; }
+        else { rows.push(decoded); }
     }
     Ok((columns, rows))
 }
@@ -947,6 +1190,67 @@ fn has_mysql_user_variable(sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn streamed_query_rows_preserve_every_row_in_bounded_chunks() {
+        use std::sync::{Arc, Mutex};
+
+        let received = Arc::new(Mutex::new(Vec::<super::QueryRowsChunk>::new()));
+        let sink = Arc::clone(&received);
+        let channel = tauri::ipc::Channel::new(move |body| {
+            let json = match body {
+                tauri::ipc::InvokeResponseBody::Json(json) => json,
+                tauri::ipc::InvokeResponseBody::Raw(_) => unreachable!(),
+            };
+            let chunk: super::QueryRowsChunk = serde_json::from_str(&json)?;
+            super::ack_query_rows(chunk.stream_id.clone(), chunk.sequence);
+            sink.lock().unwrap().push(chunk);
+            Ok(())
+        });
+        let rows = (0..600).map(|index| vec![Some(index.to_string())]).collect::<Vec<_>>();
+        let mut sink = super::QueryRowSink::new(channel);
+        for row in rows { sink.push(row).await.unwrap(); }
+        sink.finish().await.unwrap();
+        let chunks = received.lock().unwrap();
+        assert_eq!(chunks.iter().map(|chunk| chunk.rows.len()).collect::<Vec<_>>(), [256, 256, 88]);
+        assert_eq!(chunks.iter().map(|chunk| chunk.done).collect::<Vec<_>>(), [false, false, true]);
+        let values = chunks.iter().flat_map(|chunk| &chunk.rows)
+            .map(|row| row[0].as_deref().unwrap().parse::<usize>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values, (0..600).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn result_stream_waits_for_consumer_ack_before_sending_the_next_chunk() {
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let channel = tauri::ipc::Channel::new(move |body| {
+            let json = match body {
+                tauri::ipc::InvokeResponseBody::Json(json) => json,
+                tauri::ipc::InvokeResponseBody::Raw(_) => unreachable!(),
+            };
+            sent.send(serde_json::from_str::<serde_json::Value>(&json).unwrap()).unwrap();
+            Ok(())
+        });
+        let mut sink = super::QueryRowSink::new(channel);
+        let stream_id = sink.stream.id.clone();
+        let producer = tokio::spawn(async move {
+            for index in 0..257 {
+                sink.push(vec![Some(index.to_string())]).await.unwrap();
+            }
+            sink.finish().await.unwrap();
+        });
+
+        let first = received.recv().await.unwrap();
+        assert_eq!(first["rows"].as_array().unwrap().len(), 256);
+        assert!(!producer.is_finished());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), received.recv()).await.is_err());
+
+        super::ack_query_rows(stream_id, first["sequence"].as_u64().unwrap());
+        let final_chunk = received.recv().await.unwrap();
+        assert_eq!(final_chunk["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(final_chunk["done"], true);
+        producer.await.unwrap();
+    }
+
     fn trigger_context() -> super::MysqlStatementContext {
         serde_json::from_value(serde_json::json!({
             "sqlMode": "ANSI_QUOTES,NO_BACKSLASH_ESCAPES",
@@ -1751,13 +2055,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_sqlite_results_reject_overflow_without_committing_transaction() {
+    async fn sqlite_query_results_over_one_hundred_thousand_rows_are_returned() {
         use sqlx::{Connection, Executor};
         let mut conn = sqlx::SqliteConnection::connect(":memory:").await.unwrap();
         conn.execute("CREATE TABLE pending (id INTEGER); BEGIN; INSERT INTO pending VALUES (7)").await.unwrap();
         let sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100001) SELECT x FROM n";
-        let error = super::collect_query_rows(sqlx::query(sql).fetch(&mut conn), super::sqlite_cell).await.unwrap_err();
-        assert!(error.contains("未返回部分结果"));
+        let (_, rows) = super::collect_query_rows(sqlx::query(sql).fetch(&mut conn), super::sqlite_cell).await.unwrap();
+        assert_eq!(rows.len(), 100_001);
+        assert_eq!(rows.last().and_then(|row| row.first()).and_then(Option::as_deref), Some("100001"));
         conn.execute("ROLLBACK").await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending").fetch_one(&mut conn).await.unwrap();
         assert_eq!(count, 0);
@@ -2016,6 +2321,7 @@ fn mysql_admin_statements(sql: &str, trigger_context: bool) -> Vec<String> {
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 pub(crate) async fn sqlite_query_conn(
     conn: sqlx::sqlite::SqliteConnection,
     sql: &str,
@@ -2035,18 +2341,22 @@ pub(crate) fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Option<Str
 
 // ── 表结构 ────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 async fn sqlite_tables(pool: &sqlx::SqlitePool) -> Result<Vec<TableInfo>, String> {
     sqlite::tables(pool).await
 }
 
+#[cfg(test)]
 async fn sqlite_tables_meta(pool: &sqlx::SqlitePool) -> Result<Vec<TableMetaInfo>, String> {
     sqlite::tables_meta(pool).await
 }
 
+#[cfg(test)]
 async fn sqlite_columns(pool: &sqlx::SqlitePool, table: &str) -> Result<Vec<ColumnInfo>, String> {
     sqlite::columns(pool, table).await
 }
 
+#[cfg(test)]
 async fn sqlite_ddl(url: &str, table: &str) -> Result<String, String> {
     sqlite::ddl(url, table).await
 }

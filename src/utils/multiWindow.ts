@@ -67,9 +67,9 @@ export async function openNewAppWindow(): Promise<void> {
 }
 
 /** 打开全功能 SFTP 文件管理窗口（左本地、右远程）。 */
-export async function openSftpFileManagerWindow(connId: string, remotePath?: string): Promise<void> {
+export async function openSftpFileManagerWindow(connId: string, remotePath?: string, source?: Record<string, string>): Promise<void> {
   if (!isTauri) return
-  const params = new URLSearchParams({ fileManager: '1', connId })
+  const params = new URLSearchParams({ ...source, fileManager: '1', connId })
   if (remotePath) params.set('remotePath', remotePath)
   await createSizedWindow(`index.html?${params.toString()}`, '文件管理', 1280, 760, 920, 560)
 }

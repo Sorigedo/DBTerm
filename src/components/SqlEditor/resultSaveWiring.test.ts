@@ -11,7 +11,7 @@ test('result grid mutates staged overlay only and dispatches original source row
   assert.ok(grid.includes('onCellMouseDown(e, visibleIndex, vi)'))
   assert.ok(grid.includes('getPkValues(absRow)'))
   assert.ok(grid.includes('startCellEdit(formSourceIndex, i'))
-  assert.ok(grid.includes('viewRangeSourceIndices(resultView, a, b)'))
+  assert.ok(grid.includes('rangeResultRowSelection(first, last, resultView.sourceIndices)'))
 })
 
 test('SQL run entry points and transaction buttons share synchronous execution gate', () => {

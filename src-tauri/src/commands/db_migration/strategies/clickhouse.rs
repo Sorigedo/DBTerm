@@ -176,20 +176,6 @@ pub(in crate::commands::db_extra) async fn cleanup_migration_target(
     })
 }
 
-pub(in crate::commands::db_extra) async fn cleanup_created_target(
-    config: &ConnConfig,
-    password: Option<&str>,
-    id: &str,
-    target_ref: &str,
-    ss_pool: &SsPool,
-    _registry: &DriverRegistry,
-) -> Option<String> {
-    let _ = (id, ss_pool);
-    run_query(config, password, &format!("DROP TABLE {target_ref}"))
-        .await
-        .err()
-}
-
 pub(in crate::commands::db_extra) async fn migration_row_count(
     config: &ConnConfig,
     password: Option<&str>,
@@ -471,7 +457,7 @@ impl super::super::same_engine::SameEngineStrategy for SameEngine {
     }
 }
 
-pub(in crate::commands::db_extra) async fn migrate_same_engine(
+pub(in crate::commands::db_extra::db_migration) async fn migrate_same_engine(
     request: super::super::same_engine::SameEngineRequest<'_>,
 ) -> Result<MigrateResult, String> {
     super::super::same_engine::migrate(&SameEngine, request).await

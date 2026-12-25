@@ -100,9 +100,9 @@ export default function SnippetsPanel({ onClose, onRunCommand }: Props) {
     .filter(s => !search || s.name.includes(search) || s.command.includes(search))
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: 'var(--surface)' }}>
+    <div className="ssh-panel">
       {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
+      <div className="ssh-panel__header" style={{ gap: 8 }}>
         <FolderOpen size={14} color="var(--accent)" />
         <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-bright)', flex: 1 }}>命令片段库</span>
         <button style={BTN} onClick={() => { setAdding(true); setEditId(null); setForm({ group: activeGroup ?? '通用' }) }}>

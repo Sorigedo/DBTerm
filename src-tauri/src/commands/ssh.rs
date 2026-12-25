@@ -1480,3 +1480,87 @@ mod encrypted_backup_tests {
         assert!(backup.connection_groups.is_empty());
     }
 }
+
+#[tauri::command]
+pub async fn create_ssh_archive(
+    id: String,
+    directory: String,
+    names: Vec<String>,
+    local_dir: Option<String>,
+    transfer_id: String,
+    app: tauri::AppHandle,
+    storage: State<'_, StorageState>,
+) -> Result<String, String> {
+    let (config, password) = load_conn(&id, &storage).await?;
+    if !sftp_enabled(&config) {
+        return Err("请先启用 SFTP".into());
+    }
+    let local = local_dir.map(std::path::PathBuf::from);
+    if local.as_ref().is_some_and(|dir| !dir.is_absolute() || !dir.is_dir()) {
+        return Err("请选择有效的本地目录".into());
+    }
+    crate::ssh::sftp::archive::create(
+        &config, password.as_deref(), &directory, &names, local.as_deref(), &transfer_id, &app,
+    ).await
+}
+
+#[tauri::command]
+pub async fn preview_local_text(path: String) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    let path = std::path::PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("本地路径必须是绝对路径".into());
+    }
+    let meta = tokio::fs::symlink_metadata(&path).await.map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("仅支持预览普通文件".into());
+    }
+    if meta.len() > REMOTE_EDIT_MAX_BYTES {
+        return Err("预览仅支持 1 MB 以内的文本文件".into());
+    }
+    let file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(REMOTE_EDIT_MAX_BYTES + 1).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > REMOTE_EDIT_MAX_BYTES {
+        return Err("预览仅支持 1 MB 以内的文本文件".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "仅支持预览 UTF-8 文本".into())
+}
+
+#[tauri::command]
+pub async fn compare_ssh_directories(
+    id: String,
+    local_dir: String,
+    remote_dir: String,
+    rules: Vec<String>,
+    transfer_id: String,
+    storage: State<'_, StorageState>,
+) -> Result<crate::ssh::sftp::deploy::Report, String> {
+    let (config, password) = load_conn(&id, &storage).await?;
+    if !sftp_enabled(&config) {
+        return Err("目录比较需要启用 SFTP".into());
+    }
+    crate::ssh::sftp::compare_deployment(
+        &config, password.as_deref(), std::path::Path::new(&local_dir), &remote_dir, &rules, &transfer_id,
+    ).await
+}
+
+#[tauri::command]
+pub async fn upload_ssh_change(
+    id: String,
+    local_dir: String,
+    remote_dir: String,
+    change: crate::ssh::sftp::deploy::Change,
+    transfer_id: String,
+    app: tauri::AppHandle,
+    storage: State<'_, StorageState>,
+) -> Result<(), String> {
+    let (config, password) = load_conn(&id, &storage).await?;
+    if !sftp_enabled(&config) {
+        return Err("增量上传需要启用 SFTP".into());
+    }
+    crate::ssh::sftp::upload_deployment(
+        &config, password.as_deref(), std::path::Path::new(&local_dir), &remote_dir,
+        &change, &transfer_id, &app,
+    ).await
+}

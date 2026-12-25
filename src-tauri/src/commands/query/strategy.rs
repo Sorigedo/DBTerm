@@ -170,6 +170,29 @@ pub(super) async fn execute(
     }
 }
 
+pub(super) async fn execute_with_sink(
+    config: &ConnConfig,
+    password: Option<&str>,
+    sql: &str,
+    cancel_token: Option<&str>,
+    rows_sink: &mut super::QueryRowSink,
+) -> Result<QueryResult, String> {
+    match engine(&config.conn_type) {
+        Engine::Mysql => super::mysql::query_with_sink(config, password, sql, cancel_token, rows_sink).await,
+        Engine::Postgres => super::postgres::query_with_sink(config, password, sql, cancel_token, rows_sink).await,
+        Engine::Sqlite => {
+            let conn = super::sqlite::open(config).await?;
+            super::sqlite::query_conn_with_sink(conn, sql, cancel_token, &config.id, rows_sink).await
+        }
+        Engine::ClickHouse => super::super::clickhouse::query_with_sink(config, password, sql, rows_sink).await,
+        _ => {
+            let mut result = execute(config, password, sql, cancel_token).await?;
+            for row in std::mem::take(&mut result.rows) { rows_sink.push(row).await?; }
+            Ok(result)
+        }
+    }
+}
+
 pub(super) async fn schemas(config: &ConnConfig, password: Option<&str>) -> Result<Vec<String>, String> {
     match engine(&config.conn_type) {
         Engine::Mysql => super::mysql::schemas(config, password).await,

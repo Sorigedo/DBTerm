@@ -22,6 +22,7 @@ pub(in crate::commands::db_extra) async fn verify_mysql_pair(
     .await
 }
 
+#[cfg(test)]
 pub(in crate::commands::db_extra) async fn begin_mysql_snapshot(
     conn: &mut sqlx::mysql::MySqlConnection,
 ) -> Result<(), String> {

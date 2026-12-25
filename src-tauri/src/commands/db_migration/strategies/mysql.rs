@@ -202,7 +202,6 @@ pub(in crate::commands::db_extra) fn transfer_row(
         .collect()
 }
 
-pub(in crate::commands::db_extra) use migration_projection as mysql_migration_projection;
 pub(in crate::commands::db_extra) use transfer_row as mysql_transfer_row;
 
 pub(in crate::commands::db_extra) fn stream_rows<'a>(
@@ -934,6 +933,7 @@ pub(in crate::commands::db_extra) async fn create_mysql_table_mapped(
     Ok(())
 }
 
+#[cfg(test)]
 pub(in crate::commands::db_extra) fn migration_preflight_is_mysql_pair(
     source: &ConnType,
     target: &ConnType,

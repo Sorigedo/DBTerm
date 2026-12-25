@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseGridText, encodeGridText, planGridPaste, mergeGridEdits, groupGridEdits, editableGridExtra, validateGridBudget } from './tableClipboard.ts'
+import { parseGridText, encodeGridText, planGridPaste, mergeGridEdits, groupGridEdits, editableGridExtra, validateGridBudget, supportsAtomicGridEdit } from './tableClipboard.ts'
 test('TSV quotes preserve tabs newlines empty strings and literal NULL',()=>{
  const data=[['a\tb','line\nnext','say "hi"',''],['NULL','',null,'z']]
  assert.deepEqual(parseGridText(encodeGridText(data)),data.map(r=>r.map(v=>v??'NULL')))
@@ -21,6 +21,17 @@ test('single-cell anchor expands exact matrix and retains original optimistic ba
  const merged=mergeGridEdits(first,next);assert.equal(merged[0].oldValue,'old');assert.equal(merged[0].newValue,'final')
  const grouped=groupGridEdits(merged,base.columns,base.keys);assert.equal(grouped.length,2);assert.deepEqual(grouped[0].expectedValues,['old','x']);assert.deepEqual(grouped[0].pkValues,['1'])
  assert.throws(()=>planGridPaste({...base,selection:{rows:[1],columns:[2]},values:[['a','b']]}))
+})
+test('manual multi-cell staging retains the original baseline and removes reverted edits',()=>{
+ const first={ri:0,ci:1,oldValue:'old',newValue:'draft',pkValues:['1']}
+ const next={...first,oldValue:'draft',newValue:'final'}
+ const merged=mergeGridEdits([first],[next])
+ assert.deepEqual(merged,[{...next,oldValue:'old'}])
+ assert.deepEqual(mergeGridEdits(merged,[{...next,oldValue:'old',newValue:'old'}]),[])
+})
+test('atomic grid editing matches the backend batch capability matrix',()=>{
+ for(const connType of ['mysql','mariadb','tidb','oceanBase','postgres','kingBase','openGauss','sqlite'])assert.equal(supportsAtomicGridEdit(connType),true,connType)
+ for(const connType of ['sqlServer','oracle','duckdb','clickHouse','redis','mongodb','local','ssh','unknown'])assert.equal(supportsAtomicGridEdit(connType),false,connType)
 })
 test('plain text empty is never inferred as NULL and literal NULL remains text',()=>{
  const empty=planGridPaste({...base,selection:{rows:[0],columns:[1]},values:parseGridText('')})

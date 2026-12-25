@@ -322,6 +322,7 @@ pub(in crate::commands::db_extra) async fn db_change_password_impl(
         .await
 }
 
+#[cfg(test)]
 pub(in crate::commands) async fn mysql_apply_privilege_sql(
     config: &ConnConfig,
     password: Option<&str>,

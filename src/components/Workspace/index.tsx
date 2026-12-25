@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useRef, useEffect, useCallback } from 'react'
+import { lazy, memo, Suspense, useState, useRef, useEffect, useCallback } from 'react'
 import { Wifi, Send, Terminal as TerminalIcon, Database, Table2, Columns3, FileCode2, Wrench } from 'lucide-react'
 import TabBar from './TabBar'
 import PaneTabBar from './PaneTabBar'
@@ -27,7 +27,7 @@ function LazyPaneFallback({ label = '加载中...' }: { label?: string }) {
   return <div className="workspace-lazy-fallback">{label}</div>
 }
 
-function SleepingSqlEditor({ tabId, connectionId, connType, active }: {
+const SleepingSqlEditor = memo(function SleepingSqlEditor({ tabId, connectionId, connType, active }: {
   tabId: string
   connectionId: string
   connType: ConnConfig['type']
@@ -57,7 +57,7 @@ function SleepingSqlEditor({ tabId, connectionId, connType, active }: {
       onResultPresenceChange={setHasResult}
     />
   )
-}
+})
 
 function tabPreviewIcon(tab?: WorkspaceTab) {
   const props = { size: 12, strokeWidth: 1.6, style: { flexShrink: 0 } }
@@ -143,28 +143,40 @@ export default function Workspace() {
   const dbToolOpen     = useDbToolsStore((s) => !!s.open)
   const [dropZone, setDropZone] = useState<string | null>(null)  // 当前悬停的落点 key
   const [panelWidth, setPanelWidth] = useState(320)
-  const panelDragRef = useRef<{ startX: number; startW: number } | null>(null)
+  const [fileDock, setFileDock] = useState<'bottom' | 'right'>(() =>
+    localStorage.getItem('ssh-file-dock') === 'right' ? 'right' : 'bottom')
+  const [fileHeight, setFileHeight] = useState(360)
+  const [fileWidth, setFileWidth] = useState(660)
+  const files = activeSshPanel === 'files'
+  const bottom = files && fileDock === 'bottom'
+  const toggleFileDock = () => {
+    const next = bottom ? 'right' : 'bottom'
+    setFileDock(next)
+    localStorage.setItem('ssh-file-dock', next)
+  }
   const wrapRef = useRef<HTMLDivElement>(null)  // workspace-content 元素 ref，用于 pointer-drag 定位计算
 
 
   const onPanelDragStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
     document.body.classList.add('resizing')
-    panelDragRef.current = { startX: e.clientX, startW: panelWidth }
+    const start = bottom ? e.clientY : e.clientX
+    const size = bottom ? fileHeight : files ? fileWidth : panelWidth
+    const area = e.currentTarget.parentElement!
     const onMove = (ev: MouseEvent) => {
-      if (!panelDragRef.current) return
-      const next = Math.max(220, Math.min(640, panelDragRef.current.startW + panelDragRef.current.startX - ev.clientX))
-      setPanelWidth(next)
+      const next = size + start - (bottom ? ev.clientY : ev.clientX)
+      if (bottom) setFileHeight(Math.max(230, Math.min(area.clientHeight - 100, next)))
+      else if (files) setFileWidth(Math.max(300, Math.min(area.clientWidth - 180, next)))
+      else setPanelWidth(Math.max(220, Math.min(640, next)))
     }
     const onUp = () => {
       document.body.classList.remove('resizing')
-      panelDragRef.current = null
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
-  }, [panelWidth])
+  }, [panelWidth, bottom, files, fileHeight, fileWidth])
   const activeTab = tabs.find((t) => t.id === activeTabId)
   const activeConn = connections.find(c => c.id === activeTab?.connectionId)
 
@@ -323,7 +335,7 @@ export default function Workspace() {
   return (
     <div className="workspace">
       {tabs.length > 0 && !splitOn && <TabBar />}
-      <div className={`workspace-body${panelVisible ? ' with-panel' : ''}`}>
+      <div className={`workspace-body${panelVisible ? ' with-panel' : ''}`} style={panelVisible && bottom ? { flexDirection: 'column' } : undefined}>
         <div className="workspace-content" ref={wrapRef}>
           {tabs.length === 0 && <EmptyState />}
 
@@ -571,12 +583,15 @@ export default function Workspace() {
 
         {panelVisible && (
           <>
-            <div className="resize-handle resize-handle--right" onMouseDown={onPanelDragStart} />
+            <div className={bottom ? "resize-handle ssh-files-resize" : "resize-handle resize-handle--right"} onMouseDown={onPanelDragStart} />
             <Suspense fallback={<LazyPaneFallback label="正在加载 SSH 工具..." />}>
               <SshSidePanel
                 sessionId={activeTab!.connectionId}
                 initialPath={activeTab ? termCwd[activeTab.id] : undefined}
-                panelWidth={panelWidth}
+                panelWidth={files ? fileWidth : panelWidth}
+                fileDock={fileDock}
+                fileHeight={fileHeight}
+                onToggleDock={toggleFileDock}
                 onRunCommand={runCommand}
               />
             </Suspense>

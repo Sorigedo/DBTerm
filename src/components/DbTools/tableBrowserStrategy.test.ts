@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { ConnType } from '../../types/index.ts'
 import {
-  selectTableBrowserStrategy,
+  selectTableBrowserStrategy, temporalKind,
   type TableBrowserColumnMeta,
   type TableBrowserMetaResult,
 } from './tableBrowserStrategy.ts'
@@ -161,4 +161,24 @@ test('unknown ConnType uses the explicit unsupported adapter path', () => {
   assert.equal(strategy.buildDetailColumnsSql({ connType: 'legacy-db', schema: 's', table: 't' }), null)
   assert.deepEqual(strategy.mapColumnMeta({ rows: [['ignored']] }), {})
   assert.equal(selectTableBrowserStrategy('ORACLE').buildOpenQuerySql('T'), 'SELECT * FROM T FETCH FIRST 100 ROWS ONLY;')
+})
+
+test('按列声明识别日期和时间编辑器，保留不同数据库的类型含义', () => {
+  for (const engine of ['mysql', 'mariadb', 'tidb', 'oceanBase']) {
+    assert.equal(temporalKind(engine, 'DATE'), 'date')
+    assert.equal(temporalKind(engine, 'time(6)'), 'time')
+    assert.equal(temporalKind(engine, 'datetime(3)'), 'datetime')
+    assert.equal(temporalKind(engine, 'timestamp'), 'datetime')
+    assert.equal(temporalKind(engine, "enum('date','time')"), undefined)
+  }
+  for (const engine of ['postgres', 'kingBase', 'openGauss']) {
+    assert.equal(temporalKind(engine, 'timestamp with time zone'), 'datetime')
+    assert.equal(temporalKind(engine, 'time without time zone'), 'time')
+  }
+  assert.equal(temporalKind('sqlServer', 'timestamp'), undefined)
+  assert.equal(temporalKind('sqlServer', 'datetime2'), 'datetime')
+  assert.equal(temporalKind('oracle', 'DATE'), 'datetime')
+  assert.equal(temporalKind('clickHouse', 'Nullable(DateTime64(3))'), 'datetime')
+  assert.equal(temporalKind('sqlite', 'DATE'), 'date')
+  assert.equal(temporalKind('sqlite', 'TEXT'), undefined)
 })

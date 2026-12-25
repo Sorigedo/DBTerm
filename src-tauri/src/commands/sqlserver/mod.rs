@@ -12,9 +12,9 @@ pub mod extra;
 pub mod ha;
 pub mod security;
 mod table_ops;
-pub use table_ops::ss_update_cell;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
+pub use table_ops::ss_update_cell;
 use tauri::State;
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
 use tokio::net::TcpStream;
@@ -342,6 +342,24 @@ pub async fn dispatch_ss_query(
     query_on_entry(&entry_arc, sql).await
 }
 
+pub async fn dispatch_ss_query_with_sink(
+    id: &str,
+    config: &ConnConfig,
+    sql: &str,
+    pool: &SsPool,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<crate::models::QueryResult, String> {
+    require_sql(config, sql)?;
+    let entry_arc = get_entry(
+        id,
+        pool,
+        config,
+        crate::keychain::get_password(id)?.as_deref(),
+    )
+    .await?;
+    query_on_entry_with_sink(&entry_arc, sql, rows_sink).await
+}
+
 /// Explicit transactions execute on a retained session without loading new config.
 pub async fn query_on_entry(
     entry_arc: &Arc<Mutex<SsEntry>>,
@@ -351,9 +369,26 @@ pub async fn query_on_entry(
     query_on_locked_entry(&mut entry, sql).await
 }
 
+pub async fn query_on_entry_with_sink(
+    entry_arc: &Arc<Mutex<SsEntry>>,
+    sql: &str,
+    rows_sink: &mut crate::commands::query::QueryRowSink,
+) -> Result<crate::models::QueryResult, String> {
+    let mut entry = entry_arc.lock().await;
+    query_on_locked_entry_with_sink(&mut entry, sql, Some(rows_sink)).await
+}
+
 pub async fn query_on_locked_entry(
     entry: &mut SsEntry,
     sql: &str,
+) -> Result<crate::models::QueryResult, String> {
+    query_on_locked_entry_with_sink(entry, sql, None).await
+}
+
+async fn query_on_locked_entry_with_sink(
+    entry: &mut SsEntry,
+    sql: &str,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
 ) -> Result<crate::models::QueryResult, String> {
     let t0 = std::time::Instant::now();
 
@@ -377,7 +412,6 @@ pub async fn query_on_locked_entry(
         .await
         .map_err(|e| format!("SQL Server 查询失败: {e}"))?;
     use futures::TryStreamExt;
-    let mut budget = crate::commands::query_result_budget::ResultBudget::default();
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut affected = 0;
@@ -405,14 +439,16 @@ pub async fn query_on_locked_entry(
                 {
                     affected = row.get::<i32, _>(0).unwrap_or(0) as u64;
                 } else if row.result_index() == 0 {
-                    budget.start_row()?;
                     let mut decoded = Vec::new();
                     for i in 0..columns.len() {
                         let cell = cell_to_string(&row, i);
-                        budget.cell(cell.as_deref())?;
                         decoded.push(cell);
                     }
-                    rows.push(decoded);
+                    if let Some(sink) = rows_sink.as_deref_mut() {
+                        sink.push(decoded).await?;
+                    } else {
+                        rows.push(decoded);
+                    }
                 }
             }
             _ => {}
@@ -1320,16 +1356,8 @@ mod pool_identity_tests {
         assert!(update.contains("CONVERT(varbinary(max),CONVERT(nvarchar(max)"));
         assert!(update.contains("字段或定位键尚不能恢复精确并发基线"));
         for kind in [
-            "varchar",
-            "nvarchar",
-            "char",
-            "nchar",
-            "tinyint",
-            "smallint",
-            "int",
-            "bigint",
-            "decimal",
-            "numeric",
+            "varchar", "nvarchar", "char", "nchar", "tinyint", "smallint", "int", "bigint",
+            "decimal", "numeric",
         ] {
             assert!(update.contains(&format!("\"{kind}\"")), "{kind}");
         }
@@ -1414,14 +1442,13 @@ mod pool_identity_tests {
             lost_commit: false,
             lost_rollback: true,
         };
-        let error =
-            super::table_ops::finish_single_row_update(
-                &mut failed,
-                Err("write failed".into()),
-                execute,
-            )
-                .await
-                .unwrap_err();
+        let error = super::table_ops::finish_single_row_update(
+            &mut failed,
+            Err("write failed".into()),
+            execute,
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.contains("write failed")
                 && error.contains("lost rollback")
@@ -1433,10 +1460,12 @@ mod pool_identity_tests {
             lost_commit: true,
             lost_rollback: false,
         };
-        assert!(super::table_ops::finish_single_row_update(&mut commit, Ok(1), execute)
-            .await
-            .unwrap_err()
-            .contains("未知"));
+        assert!(
+            super::table_ops::finish_single_row_update(&mut commit, Ok(1), execute)
+                .await
+                .unwrap_err()
+                .contains("未知")
+        );
         assert_eq!(commit.calls, ["COMMIT TRANSACTION"]);
     }
     #[test]

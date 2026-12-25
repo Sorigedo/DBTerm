@@ -355,7 +355,7 @@ impl super::super::same_engine::SameEngineStrategy for SameEngine {
     }
 }
 
-pub(in crate::commands::db_extra) async fn migrate_same_engine(
+pub(in crate::commands::db_extra::db_migration) async fn migrate_same_engine(
     request: super::super::same_engine::SameEngineRequest<'_>,
 ) -> Result<MigrateResult, String> {
     super::super::same_engine::migrate(&SameEngine, request).await

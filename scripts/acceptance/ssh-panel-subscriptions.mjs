@@ -22,6 +22,11 @@ try{
    window.ipcCalls.push({command,args})
    if(command==='plugin:event|listen')return next++
    if(command==='plugin:event|unlisten')return
+   if(command==='get_server_perf')return {
+    hostname:'long-server-name-01234567890123456789',ip:'192.0.2.1',os:'CentOS Linux 7 (Core)',username:'demo',uptime:'2:57',
+    cpuCount:2,cpuTotal:12,cpuCores:[10,14],memTotal:8589934592,memUsed:1073741824,swapTotal:0,swapUsed:0,
+    diskUsed:640000000000,diskTotal:112000000000000,disks:[],netRx:0,netTx:0,processes:[]
+   }
    if(command==='list_files')return Array.from({length:1000},(_,i)=>({name:'fixture-'+i+'.txt',path:'/isolated-fixture/fixture-'+i+'.txt',isDir:false,size:i,modified:'2026-12-01 12:00',permissions:'-rw-------'}))
    throw new Error('Unexpected IPC '+command)
   }}
@@ -47,6 +52,24 @@ try{
  await page.waitForFunction(()=>document.querySelector('.cmd-row__label')?.textContent.includes('printf isolated-fixture'))
  await page.locator('.ssh-panel__btn[data-tip="关闭"]').click()
  await page.waitForFunction(()=>!document.querySelector('.ssh-side-panel'))
+ await page.evaluate(()=>window.app.setState({activeSshPanel:'perf'}))
+ await page.locator('.perf-info-grid').waitFor()
+ await page.locator('.perf-section-title').first().click()
+ for(const scheme of ['light','dark']){
+  await page.evaluate(async value=>{
+   const {applyTheme,DEFAULT_LIGHT_THEME,DEFAULT_DARK_THEME}=await import('/src/stores/settingsStore.ts')
+   applyTheme(value==='light'?DEFAULT_LIGHT_THEME:DEFAULT_DARK_THEME,false)
+  },scheme)
+  const panel=page.locator('.ssh-side-panel')
+  assert.ok(await panel.evaluate(el=>{
+   const bg=sel=>getComputedStyle(el.querySelector(sel)).backgroundColor
+   const body=el.querySelector('.ssh-panel__body')
+   return bg('.ssh-panel')===getComputedStyle(document.documentElement).backgroundColor &&
+    bg('.perf-info-item')===bg('.ssh-panel') && bg('.ssh-panel__header')!==bg('.ssh-panel') &&
+    bg('.perf-section-body')===bg('.ssh-panel') && body.scrollWidth<=body.clientWidth
+  }),scheme+' SSH drawer theme or overflow')
+  if(process.env.SSH_SCREENSHOTS)await panel.screenshot({path:process.env.SSH_SCREENSHOTS+'/ssh-'+scheme+'.png'})
+ }
  await page.evaluate(()=>window.unmount())
  assert.deepEqual(errors,[])
  console.log(JSON.stringify({files,history}))

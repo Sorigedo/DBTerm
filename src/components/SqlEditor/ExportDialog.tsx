@@ -5,7 +5,7 @@ import SearchableSelect from '../DbTools/SearchableSelect'
 import { formatDuration } from '../../utils/formatDuration'
 import { registerExportRestoreHandler, unregisterExportCancelHandler, unregisterExportRestoreHandler, useExportTaskStore } from '../../stores/exportTaskStore'
 import { registerStreamExportCancellation, shouldPublishExportProgress, updateExportTaskFromProgress } from '../../utils/exportTasks'
-import { boundedRowBatches, boundedTextChunks, formatCachedTextChunks, type ExportFormat } from './exportDialogStrategy'
+import { boundedRowBatches, boundedTextChunks, canReuseCachedResult, formatCachedTextChunks, type ExportFormat } from './exportDialogStrategy'
 
 interface Props {
   connectionId: string
@@ -197,8 +197,8 @@ export default function ExportDialog({ connectionId, sqlText, schema, onClose, c
       cancelRequestedRef.current = true
     })
 
-    // 当前 SQL 已经在结果区执行过时，直接导出缓存结果，避免复杂 SQL 被数据库再次执行。
-    if (resultSets.length === 1) {
+    // Parquet 必须由 DuckDB 原生 COPY 生成，不能把缓存行当文本写入 .parquet。
+    if (resultSets.length === 1 && canReuseCachedResult(format)) {
       const cached = resultSets[0].result
       try {
         const { invoke } = await import('@tauri-apps/api/core')

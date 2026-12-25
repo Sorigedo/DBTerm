@@ -1,4 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FileList } from './FileList'
+import { Deployment } from './Deployment'
+import { FileActions, FilePreview, useFileSelection } from './FileActions'
+import { detachFiles, dockFiles, originParams } from './fileDock'
+import { PanelBottom, PanelRight, Minimize2, Maximize2 } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -25,7 +30,7 @@ interface FileEntry {
 
 interface Transfer {
   id: string
-  type: 'upload' | 'download'
+  type: 'upload' | 'download' | 'archive'
   filename: string
   status: 'progress' | 'done' | 'error'
   message?: string
@@ -41,7 +46,12 @@ interface Transfer {
 
 interface Props {
   connId: string
+  initialLocalPath?: string
   initialRemotePath?: string
+  dock?: 'bottom' | 'right'
+  onToggleDock?: () => void
+  onCompact?: (path: string) => void
+  onClose?: () => void
 }
 
 interface MenuItem {
@@ -136,12 +146,6 @@ function localPathsFromDataTransfer(dt: DataTransfer | null): string[] {
   return paths
 }
 
-function transferPayload(dt: DataTransfer): { side: Side; entry: FileEntry } | null {
-  const raw = dt.getData('application/x-dbterm-file')
-  if (!raw) return null
-  try { return JSON.parse(raw) as { side: Side; entry: FileEntry } } catch { return null }
-}
-
 function fileBaseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path
 }
@@ -214,7 +218,8 @@ function ContextMenu({ menu, onClose }: { menu: CtxMenu; onClose: () => void }) 
   )
 }
 
-export default function FileManagerWindow({ connId, initialRemotePath }: Props) {
+export default function FileManagerWindow({ connId, initialLocalPath, initialRemotePath, dock, onToggleDock, onCompact, onClose }: Props) {
+  const [returning, setReturning] = useState(false)
   const [localPath, setLocalPath] = useState('')
   const [remotePath, setRemotePath] = useState(initialRemotePath || '/')
   const [remoteStartPath, setRemoteStartPath] = useState(initialRemotePath || '/')
@@ -229,8 +234,11 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
   const [ctxMenu, setCtxMenu] = useState<CtxMenu | null>(null)
   const [dragPreview, setDragPreview] = useState<{ side: Side; name: string; x: number; y: number } | null>(null)
   const [picker, setPicker] = useState<{ side: Side; left: number; top: number; width: number } | null>(null)
-  const [selectedLocal, setSelectedLocal] = useState<FileEntry | null>(null)
-  const [selectedRemote, setSelectedRemote] = useState<FileEntry | null>(null)
+  const local = useFileSelection(localEntries)
+  const remote = useFileSelection(remoteEntries)
+  const [preview, setPreview] = useState<{ side: Side; path: string } | null>(null)
+  const localDir = useRef('')
+  const remoteDir = useRef('')
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
   const [inputDialog, setInputDialog] = useState<InputState | null>(null)
   const [infoEntry, setInfoEntry] = useState<{ side: Side; entry: FileEntry | null } | null>(null)
@@ -264,6 +272,8 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
 
   const loadLocal = useCallback(async (p: string) => {
     const request = ++localRequestRef.current
+    localDir.current = ''
+    local.clear()
     setLocalLoading(true)
     setError('')
     try {
@@ -271,7 +281,7 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
       if (request !== localRequestRef.current) return
       setLocalPath(p)
       setLocalEntries(list)
-      setSelectedLocal(null)
+      localDir.current = p
     } catch (e) {
       if (request !== localRequestRef.current) return
       setError(String(e))
@@ -283,14 +293,19 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
 
   const loadRemote = useCallback(async (p: string) => {
     const request = ++remoteRequestRef.current
+    remoteDir.current = ''
+    remote.clear()
     setRemoteLoading(true)
     setError('')
     try {
       const list = await invoke<FileEntry[]>('list_files', { id: connId, path: p })
       if (request !== remoteRequestRef.current) return
+      if (list.some(entry => !entry.name || entry.name === '.' || entry.name === '..' || entry.name.includes('/'))) {
+        throw new Error('远端目录包含非法文件名')
+      }
       setRemotePath(p)
       setRemoteEntries(list)
-      setSelectedRemote(null)
+      remoteDir.current = p
     } catch (e) {
       if (request !== remoteRequestRef.current) return
       setError(String(e))
@@ -298,13 +313,20 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
     } finally {
       if (request === remoteRequestRef.current) setRemoteLoading(false)
     }
-  }, [connId])
+  }, [connId, remote.clear])
 
   useEffect(() => {
     let stale = false
-    invoke<string>('get_local_start_path')
+    const start = initialLocalPath || (!dock && originParams.get('localPath'))
+    const localStart = start ? Promise.resolve(start) : invoke<string>('get_local_start_path')
+    localStart
       .then(path => { if (!stale) loadLocal(path) })
       .catch(e => { if (!stale) setError(String(e)) })
+    return () => { stale = true }
+  }, [loadLocal, initialLocalPath, dock != null])
+
+  useEffect(() => {
+    let stale = false
     if (initialRemotePath) {
       setRemoteStartPath(initialRemotePath)
       loadRemote(initialRemotePath)
@@ -320,7 +342,7 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
         .catch(() => { if (!stale) loadRemote('/') })
     }
     return () => { stale = true }
-  }, [connId, initialRemotePath, loadLocal, loadRemote])
+  }, [connId, initialRemotePath, loadRemote])
 
   useEffect(() => {
     let unlisten: (() => void) | null = null
@@ -341,22 +363,23 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
     return () => { stale = true; unlisten?.() }
   }, [connId])
 
-  const uploadPath = async (path: string) => {
+  const uploadPath = async (path: string, batch = false, directory = false) => {
     const filename = fileBaseName(path)
     const target = joinRemote(remotePath, filename)
     const tid = `ul-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     addTransfer({ id: tid, type: 'upload', filename, status: 'progress', transferred: 0, source: path, target })
     try {
-      await invoke('upload_file_path', { id: connId, remotePath: target, localPath: path, transferId: tid })
+      if (directory) await invoke('upload_dir', { id: connId, remoteBase: remotePath, localPath: path, transferId: tid })
+      else await invoke('upload_file_path', { id: connId, remotePath: target, localPath: path, transferId: tid })
       finishTransfer(tid, 'done', `已上传至：${remotePath}`)
-      loadRemote(remotePath)
+      if (!batch && remoteDir.current === remotePath) loadRemote(remotePath)
     } catch (e) {
       const msg = String(e)
-      if (msg.includes('只支持上传单个文件') || msg.includes('Is a directory') || msg.includes('目录')) {
+      if (!directory && (msg.includes('只支持上传单个文件') || msg.includes('Is a directory') || msg.includes('目录'))) {
         try {
           await invoke('upload_dir', { id: connId, remoteBase: remotePath, localPath: path, transferId: tid })
           finishTransfer(tid, 'done', `已上传至：${target}`)
-          loadRemote(remotePath)
+          if (!batch && remoteDir.current === remotePath) loadRemote(remotePath)
           return
         } catch (dirErr) {
           finishTransfer(tid, 'error', String(dirErr))
@@ -385,7 +408,65 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
       const cmd = entry.isDir ? 'download_dir_to' : 'download_file_to'
       const local = await invoke<string>(cmd, { id: connId, remotePath: entry.path, localDir: localPath, transferId: tid })
       finishTransfer(tid, 'done', `已保存到：${local}`)
-      loadLocal(localPath)
+    } catch (e) {
+      finishTransfer(tid, 'error', String(e))
+    }
+  }
+
+  const transfer = (side: Side, items: FileEntry[]) => {
+    if (!items.length || localLoading || remoteLoading) return
+    if (!localDir.current || !remoteDir.current) {
+      setError('请先打开有效的本地目录和远程目录')
+      return
+    }
+    if (items.some(e => !e.name || e.name === '.' || e.name === '..' || /[\\/]/.test(e.name))) {
+      setError('文件名含不支持的路径分隔符，请单独处理')
+      return
+    }
+    const upload = side === 'local'
+    const target = upload ? remotePath : localPath
+    const existing = new Set((upload ? remoteEntries : localEntries).map(e => e.name.toLowerCase()))
+    const conflicts = items.filter(item => existing.has(item.name.toLowerCase()))
+    const request = upload ? remoteRequestRef : localRequestRef
+    const version = request.current
+    const run = async () => {
+      setConfirm(null)
+      if (request.current !== version) { setError('目标目录已变化，请重新选择'); return }
+      for (const entry of items) {
+        if (upload) await uploadPath(entry.path, true, entry.isDir)
+        else await downloadEntry(entry)
+      }
+      if (request.current === version) {
+        if (upload) loadRemote(target)
+        else loadLocal(target)
+      }
+    }
+    if (conflicts.length) {
+      setConfirm({ title: '目标目录存在同名项', desc: target + ' 中有 ' + conflicts.length + ' 个同名项，继续可能覆盖文件或合并目录。', okText: '继续传输', danger: true, onOk: run })
+    } else void run()
+  }
+
+  const archive = async (server: boolean) => {
+    if (!remoteDir.current || (!server && !localDir.current)) {
+      setError('请先打开有效的目标目录')
+      return
+    }
+    const request = server ? remoteRequestRef : localRequestRef
+    const version = request.current
+    const tid = 'archive-' + crypto.randomUUID()
+    const filename = (server ? '远程打包' : '压缩下载') + ' · ' + remote.items.length + ' 项'
+    addTransfer({ id: tid, type: server ? 'archive' : 'download', filename, status: 'progress',
+      transferred: 0, source: remotePath, target: server ? remotePath : localPath })
+    try {
+      const saved = await invoke<string>('create_ssh_archive', {
+        id: connId, directory: remotePath, names: remote.items.map(e => e.name),
+        localDir: server ? null : localPath, transferId: tid,
+      })
+      finishTransfer(tid, 'done', '已保存到：' + saved)
+      if (request.current === version) {
+        if (server) loadRemote(remotePath)
+        else loadLocal(localPath)
+      }
     } catch (e) {
       finishTransfer(tid, 'error', String(e))
     }
@@ -406,14 +487,10 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
   const handleDrop = (side: Side, e: React.DragEvent) => {
     e.preventDefault()
     setDragOver(null)
-    const payload = transferPayload(e.dataTransfer)
     if (side === 'remote') {
-      if (payload?.side === 'local') { uploadPath(payload.entry.path); return }
       const paths = localPathsFromDataTransfer(e.dataTransfer)
-      if (paths.length) paths.forEach(uploadPath)
-      return
+      if (paths.length) paths.forEach(path => uploadPath(path))
     }
-    if (payload?.side === 'remote') downloadEntry(payload.entry)
   }
 
   const cancelTransfer = (tid: string) => {
@@ -541,10 +618,18 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
             { label: '复制当前路径', icon: <Copy size={12} />, onClick: () => copyPath(remotePath) },
           ]
     }
+    const selected = side === 'local' ? local : remote
+    if (selected.items.length > 1 && selected.paths.has(entry.path)) {
+      return [
+        { label: (side === 'local' ? '上传' : '下载') + '所选 ' + selected.items.length + ' 项', icon: side === 'local' ? <Upload size={12}/> : <Download size={12}/>, onClick: () => transfer(side, selected.items) },
+        ...(side === 'remote' ? [{ label: '在远程打包', onClick: () => archive(true) }, { label: '压缩下载', onClick: () => archive(false) }] : []),
+      ]
+    }
     if (side === 'local') {
       return [
-        { label: entry.isDir ? '打开文件夹' : '上传到远程', icon: entry.isDir ? <FolderInput size={12} /> : <Upload size={12} />, onClick: () => entry.isDir ? loadLocal(entry.path) : uploadPath(entry.path) },
-        ...(entry.isDir ? [{ label: '上传到远程', icon: <Upload size={12} />, onClick: () => uploadPath(entry.path) }] : []),
+        ...(!entry.isDir ? [{ label: '查看文件', onClick: () => setPreview({ side, path: entry.path }) }] : []),
+        { label: entry.isDir ? '打开文件夹' : '上传到远程', icon: entry.isDir ? <FolderInput size={12} /> : <Upload size={12} />, onClick: () => entry.isDir ? loadLocal(entry.path) : transfer('local', [entry]) },
+        ...(entry.isDir ? [{ label: '上传到远程', icon: <Upload size={12} />, onClick: () => transfer('local', [entry]) }] : []),
         { label: '查看信息/大小', icon: <Info size={12} />, onClick: () => setInfoEntry({ side, entry }) },
         { separator: true },
         { label: '重命名', icon: <Edit3 size={12} />, onClick: () => renameEntry(side, entry) },
@@ -555,8 +640,9 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
       ]
     }
     return [
-      { label: entry.isDir ? '打开文件夹' : '下载到本地', icon: entry.isDir ? <FolderInput size={12} /> : <Download size={12} />, onClick: () => entry.isDir ? loadRemote(entry.path) : downloadEntry(entry) },
-      ...(entry.isDir ? [{ label: '下载到本地', icon: <Download size={12} />, onClick: () => downloadEntry(entry) }] : []),
+      ...(!entry.isDir ? [{ label: '查看文件', onClick: () => setPreview({ side, path: entry.path }) }] : []),
+      { label: entry.isDir ? '打开文件夹' : '下载到本地', icon: entry.isDir ? <FolderInput size={12} /> : <Download size={12} />, onClick: () => entry.isDir ? loadRemote(entry.path) : transfer('remote', [entry]) },
+      ...(entry.isDir ? [{ label: '下载到本地', icon: <Download size={12} />, onClick: () => transfer('remote', [entry]) }] : []),
       { label: '查看信息/大小', icon: <Info size={12} />, onClick: () => setInfoEntry({ side, entry }) },
       { separator: true },
       { label: '重命名', icon: <Edit3 size={12} />, onClick: () => renameEntry(side, entry) },
@@ -574,6 +660,40 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
     setCtxMenu({ x: e.clientX, y: e.clientY, items: buildMenuItems(side, entry) })
   }
 
+  const moveInto = (side: Side, items: FileEntry[], folder: string) => {
+    if (items.some(e => e.path === folder)) return
+    const here = side === 'local'
+    setConfirm({
+      title: '移动到文件夹', desc: '将 ' + items.length + ' 项移入 ' + folder + '，源目录将不再保留这些项目。',
+      okText: '移动',
+      onOk: async () => {
+        setConfirm(null)
+        let moved = 0
+        try {
+          const list = await invoke<FileEntry[]>(here ? 'list_local_files' : 'list_files',
+            here ? { path: folder } : { id: connId, path: folder })
+          const existing = new Set(list.map(e => e.name.toLowerCase()))
+          for (const item of items) {
+            if (existing.has(item.name.toLowerCase())) throw new Error('目标已有同名项：' + item.name)
+            existing.add(item.name.toLowerCase())
+            if (here && item.path !== item.path.trim()) throw new Error('路径首尾含空格，无法安全移动')
+          }
+          for (const item of items) {
+            if (here) await invoke('rename_local_file', { from: item.path, to: joinLocal(folder, item.name) })
+            else await invoke('rename_file', { id: connId, from: item.path, to: joinRemote(folder, item.name) })
+            moved++
+          }
+          refreshSide(side)
+        } catch (e) {
+          if (moved) await (here ? loadLocal(localPath) : loadRemote(remotePath))
+          setError('已移动 ' + moved + ' 项，操作停止。' + String(e))
+        }
+      },
+    })
+  }
+
+  const stopDrag = useRef<(() => void) | null>(null)
+  useEffect(() => () => stopDrag.current?.(), [connId])
   const clearFileDrag = useCallback(() => {
     dragRef.current = null
     setDragPreview(null)
@@ -581,11 +701,14 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
     document.body.classList.remove('file-dragging')
   }, [])
 
-  const handleFilePointerDown = useCallback((side: Side, entry: FileEntry, e: React.PointerEvent) => {
+  const handleFilePointerDown = (side: Side, entry: FileEntry, e: React.PointerEvent) => {
     if (e.button !== 0) return
     if ((e.target as HTMLElement).closest('button, input, textarea')) return
     e.preventDefault()
     e.stopPropagation()
+    stopDrag.current?.()
+    const selection = side === 'local' ? local : remote
+    const items = selection.paths.has(entry.path) ? selection.items : [entry]
     const drag: FileDrag = { side, entry, startX: e.clientX, startY: e.clientY, started: false }
     dragRef.current = drag
     const onMove = (ev: PointerEvent) => {
@@ -598,10 +721,11 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
       }
       const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null
       const pane = el?.closest<HTMLElement>('[data-fm-side]')?.dataset.fmSide as Side | undefined
-      setDragOver(pane ?? null)
-      setDragPreview({ side: cur.side, name: cur.entry.name, x: ev.clientX, y: ev.clientY })
+      setDragOver(pane === side ? null : pane ?? null)
+      setDragPreview({ side: cur.side, name: items.length > 1 ? items.length + ' 项' : cur.entry.name, x: ev.clientX, y: ev.clientY })
     }
     const onUp = (ev: PointerEvent) => {
+      stopDrag.current = null
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
@@ -611,36 +735,61 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
       const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null
       const pane = el?.closest<HTMLElement>('[data-fm-side]')?.dataset.fmSide as Side | undefined
       clearFileDrag()
-      if (!started || !pane || pane === cur.side) return
-      if (cur.side === 'local' && pane === 'remote') uploadPath(cur.entry.path)
-      if (cur.side === 'remote' && pane === 'local') downloadEntry(cur.entry)
+      if (!started || !pane) return
+      if (pane !== cur.side) transfer(cur.side, items)
+      else {
+        const folder = el?.closest<HTMLElement>('[data-folder]')?.dataset.folder
+        if (folder) moveInto(side, items, folder)
+      }
     }
     const onCancel = () => {
+      stopDrag.current = null
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
       clearFileDrag()
     }
+    stopDrag.current = onCancel
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onCancel)
-  }, [clearFileDrag, downloadEntry, uploadPath])
+  }
 
-  const title = useMemo(() => '文件管理', [])
   const now = Date.now()
 
   return (
     <div
-      className="fm-window"
+      className={dock ? "fm-window fm-docked" : "fm-window"}
       onPointerDownCapture={(e) => {
         if (shouldCloseFileMenuFromTarget(e.target as Element | null)) setCtxMenu(null)
       }}
     >
-      <div className="fm-window__titlebar" data-tauri-drag-region>
-        <div className="fm-window__title"><FolderOpen size={15} />{title}</div>
-        <button className="ssh-panel__btn" onClick={() => getCurrentWindow().close()} data-tip="关闭">
-          <X size={14} />
-        </button>
+      {preview && <FilePreview id={preview.side === 'remote' ? connId : undefined} path={preview.path} close={() => setPreview(null)} />}
+      <div className="fm-window__titlebar" data-tauri-drag-region={dock ? undefined : true}>
+        <div className="fm-window__title"><FolderOpen size={15} />文件管理</div>
+        <div style={{display: 'flex', alignItems: 'center', gap: 4}}>
+          <Deployment id={connId} localDir={localPath} remoteDir={remotePath}
+            ready={!!localDir.current && !!remoteDir.current && !localLoading && !remoteLoading}
+            navigate={pair => { loadLocal(pair.localDir); loadRemote(pair.remoteDir) }}
+            refresh={() => { if (remoteDir.current === remotePath) loadRemote(remotePath) }} />
+          {!dock && originParams.has('origin') && (
+            <button className="fm-mode" disabled={returning || transfers.some(t => t.status === 'progress')}
+              onClick={() => {
+                setReturning(true)
+                dockFiles(connId, remotePath, localPath).catch(e => { setError(String(e)); setReturning(false) })
+              }}><Minimize2 size={14} />{returning ? '正在收回…' : '收回面板'}</button>
+          )}
+          {dock && <>
+            <button className="fm-mode" onClick={() => onCompact?.(remotePath)}>单栏编辑</button>
+            <button className="ssh-panel__btn" onClick={onToggleDock} aria-label={dock === 'bottom' ? '移到右侧' : '移到底部'} data-tip={dock === 'bottom' ? '移到右侧' : '移到底部'}>
+              {dock === 'bottom' ? <PanelRight size={14}/> : <PanelBottom size={14}/>}
+            </button>
+            <button className="ssh-panel__btn" aria-label="独立窗口" data-tip="独立窗口" onClick={() => detachFiles(connId, remotePath, localPath).then(onClose).catch(e => setError(String(e)))}><Maximize2 size={14}/></button>
+          </>}
+          <button className="ssh-panel__btn" onClick={onClose ?? (() => getCurrentWindow().close())} data-tip="关闭">
+            <X size={14} />
+          </button>
+        </div>
       </div>
 
       {error && <div className="panel-error" style={{ margin: 8 }}>{error}</div>}
@@ -659,27 +808,29 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
           onUp={() => loadLocal(localParent(localPath))}
           onPath={loadLocal}
           onPickDir={pickLocalDir}
-          onOpen={(entry) => entry.isDir && loadLocal(entry.path)}
+          onOpen={(entry) => entry.isDir ? loadLocal(entry.path) : setPreview({ side: 'local', path: entry.path })}
           onContextMenu={openCtxMenu}
           onDragState={setDragOver}
           onFilePointerDown={handleFilePointerDown}
           onOpenPicker={(anchor) => setPicker({ side: 'local', ...anchor })}
-          selectedPath={selectedLocal?.path ?? null}
-          onSelect={setSelectedLocal}
+          selection={local}
+          actions={<FileActions selection={local} disabled={localLoading || remoteLoading || !localPath}
+            transfer={() => transfer('local', local.items)}
+            preview={path => setPreview({ side: 'local', path })} />}
         />
         <div className="fm-transfer-column">
           <button
             className="fm-transfer-btn"
-            disabled={!selectedLocal}
-            onClick={() => selectedLocal && uploadPath(selectedLocal.path)}
+            disabled={!local.items.length || localLoading || remoteLoading}
+            onClick={() => transfer('local', local.items)}
             data-tip="传到远程"
           >
             <ArrowRight size={16} />
           </button>
           <button
             className="fm-transfer-btn"
-            disabled={!selectedRemote}
-            onClick={() => selectedRemote && downloadEntry(selectedRemote)}
+            disabled={!remote.items.length || localLoading || remoteLoading}
+            onClick={() => transfer('remote', remote.items)}
             data-tip="传到本地"
           >
             <ArrowLeft size={16} />
@@ -697,13 +848,15 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
           onRefresh={() => loadRemote(remotePath)}
           onUp={() => loadRemote(remoteParent(remotePath))}
           onPath={loadRemote}
-          onOpen={(entry) => entry.isDir ? loadRemote(entry.path) : undefined}
+          onOpen={(entry) => entry.isDir ? loadRemote(entry.path) : setPreview({ side: 'remote', path: entry.path })}
           onContextMenu={openCtxMenu}
           onDragState={setDragOver}
           onFilePointerDown={handleFilePointerDown}
           onOpenPicker={(anchor) => setPicker({ side: 'remote', ...anchor })}
-          selectedPath={selectedRemote?.path ?? null}
-          onSelect={setSelectedRemote}
+          selection={remote}
+          actions={<FileActions selection={remote} disabled={localLoading || remoteLoading || !localPath}
+            transfer={() => transfer('remote', remote.items)} archive={archive}
+            preview={path => setPreview({ side: 'remote', path })} />}
         />
       </div>
 
@@ -733,12 +886,13 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
             const timeText = formatTransferElapsed(t.finalElapsed ?? elapsed)
             return (
               <div key={t.id} className={`transfer-table__row transfer-table__row--${t.status}`}>
-                <span className={`transfer-table__chip transfer-table__chip--${t.type}`}>{t.type === 'upload' ? '上传' : '下载'}</span>
+                <span className={`transfer-table__chip transfer-table__chip--${t.type}`}>{t.type === 'archive' ? '打包' : t.type === 'upload' ? '上传' : '下载'}</span>
                 <span className="transfer-table__name" title={t.filename}>{t.filename}</span>
                 <span className="transfer-table__progress">
-                  <span className="transfer-table__msg">
+                  <span className="transfer-table__msg" title={t.message}>
                     {t.status === 'progress'
-                      ? `${pct !== null ? `${pct}% · ` : ''}${formatBytes(transferred)} / ${formatBytes(t.total ?? 0)}`
+                      ? t.type === 'archive' ? '正在远程打包…' : pct === null ? formatBytes(transferred)
+                        : `${pct}% · ${formatBytes(transferred)} / ${formatBytes(t.total ?? 0)}`
                       : t.message}
                   </span>
                   {t.status === 'progress' && (
@@ -764,7 +918,9 @@ export default function FileManagerWindow({ connId, initialRemotePath }: Props) 
                     <Copy size={11} />
                   </button>
                 </div>
-                <button className="transfer-item__close" onClick={() => t.status === 'progress' ? cancelTransfer(t.id) : removeTransfer(t.id)}>
+                <button className="transfer-item__close" disabled={t.type === 'archive' && t.status === 'progress'}
+                  title={t.type === 'archive' && t.status === 'progress' ? '正在等待服务器完成打包' : t.status === 'progress' ? '取消传输' : '移除记录'}
+                  onClick={() => t.status === 'progress' ? cancelTransfer(t.id) : removeTransfer(t.id)}>
                   <X size={11} />
                 </button>
               </div>
@@ -916,7 +1072,7 @@ function FileInfoDialog({ side, entry, onClose }: { side: Side; entry: FileEntry
   )
 }
 
-function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop, onRefresh, onUp, onPath, onPickDir, onOpen, onDragState, onContextMenu, onFilePointerDown, onOpenPicker, selectedPath, onSelect }: {
+function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop, onRefresh, onUp, onPath, onPickDir, onOpen, onDragState, onContextMenu, onFilePointerDown, onOpenPicker, selection, actions }: {
   side: Side
   title: string
   Icon: LucideIcon
@@ -934,8 +1090,8 @@ function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop,
   onContextMenu: (e: React.MouseEvent, side: Side, entry: FileEntry | null) => void
   onFilePointerDown: (side: Side, entry: FileEntry, e: React.PointerEvent) => void
   onOpenPicker: (anchor: { left: number; top: number; width: number }) => void
-  selectedPath: string | null
-  onSelect: (entry: FileEntry) => void
+  selection: ReturnType<typeof useFileSelection<FileEntry>>
+  actions: React.ReactNode
 }) {
   const [pathDraft, setPathDraft] = useState(path)
   useEffect(() => setPathDraft(path), [path])
@@ -944,6 +1100,8 @@ function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop,
     <section
       className={`fm-pane${dragOver ? ' fm-pane--drag' : ''}`}
       data-fm-side={side}
+      tabIndex={0}
+      onKeyDown={selection.keyDown}
       onDragEnter={(e) => { e.preventDefault(); onDragState(side) }}
       onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; onDragState(side) }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onDragState(null) }}
@@ -955,6 +1113,7 @@ function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop,
     >
       <div className="fm-pane__header">
         <div className="fm-pane__title"><Icon size={14} />{title}</div>
+        {actions}
         <div className="fm-pane__actions">
           {onPickDir && <button className="ssh-panel__btn" onClick={onPickDir} data-tip="选择本地目录"><FolderOpen size={13} /></button>}
           <button className="ssh-panel__btn" onClick={onRefresh} data-tip="刷新"><RefreshCw size={13} /></button>
@@ -984,22 +1143,19 @@ function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop,
         {loading ? (
           <div className="panel-loading"><Loader2 size={20} className="spin" /></div>
         ) : (
-          <div className="file-list">
-            <div className="file-list-header">
-              <span className="file-list-header__icon" />
-              <span className="file-list-header__name">名称</span>
-              <span className="file-list-header__size">大小</span>
-              <span className="file-list-header__date">修改时间</span>
-            </div>
+          <FileList layout={side}>
             {entries.length === 0 && <div className="fm-empty">目录为空</div>}
             {entries.map(entry => (
               <div
                 key={entry.path}
-                className={`file-row${selectedPath === entry.path ? ' file-row--selected' : ''}`}
+                data-folder={entry.isDir ? entry.path : undefined}
+                className={`file-row${selection.paths.has(entry.path) ? ' file-row--selected' : ''}`}
                 onPointerDown={(e) => {
-                  onSelect(entry)
+                  e.currentTarget.closest('section')?.focus({ preventScroll: true })
+                  if (e.button === 2 && !selection.paths.has(entry.path)) selection.select(entry, e)
                   onFilePointerDown(side, entry, e)
                 }}
+                onClick={e => selection.select(entry, e)}
                 onDoubleClick={() => onOpen(entry)}
                 onContextMenu={(e) => onContextMenu(e, side, entry)}
               >
@@ -1009,10 +1165,9 @@ function FilePane({ side, title, Icon, path, entries, loading, dragOver, onDrop,
                 <span className="file-row__name" title={entry.name}>{entry.name}</span>
                 <span className="file-row__size">{entry.isDir ? '-' : formatSize(entry.size)}</span>
                 <span className="file-row__date">{entry.modified?.slice(5) || '-'}</span>
-                {entry.isDir && <ChevronRight size={11} className="fm-row-chev" />}
               </div>
             ))}
-          </div>
+          </FileList>
         )}
       </div>
     </section>

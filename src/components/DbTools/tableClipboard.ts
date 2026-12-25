@@ -1,6 +1,8 @@
 export type GridValue = string | null
 export interface GridSelection { rows: number[]; columns: number[] }
 export interface GridEdit { ri: number; ci: number; oldValue: GridValue; newValue: GridValue; pkValues: GridValue[] }
+const ATOMIC_GRID_EDIT_TYPES = ['mysql','mariadb','tidb','oceanBase','postgres','kingBase','openGauss','sqlite'] as const
+export function supportsAtomicGridEdit(connType:string):boolean{return (ATOMIC_GRID_EDIT_TYPES as readonly string[]).includes(connType)}
 export function editableGridExtra(extra:string):boolean{return !/(?:virtual|stored)[ ]+generated|^generated$|identity|auto_increment/i.test(extra.trim())}
 export function validateGridBudget(edits:GridEdit[]){if(edits.length>10000)throw new Error('累计暂存超过 10000 个单元格');let bytes=0;for(const e of edits){bytes+=JSON.stringify(e).length*3;if(bytes>8*1024*1024)throw new Error('粘贴数据及原值超过 8 MiB 安全预算，请缩小区域')}return edits}
 export const encodeGridText = (values: GridValue[][]) => values.map(row=>row.map(v=>{const s=v??'NULL';return /["\t\r\n]/.test(s)?`"${s.replace(/"/g,'""')}"`:s}).join('\t')).join('\n')

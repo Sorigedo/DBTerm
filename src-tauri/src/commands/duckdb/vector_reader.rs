@@ -73,10 +73,10 @@ impl Api<'_> {
         let length = (*slot).length as usize;
         let data = self.get::<unsafe extern "C" fn(*mut StringSlot) -> *const u8>(b"duckdb_string_t_data\0")?(slot as *mut StringSlot);
         if length == 0 { return Ok(&[]); }
-        if data.is_null() || length > isize::MAX as usize { return Err(DuckDecodeBudget::error()); }
+        if data.is_null() || length > isize::MAX as usize { return Err(DuckDecodeSizeCheck::error()); }
         Ok(std::slice::from_raw_parts(data, length))
     }
-    unsafe fn value(&mut self, vector: *mut c_void, logical: *mut c_void, row: usize, depth: usize, budget: &mut DuckDecodeBudget) -> Result<Owned, String> {
+    unsafe fn value(&mut self, vector: *mut c_void, logical: *mut c_void, row: usize, depth: usize, size_check: &mut DuckDecodeSizeCheck) -> Result<Owned, String> {
         if depth > 64 { return Err("DuckDB 嵌套结果超过安全深度，未返回部分结果".into()); }
         if !self.valid(vector, row)? {
             let value = self.get::<unsafe extern "C" fn() -> *mut c_void>(b"duckdb_create_null_value\0")?();
@@ -115,12 +115,12 @@ impl Api<'_> {
             39 => scalar!(Time, b"duckdb_create_time_ns\0"),
             17 => {
                 let bytes = self.bytes(vector, row)?;
-                budget.charge(bytes.len())?;
+                size_check.track_size(bytes.len())?;
                 self.get::<unsafe extern "C" fn(*const u8, u64) -> *mut c_void>(b"duckdb_create_varchar_length\0")?(bytes.as_ptr(), bytes.len() as u64)
             }
             18 => {
                 let bytes = self.bytes(vector, row)?;
-                budget.charge(duck_blob_display_len(bytes.len())?)?;
+                size_check.track_size(duck_blob_display_len(bytes.len())?)?;
                 self.get::<unsafe extern "C" fn(*const u8, u64) -> *mut c_void>(b"duckdb_create_blob\0")?(bytes.as_ptr(), bytes.len() as u64)
             }
             19 => {
@@ -162,24 +162,24 @@ impl Api<'_> {
                     (entry.offset, entry.length)
                 } else {
                     let length = self.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_array_type_array_size\0")?(logical);
-                    ((row as u64).checked_mul(length).ok_or_else(DuckDecodeBudget::error)?, length)
+                    ((row as u64).checked_mul(length).ok_or_else(DuckDecodeSizeCheck::error)?, length)
                 };
-                budget.charge(usize::try_from(length).ok().and_then(|n| n.checked_mul(std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeBudget::error)?)?;
+                size_check.track_size(usize::try_from(length).ok().and_then(|n| n.checked_mul(std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeSizeCheck::error)?)?;
                 let mut children = Vec::new();
-                for index in offset..offset.checked_add(length).ok_or_else(DuckDecodeBudget::error)? {
-                    children.push(self.value(child, child_type.pointer, usize::try_from(index).map_err(|_| DuckDecodeBudget::error())?, depth + 1, budget)?);
+                for index in offset..offset.checked_add(length).ok_or_else(DuckDecodeSizeCheck::error)? {
+                    children.push(self.value(child, child_type.pointer, usize::try_from(index).map_err(|_| DuckDecodeSizeCheck::error())?, depth + 1, size_check)?);
                 }
                 let mut pointers: Vec<_> = children.iter().map(|v| v.pointer).collect();
                 self.get::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void, u64) -> *mut c_void>(if kind == 24 { b"duckdb_create_list_value\0" } else { b"duckdb_create_array_value\0" })?(child_type.pointer, pointers.as_mut_ptr(), length)
             }
             25 => {
                 let count = self.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_struct_type_child_count\0")?(logical);
-                budget.charge(usize::try_from(count).ok().and_then(|n| n.checked_mul(std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeBudget::error)?)?;
+                size_check.track_size(usize::try_from(count).ok().and_then(|n| n.checked_mul(std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeSizeCheck::error)?)?;
                 let mut children = Vec::new();
                 for index in 0..count {
                     let child = self.get::<unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void>(b"duckdb_struct_vector_get_child\0")?(vector, index);
                     let child_type = self.vector_type(child)?;
-                    children.push(self.value(child, child_type.pointer, row, depth + 1, budget)?);
+                    children.push(self.value(child, child_type.pointer, row, depth + 1, size_check)?);
                 }
                 let mut pointers: Vec<_> = children.iter().map(|v| v.pointer).collect();
                 self.get::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut c_void>(b"duckdb_create_struct_value\0")?(logical, pointers.as_mut_ptr())
@@ -188,16 +188,16 @@ impl Api<'_> {
                 let entry = std::ptr::read_unaligned(self.data(vector)?.cast::<ListEntry>().add(row));
                 let total = self.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_list_vector_get_size\0")?(vector);
                 if entry.offset.checked_add(entry.length).filter(|end| *end <= total).is_none() { return Err("DuckDB MAP 范围无效".into()); }
-                budget.charge(usize::try_from(entry.length).ok().and_then(|n| n.checked_mul(2 * std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeBudget::error)?)?;
+                size_check.track_size(usize::try_from(entry.length).ok().and_then(|n| n.checked_mul(2 * std::mem::size_of::<Owned>())).ok_or_else(DuckDecodeSizeCheck::error)?)?;
                 let entries = self.get::<unsafe extern "C" fn(*mut c_void) -> *mut c_void>(b"duckdb_list_vector_get_child\0")?(vector);
                 let child = self.get::<unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void>(b"duckdb_struct_vector_get_child\0")?;
                 let keys = child(entries, 0); let values = child(entries, 1);
                 let key_type = self.vector_type(keys)?; let value_type = self.vector_type(values)?;
                 let mut key_values = Vec::new(); let mut value_values = Vec::new();
                 for index in entry.offset..entry.offset + entry.length {
-                    let index = usize::try_from(index).map_err(|_| DuckDecodeBudget::error())?;
-                    key_values.push(self.value(keys, key_type.pointer, index, depth + 1, budget)?);
-                    value_values.push(self.value(values, value_type.pointer, index, depth + 1, budget)?);
+                    let index = usize::try_from(index).map_err(|_| DuckDecodeSizeCheck::error())?;
+                    key_values.push(self.value(keys, key_type.pointer, index, depth + 1, size_check)?);
+                    value_values.push(self.value(values, value_type.pointer, index, depth + 1, size_check)?);
                 }
                 let mut keys: Vec<_> = key_values.iter().map(|v| v.pointer).collect();
                 let mut values: Vec<_> = value_values.iter().map(|v| v.pointer).collect();
@@ -210,11 +210,11 @@ impl Api<'_> {
                 let count = self.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_union_type_member_count\0")?(logical);
                 if tag >= count { return Err("DuckDB UNION 标签无效".into()); }
                 let member = child(vector, tag + 1); let member_type = self.vector_type(member)?;
-                let member_value = self.value(member, member_type.pointer, row, depth + 1, budget)?;
+                let member_value = self.value(member, member_type.pointer, row, depth + 1, size_check)?;
                 self.get::<unsafe extern "C" fn(*mut c_void, u64, *mut c_void) -> *mut c_void>(b"duckdb_create_union_value\0")?(logical, tag, member_value.pointer)
             }
             29 => {
-                let bytes = self.bytes(vector, row)?; budget.charge(bytes.len())?;
+                let bytes = self.bytes(vector, row)?; size_check.track_size(bytes.len())?;
                 self.get::<unsafe extern "C" fn(Bit) -> *mut c_void>(b"duckdb_create_bit\0")?(Bit { data: bytes.as_ptr(), size: bytes.len() as u64 })
             }
             _ => return Err(format!("DuckDB 结果类型 {kind} 尚无保真解码，未返回部分结果；请显式转换所需列类型")),
@@ -223,10 +223,10 @@ impl Api<'_> {
     }
 }
 
-unsafe fn format_column(api: &mut Api<'_>, state: &DuckConnState, vector: *mut c_void, logical: *mut c_void, count: usize, formatter: &mut Option<Owned>, budget: &mut DuckDecodeBudget) -> Result<Vec<Option<String>>, String> {
-    budget.charge(count.checked_mul(std::mem::size_of::<Owned>()).ok_or_else(DuckDecodeBudget::error)?)?;
+unsafe fn format_column(api: &mut Api<'_>, state: &DuckConnState, vector: *mut c_void, logical: *mut c_void, count: usize, formatter: &mut Option<Owned>, size_check: &mut DuckDecodeSizeCheck) -> Result<Vec<Option<String>>, String> {
+    size_check.track_size(count.checked_mul(std::mem::size_of::<Owned>()).ok_or_else(DuckDecodeSizeCheck::error)?)?;
     let mut values = Vec::new();
-    for row in 0..count { values.push(api.value(vector, logical, row, 0, budget)?); }
+    for row in 0..count { values.push(api.value(vector, logical, row, 0, size_check)?); }
     let mut pointers: Vec<_> = values.iter().map(|value| value.pointer).collect();
     let pointer = api.get::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void, u64) -> *mut c_void>(b"duckdb_create_list_value\0")?(logical, pointers.as_mut_ptr(), count as u64);
     let list = api.own(pointer, b"duckdb_destroy_value\0")?;
@@ -253,11 +253,11 @@ unsafe fn format_column(api: &mut Api<'_>, state: &DuckConnState, vector: *mut c
             let size = api.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_data_chunk_get_size\0")?(chunk.pointer);
             let vector = api.get::<unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void>(b"duckdb_data_chunk_get_vector\0")?(chunk.pointer, 0);
             if vector.is_null() { return Err("DuckDB 格式化结果列读取失败".into()); }
-            for row in 0..usize::try_from(size).map_err(|_| DuckDecodeBudget::error())? {
+            for row in 0..usize::try_from(size).map_err(|_| DuckDecodeSizeCheck::error())? {
                 if output.len() >= count { return Err("DuckDB 格式化结果行数不一致".into()); }
-                if !api.valid(vector, row)? { budget.cell(0)?; output.push(None); continue; }
+                if !api.valid(vector, row)? { size_check.cell(0)?; output.push(None); continue; }
                 let bytes = api.bytes(vector, row)?;
-                budget.cell(lossy_utf8_len(bytes)?)?;
+                size_check.cell(lossy_utf8_len(bytes)?)?;
                 output.push(Some(String::from_utf8_lossy(bytes).into_owned()));
             }
         }
@@ -272,17 +272,35 @@ unsafe fn format_column(api: &mut Api<'_>, state: &DuckConnState, vector: *mut c
 }
 
 pub(super) unsafe fn decode(state: &DuckConnState, result: &mut DuckRawResult, columns: usize, take: usize) -> Result<Vec<Vec<Option<String>>>, String> {
+    let mut rows = Vec::new();
+    decode_with_sink(state, result, columns, take, |row| {
+        rows.push(row);
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+pub(super) unsafe fn decode_with_sink<F>(
+    state: &DuckConnState,
+    result: &mut DuckRawResult,
+    columns: usize,
+    take: usize,
+    mut row_sink: F,
+) -> Result<(), String>
+where
+    F: FnMut(Vec<Option<String>>) -> Result<(), String>,
+{
     let mut api = Api { library: &state._lib, symbols: HashMap::new() };
     // Resolve destructors before allocating native objects, including error paths.
     api.get::<Destroy>(b"duckdb_destroy_data_chunk\0")?;
     api.get::<Destroy>(b"duckdb_destroy_logical_type\0")?;
     api.get::<Destroy>(b"duckdb_destroy_value\0")?;
     let chunk_count = api.get::<unsafe extern "C" fn(DuckRawResult) -> u64>(b"duckdb_result_chunk_count\0")?(std::ptr::read(result));
-    let mut rows = Vec::new();
-    let mut budget = DuckDecodeBudget::default();
+    let mut rows = 0usize;
+    let mut size_check = DuckDecodeSizeCheck::default();
     let mut formatter: Option<Owned> = None;
     'chunks: for chunk_index in 0..chunk_count {
-        if rows.len() >= take { break; }
+        if rows >= take { break; }
         let pointer = api.get::<unsafe extern "C" fn(DuckRawResult, u64) -> *mut c_void>(b"duckdb_result_get_chunk\0")?(std::ptr::read(result), chunk_index);
         let chunk = api.own(pointer, b"duckdb_destroy_data_chunk\0")?;
         let count = api.get::<unsafe extern "C" fn(*mut c_void) -> u64>(b"duckdb_data_chunk_get_size\0")?(chunk.pointer);
@@ -292,46 +310,47 @@ pub(super) unsafe fn decode(state: &DuckConnState, result: &mut DuckRawResult, c
             if vector.is_null() { return Err("DuckDB 结果列读取失败".into()); }
             vectors.push((vector, api.vector_type(vector)?));
         }
-        let count = usize::try_from(count).map_err(|_| DuckDecodeBudget::error())?.min(take.saturating_sub(rows.len()));
+        let count = usize::try_from(count).map_err(|_| DuckDecodeSizeCheck::error())?.min(take.saturating_sub(rows));
         let mut formatted_columns = Vec::new();
         for (vector, logical) in &vectors {
             let kind = api.kind(logical.pointer)?;
             formatted_columns.push(if matches!(kind, 24 | 25 | 26 | 28 | 31 | 33) {
-                Some(format_column(&mut api, state, *vector, logical.pointer, count, &mut formatter, &mut budget)?)
+                Some(format_column(&mut api, state, *vector, logical.pointer, count, &mut formatter, &mut size_check)?)
             } else { None });
         }
         for row_index in 0..count {
-            if rows.len() >= take { break 'chunks; }
-            budget.start_row()?;
+            if rows >= take { break 'chunks; }
+            size_check.start_row()?;
             let mut row = Vec::new();
             for (column_index, (vector, logical)) in vectors.iter().enumerate() {
                 if let Some(formatted) = &mut formatted_columns[column_index] {
                     row.push(formatted[row_index].take());
                     continue;
                 }
-                if !api.valid(*vector, row_index)? { budget.cell(0)?; row.push(None); continue; }
+                if !api.valid(*vector, row_index)? { size_check.cell(0)?; row.push(None); continue; }
                 let kind = api.kind(logical.pointer)?;
                 let text = if kind == 17 || kind == 18 {
                     let bytes = api.bytes(*vector, row_index)?;
-                    if kind == 18 { budget.cell(duck_blob_display_len(bytes.len())?)?; encode_blob_display(bytes)? }
-                    else { budget.cell(lossy_utf8_len(bytes)?)?; String::from_utf8_lossy(bytes).into_owned() }
+                    if kind == 18 { size_check.cell(duck_blob_display_len(bytes.len())?)?; encode_blob_display(bytes)? }
+                    else { size_check.cell(lossy_utf8_len(bytes)?)?; String::from_utf8_lossy(bytes).into_owned() }
                 } else {
                     // Reconstruction and rendered output are both charged. Never silently
                     // turn an unsupported or failed non-NULL conversion into SQL NULL.
-                    budget.cell(0)?;
-                    let value = api.value(*vector, logical.pointer, row_index, 0, &mut budget)?;
+                    size_check.cell(0)?;
+                    let value = api.value(*vector, logical.pointer, row_index, 0, &mut size_check)?;
                     let pointer = api.get::<unsafe extern "C" fn(*mut c_void) -> *mut c_char>(b"duckdb_get_varchar\0")?(value.pointer);
                     let allocation = DuckAllocation { pointer: pointer as *mut c_void, free: state.fns.free };
                     if allocation.pointer.is_null() { return Err("DuckDB 值转换失败，未返回部分结果".into()); }
                     let bytes = CStr::from_ptr(pointer).to_bytes();
-                    budget.charge(bytes.len())?;
+                    size_check.track_size(bytes.len())?;
                     String::from_utf8_lossy(bytes).into_owned()
                 };
                 row.push(Some(text));
             }
-            rows.push(row);
+            row_sink(row)?;
+            rows += 1;
         }
     }
-    if rows.len() != take { return Err("DuckDB 结果行数不一致，未返回部分结果".into()); }
-    Ok(rows)
+    if rows != take { return Err("DuckDB 结果行数不一致，未返回部分结果".into()); }
+    Ok(())
 }

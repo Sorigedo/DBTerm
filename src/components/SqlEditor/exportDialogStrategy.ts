@@ -1,4 +1,5 @@
 export type ExportFormat = 'csv' | 'tsv' | 'jsonl' | 'sql' | 'json' | 'md' | 'xlsx' | 'parquet'
+export type CachedTextFormat = Exclude<ExportFormat, 'xlsx' | 'parquet'>
 
 type CachedResult = { columns: string[]; rows: (string | null)[][] }
 
@@ -28,11 +29,15 @@ function cachedSql(value: string | null): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
-export function formatCachedText(result: CachedResult, format: ExportFormat, table: string): string {
+export function canReuseCachedResult(format: ExportFormat): format is Exclude<ExportFormat, 'parquet'> {
+  return format !== 'parquet'
+}
+
+export function formatCachedText(result: CachedResult, format: CachedTextFormat, table: string): string {
   return Array.from(formatCachedTextChunks(result, format, table)).join('')
 }
 
-export function* formatCachedTextChunks(result: CachedResult, format: ExportFormat, table: string): Generator<string> {
+export function* formatCachedTextChunks(result: CachedResult, format: CachedTextFormat, table: string): Generator<string> {
   const { columns, rows } = result
   const delimiter = format === 'tsv' ? '\t' : ','
   if (format === 'csv' || format === 'tsv') {

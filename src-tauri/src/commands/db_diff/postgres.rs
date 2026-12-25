@@ -274,7 +274,6 @@ async fn fetch_rows(conn: &mut PgConnection, sql: &str) -> Result<RowBatch, Stri
     let mut stream = conn.fetch(sql);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream.try_next().await.map_err(|error| error.to_string())? {
         if columns.is_empty() {
             columns = row
@@ -283,7 +282,6 @@ async fn fetch_rows(conn: &mut PgConnection, sql: &str) -> Result<RowBatch, Stri
                 .map(|column| column.name().to_owned())
                 .collect();
         }
-        budget.start_row()?;
         let mut values = Vec::with_capacity(columns.len());
         for index in 0..columns.len() {
             let raw = row.try_get_raw(index).map_err(|error| error.to_string())?;
@@ -295,7 +293,6 @@ async fn fetch_rows(conn: &mut PgConnection, sql: &str) -> Result<RowBatch, Stri
                         format!("字段 {} 不是可无损文本: {error}", columns[index])
                     })?)
                 };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);

@@ -322,3 +322,37 @@ fn delete_baseline_requires_unique_columns_original_keys_and_complete_rows() {
         assert!(bad.validate(&keys, &values).is_err());
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable local MySQL DBTERM_TEST_MYSQL_PORT"]
+async fn mysql_zero_dates_and_sql_null_have_distinct_delete_baselines() {
+    let port: u16 = std::env::var("DBTERM_TEST_MYSQL_PORT").unwrap().parse().unwrap();
+    let cfg: ConnConfig = serde_json::from_value(serde_json::json!({
+        "id":"delete-zero-date","name":"delete","type":"mysql","host":"127.0.0.1",
+        "port":port,"username":"root","useSsl":false,"createdAt":0,"updatedAt":0
+    })).unwrap();
+    let (mut conn, _) = mysql_connect(&cfg, None).await.unwrap();
+    let db = format!("delete_zero_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!("CREATE DATABASE {db}; SET SESSION sql_mode='';
+        CREATE TABLE {db}.t(id INT PRIMARY KEY, d DATE, dt DATETIME, ts TIMESTAMP NULL) ENGINE=InnoDB;
+        INSERT INTO {db}.t VALUES(1,'0000-00-00','0000-00-00 00:00:00','0000-00-00 00:00:00'),(2,NULL,NULL,NULL)"))
+        .execute(&mut conn).await.unwrap();
+    let rows = sqlx::query(&format!("SELECT * FROM {db}.t ORDER BY id"))
+        .fetch_all(&mut conn).await.unwrap();
+    let base = DeleteBaseline {
+        columns: ["id","d","dt","ts"].map(String::from).to_vec(),
+        rows: rows.iter().map(|row| (0..4).map(|i| super::super::query::mysql_cell(row, i)).collect()).collect(),
+    };
+    let keys = vec!["id".into()];
+    let values = vec![vec![Some("1".into())],vec![Some("2".into())]];
+    let stale = DeleteBaseline { columns: base.columns.clone(), rows: vec![vec![Some("1".into()), None, None, None]] };
+    let conflict = optimistic_delete::mysql_delete_rows(&cfg, None, &db, "t", &keys, &values[..1], &stale).await;
+    let deleted = optimistic_delete::mysql_delete_rows(&cfg, None, &db, "t", &keys, &values, &base).await;
+    sqlx::query(&format!("DROP DATABASE {db}")).execute(&mut conn).await.unwrap();
+    assert!(conflict.is_err());
+    assert_eq!(deleted.unwrap(), 2);
+    assert_eq!(base.rows[0][1].as_deref(), Some("0000-00-00"));
+    assert_eq!(base.rows[0][2].as_deref(), Some("0000-00-00 00:00:00"));
+    assert_eq!(base.rows[0][3], base.rows[0][2]);
+    assert_eq!(base.rows[1][1..], [None, None, None]);
+}

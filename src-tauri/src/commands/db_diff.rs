@@ -470,18 +470,15 @@ async fn refill(
                 .map_err(|e| format!("SQL Server 读取分页结果失败: {e}"))?;
             let mut cols = Vec::new();
             let mut rows = Vec::with_capacity(result.len());
-            let mut budget = super::query_result_budget::ResultBudget::default();
             for row in &result {
                 if cols.is_empty() {
                     cols = row.columns().iter().map(|c| c.name().to_owned()).collect();
                 }
-                budget.start_row()?;
                 let mut values = Vec::with_capacity(cols.len());
                 for index in 0..cols.len() {
                     let value = sqlserver_cell_to_string(row, index).map_err(|error| {
                         format!("字段 {} 无法无损解码，已停止对比: {error}", cols[index])
                     })?;
-                    budget.cell(value.as_deref())?;
                     values.push(value);
                 }
                 rows.push(values);
@@ -630,7 +627,6 @@ async fn fetch_rows_mysql(
     let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
     let mut cols = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream
         .try_next()
         .await
@@ -639,7 +635,6 @@ async fn fetch_rows_mysql(
         if cols.is_empty() {
             cols = row.columns().iter().map(|c| c.name().to_owned()).collect();
         }
-        budget.start_row()?;
         let mut values = Vec::new();
         for i in 0..cols.len() {
             let kind = row.column(i).type_info().name().to_ascii_uppercase();
@@ -665,7 +660,6 @@ async fn fetch_rows_mysql(
                         )
                     ))
                 };
-                budget.cell(value.as_deref())?;
                 values.push(value);
                 continue;
             }
@@ -680,7 +674,6 @@ async fn fetch_rows_mysql(
                     ))
                 }
             };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);
@@ -698,7 +691,6 @@ async fn fetch_rows_pg(
     let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
     let mut cols = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream
         .try_next()
         .await
@@ -707,7 +699,6 @@ async fn fetch_rows_pg(
         if cols.is_empty() {
             cols = row.columns().iter().map(|c| c.name().to_owned()).collect();
         }
-        budget.start_row()?;
         let mut values = Vec::with_capacity(cols.len());
         for i in 0..cols.len() {
             let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
@@ -719,7 +710,6 @@ async fn fetch_rows_pg(
                         .map_err(|e| format!("字段 {} 不是可无损文本: {e}", cols[i]))?,
                 )
             };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);
@@ -737,7 +727,6 @@ async fn fetch_rows_sqlite(
     let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
     let mut cols = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream
         .try_next()
         .await
@@ -746,7 +735,6 @@ async fn fetch_rows_sqlite(
         if cols.is_empty() {
             cols = row.columns().iter().map(|c| c.name().to_owned()).collect();
         }
-        budget.start_row()?;
         let mut values = Vec::with_capacity(cols.len());
         for i in 0..cols.len() {
             let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
@@ -758,7 +746,6 @@ async fn fetch_rows_sqlite(
                         .map_err(|e| format!("字段 {} 不是可无损文本: {e}", cols[i]))?,
                 )
             };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);
@@ -2527,7 +2514,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_chunk_decode_rejects_oversized_result_before_retaining_it() {
+    async fn sqlite_chunk_decode_returns_results_over_32_mib() {
         use sqlx::{Connection, Executor};
 
         let mut conn = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:")
@@ -2536,17 +2523,20 @@ mod tests {
         conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)")
             .await
             .unwrap();
-        let value = "x".repeat(crate::commands::query_result_budget::MAX_RESULT_BYTES + 1);
+        let value = "x".repeat(32 * 1024 * 1024 + 1);
         sqlx::query("INSERT INTO t (id, value) VALUES (1, ?)")
             .bind(value)
             .execute(&mut conn)
             .await
             .unwrap();
 
-        let error = fetch_rows_sqlite(&mut conn, "SELECT CAST(value AS TEXT) AS value FROM t")
-            .await
-            .unwrap_err();
-        assert!(error.contains("内存安全上限"));
+        let (columns, rows) =
+            fetch_rows_sqlite(&mut conn, "SELECT CAST(value AS TEXT) AS value FROM t")
+                .await
+                .unwrap();
+        assert_eq!(columns, vec!["value"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_ref().unwrap().len(), 32 * 1024 * 1024 + 1);
     }
 
     #[test]

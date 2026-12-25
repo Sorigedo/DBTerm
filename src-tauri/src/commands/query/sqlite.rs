@@ -149,10 +149,30 @@ pub(super) async fn table_flags(config: &ConnConfig, table: &str) -> Result<supe
 }
 
 pub(super) async fn query_conn(
+    conn: sqlx::sqlite::SqliteConnection,
+    sql: &str,
+    cancel_token: Option<&str>,
+    owner_id: &str,
+) -> Result<QueryResult, String> {
+    query_conn_inner(conn, sql, cancel_token, owner_id, None).await
+}
+
+pub(super) async fn query_conn_with_sink(
+    conn: sqlx::sqlite::SqliteConnection,
+    sql: &str,
+    cancel_token: Option<&str>,
+    owner_id: &str,
+    rows_sink: &mut super::QueryRowSink,
+) -> Result<QueryResult, String> {
+    query_conn_inner(conn, sql, cancel_token, owner_id, Some(rows_sink)).await
+}
+
+async fn query_conn_inner(
     mut conn: sqlx::sqlite::SqliteConnection,
     sql: &str,
     cancel_token: Option<&str>,
     owner_id: &str,
+    mut rows_sink: Option<&mut super::QueryRowSink>,
 ) -> Result<QueryResult, String> {
     let start = Instant::now();
     let token = cancel_token.map(str::to_string);
@@ -161,8 +181,8 @@ pub(super) async fn query_conn(
 
     let run = async {
         if super::is_query_stmt(sql) {
-            let (mut columns, data) = super::collect_query_rows(
-                sqlx::query(sql).fetch(&mut conn), cell,
+            let (mut columns, data) = super::collect_query_rows_with_sink(
+                sqlx::query(sql).fetch(&mut conn), cell, rows_sink.as_deref_mut(),
             ).await?;
             if columns.is_empty() {
                 use sqlx::{Executor, Column};

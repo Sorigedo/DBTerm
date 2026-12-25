@@ -652,7 +652,17 @@ export default function ObjectEditor({ tabId, connectionId, connType }: Props) {
           extensions={[sqlExt, sqlHighlight, ...tableLinkExt, cmSearchPhrases]}
           theme={isDark ? _editorDark : _editorLight}
           onChange={(val) => { setDdl(val); preFormatRef.current = null }}
-          basicSetup={{ lineNumbers: true, highlightActiveLine: true, highlightSelectionMatches: true, foldGutter: false, autocompletion: true }}
+          basicSetup={{
+            lineNumbers: true,
+            highlightActiveLine: true,
+            foldGutter: false,
+            dropCursor: false,
+            allowMultipleSelections: false,
+            rectangularSelection: false,
+            crosshairCursor: false,
+            highlightSelectionMatches: false,
+            autocompletion: true,
+          }}
         />
       </div>
 

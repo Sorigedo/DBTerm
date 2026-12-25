@@ -23,6 +23,7 @@ mod db_schema_export;
 mod db_structure_compare;
 #[path = "db_table_export/mod.rs"]
 mod db_table_export;
+#[cfg(test)]
 pub(super) use admin::users::mysql_apply_privilege_sql;
 
 #[tauri::command]
@@ -1089,20 +1090,7 @@ fn csv_escape(v: &Option<String>) -> String {
     }
 }
 
-/// 标准 SQL 字符串转义（PG / SQLite / Oracle / SQLServer / DuckDB / ClickHouse）：
-/// 仅把单引号翻倍，不用 MySQL 的反斜杠转义（这些库默认不识别反斜杠转义，会损坏数据）。
-fn sql_escape_value_std(v: &Option<String>) -> String {
-    match v {
-        None => "NULL".to_string(),
-        Some(s) => {
-            if s.starts_with("0x") && s.len() > 2 && s[2..].chars().all(|c| c.is_ascii_hexdigit()) {
-                return s.clone();
-            }
-            format!("'{}'", s.replace('\'', "''"))
-        }
-    }
-}
-
+#[cfg(test)]
 use db_migration::strategies::clickhouse::string_literal as clickhouse_string_literal;
 
 // ── 结果结构体 ────────────────────────────────────────────────────────────────
@@ -2106,6 +2094,7 @@ mod native_insert_atomicity_tests {
 
 /// Import parsed records through DBterm's explicit field mapping. Stop mode is
 /// file-atomic; skip mode commits valid rows independently and reports rejects.
+#[cfg(test)]
 async fn duck_import_rows_impl(
     id: &str,
     config: &ConnConfig,
@@ -2427,6 +2416,7 @@ pub async fn db_export_schema(
 }
 
 // File imports must share the guarded, typed, single-transaction insert path.
+#[cfg(test)]
 async fn import_rows_stop(
     config: &ConnConfig,
     password: Option<&str>,
@@ -2439,6 +2429,7 @@ async fn import_rows_stop(
 }
 
 // Independently testable file-import writer; no stored connections or IPC.
+#[cfg(test)]
 async fn sqlite_import_rows(
     config: &ConnConfig,
     schema: &str,
@@ -2733,6 +2724,7 @@ mod import_transaction_tests {
 #[path = "import_skip_tests.rs"]
 mod import_skip_tests;
 
+#[cfg(test)]
 async fn mysql_import_rows(
     config: &ConnConfig,
     password: Option<&str>,
@@ -2749,6 +2741,7 @@ async fn mysql_import_rows(
     .await
 }
 
+#[cfg(test)]
 async fn pg_import_rows(
     config: &ConnConfig,
     password: Option<&str>,
@@ -3045,6 +3038,7 @@ mod schema_compare_safety_tests {
     }
 }
 
+#[cfg(test)]
 fn require_complete_schema_compare(family: u8) -> Result<(), String> {
     if family != 1 {
         return Err("此引擎尚未实现完整结构比对（索引、约束、生成列、注释及表选项），已拒绝显示为完全一致或生成不完整同步 SQL".into());
@@ -3120,6 +3114,7 @@ pub async fn db_diff_schema_snapshot(
     .await
 }
 
+#[cfg(test)]
 fn validate_mysql_definition_columns(raw: &str, names: &[String]) -> Result<(), String> {
     db_structure_compare::mysql::validate_definition_columns(raw, names)
 }
@@ -3440,8 +3435,10 @@ mod migration_route_contract_tests {
     }
 }
 
+#[cfg(test)]
 use db_migration::strategies::mysql::{
-    migration_preflight_is_mysql_pair, mysql_migration_column_safety,
+    migration_preflight_is_mysql_pair, migration_projection as mysql_migration_projection,
+    mysql_migration_column_safety,
     mysql_validate_migration_target,
 };
 
@@ -3468,12 +3465,16 @@ fn same_engine_cross_connection_supported(source: &ConnType, target: &ConnType) 
     )
 }
 
+#[cfg(test)]
 pub(super) use db_migration::strategies::clickhouse::rewrite_table_ddl as clickhouse_rewrite_table_ddl;
 
+#[cfg(test)]
 pub(super) use db_migration::strategies::duckdb::rewrite_table_ddl as duckdb_rewrite_table_ddl;
 
+#[cfg(test)]
 pub(super) use db_migration::strategies::oracle::rewrite_table_ddl as oracle_rewrite_table_ddl;
 
+#[cfg(test)]
 pub(super) use db_migration::strategies::sqlserver::rewrite_table_ddl as sqlserver_rewrite_table_ddl;
 
 #[cfg(test)]
@@ -3661,6 +3662,7 @@ fn base_and_len(raw: &str) -> (String, Option<String>) {
     }
 }
 
+#[cfg(test)]
 use db_migration::strategies::postgres::{pg_relation_oid, pg_restore_backup};
 
 // ── 流式迁移基础设施（MySQL / PostgreSQL / SQLite）────────────────────────────────
@@ -3669,8 +3671,7 @@ use db_migration::strategies::postgres::{pg_relation_oid, pg_restore_backup};
 mod migration_scalar_tests;
 
 use db_migration::strategies::mysql::{
-    mysql_migration_projection, mysql_migration_scalar, mysql_numeric_columns_for_target,
-    mysql_transfer_row,
+    mysql_migration_scalar, mysql_numeric_columns_for_target, mysql_transfer_row,
 };
 pub(crate) use db_migration::strategies::postgres::{fmt_f32, fmt_f64};
 
@@ -3712,6 +3713,7 @@ fn mysql_apply_ddl(raw: &str, src_table: &str, dst_q: &str) -> Result<String, St
 
 /// SHOW CREATE emits one physical line per column; never reconstruct attributes
 /// from ColumnInfo, which omits collation, comments and ON UPDATE/generated SQL.
+#[cfg(test)]
 fn mysql_column_definition<'a>(raw: &'a str, column: &str) -> Result<&'a str, String> {
     db_structure_compare::mysql::column_definition(raw, column)
 }
@@ -3730,6 +3732,7 @@ fn mysql_export_database_ddl(raw: &str, schema: &str) -> Result<String, String> 
     ))
 }
 
+#[cfg(test)]
 fn mysql_table_index_and_options(
     raw: &str,
     table: &str,
@@ -3738,6 +3741,7 @@ fn mysql_table_index_and_options(
     db_structure_compare::mysql::table_index_and_options(raw, table, columns)
 }
 
+#[cfg(test)]
 fn normalize_mysql_table_options(options: &str) -> String {
     db_structure_compare::mysql::normalize_table_options(options)
 }
@@ -5153,6 +5157,7 @@ fn mysql_qualified(schema: &str, table: &str) -> String {
     db_migration::strategies::mysql::qualified(schema, table)
 }
 
+#[cfg(test)]
 fn pg_commit_outcome_unknown(error: &str) -> bool {
     db_migration::strategies::postgres::commit_outcome_unknown(error)
 }

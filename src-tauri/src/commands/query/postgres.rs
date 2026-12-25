@@ -202,6 +202,26 @@ pub(super) async fn query(
     sql: &str,
     cancel_token: Option<&str>,
 ) -> Result<QueryResult, String> {
+    query_inner(config, password, sql, cancel_token, None).await
+}
+
+pub(super) async fn query_with_sink(
+    config: &ConnConfig,
+    password: Option<&str>,
+    sql: &str,
+    cancel_token: Option<&str>,
+    rows_sink: &mut super::QueryRowSink,
+) -> Result<QueryResult, String> {
+    query_inner(config, password, sql, cancel_token, Some(rows_sink)).await
+}
+
+async fn query_inner(
+    config: &ConnConfig,
+    password: Option<&str>,
+    sql: &str,
+    cancel_token: Option<&str>,
+    mut rows_sink: Option<&mut super::QueryRowSink>,
+) -> Result<QueryResult, String> {
     use sqlx::Column;
     let tagged = super::tag_sql(sql);
     let pool = pool(config, password).await?;
@@ -218,8 +238,8 @@ pub(super) async fn query(
                 .execute(&mut *conn).await.map_err(|e| format!("选择查询 schema 失败: {e}"))?;
         }
         if super::is_query_stmt(sql) {
-            let (mut columns, data) = super::collect_query_rows(
-                sqlx::query(&tagged).fetch(&mut *conn), cell,
+            let (mut columns, data) = super::collect_query_rows_with_sink(
+                sqlx::query(&tagged).fetch(&mut *conn), cell, rows_sink.as_deref_mut(),
             ).await?;
             if columns.is_empty() {
                 use sqlx::Executor;
@@ -580,6 +600,7 @@ pub(super) async fn update_cells(
     let result: Result<(), String> = async {
         let schema = if schema.is_empty() { "public" } else { schema };
         let target = format!("{}.{}", super::sql_ident::quote_double(schema), super::sql_ident::quote_double(table));
+        let mut column_type_cache = std::collections::HashMap::<String, String>::new();
         for change in changes {
             let expected = super::validate_update_baseline(change)?;
             let predicates = change.pk_columns.iter().enumerate()
@@ -606,16 +627,19 @@ pub(super) async fn update_cells(
             }
             let mut types = Vec::new();
             for column in &change.columns {
-                let (kind, udt): (String, String) = sqlx::query_as(
-                    "SELECT data_type, udt_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name=$3"
-                ).bind(schema).bind(table).bind(column).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-                let kind = if matches!(kind.as_str(), "ARRAY" | "USER-DEFINED") { super::sql_ident::quote_double(&udt) } else {
-                    if !kind.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '(' | ')' | ',')) {
-                        return Err("列类型暂不支持批量修改".into());
-                    }
-                    kind
-                };
-                types.push(kind);
+                if !column_type_cache.contains_key(column) {
+                    let (kind, udt): (String, String) = sqlx::query_as(
+                        "SELECT data_type, udt_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name=$3"
+                    ).bind(schema).bind(table).bind(column).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+                    let kind = if matches!(kind.as_str(), "ARRAY" | "USER-DEFINED") { super::sql_ident::quote_double(&udt) } else {
+                        if !kind.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '(' | ')' | ',')) {
+                            return Err("列类型暂不支持批量修改".into());
+                        }
+                        kind
+                    };
+                    column_type_cache.insert(column.clone(), kind);
+                }
+                types.push(column_type_cache.get(column).unwrap().clone());
             }
             let (sql, _) = cell_update_sql(&target, change, &types);
             let mut query = sqlx::query(&sql);

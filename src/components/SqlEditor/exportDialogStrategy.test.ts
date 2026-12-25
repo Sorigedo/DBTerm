@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { boundedRowBatches, boundedTextChunks, formatCachedText, formatCachedTextChunks } from './exportDialogStrategy.ts'
+import { boundedRowBatches, boundedTextChunks, canReuseCachedResult, formatCachedText, formatCachedTextChunks } from './exportDialogStrategy.ts'
+import { EXPORT_SIZE_SAMPLE } from './exportSizeFixture.testUtils.ts'
 
 const result = {
   columns: ['id', 'display name'],
@@ -34,14 +35,16 @@ test('cached CSV, TSV, JSON and JSONL exports preserve their current text', () =
   )
 })
 
-test('cached Markdown and unknown-format fallback preserve their current text', () => {
+test('cached Markdown export preserves its text and Parquet bypasses cached text serialization', () => {
   const expected = '| id | display name |\n| --- | ------------ |\n| 12 | O\'Reilly |\n| NULL | line break |\n'
   assert.equal(formatCachedText(result, 'md', 'unused'), expected)
-  assert.equal(formatCachedText(result, 'parquet', 'unused'), expected)
+  assert.equal(canReuseCachedResult('csv'), true)
+  assert.equal(canReuseCachedResult('xlsx'), true)
+  assert.equal(canReuseCachedResult('parquet'), false)
 })
 
 test('cached text chunks concatenate to the existing output for every supported text format', () => {
-  const formats = ['csv', 'tsv', 'json', 'jsonl', 'sql', 'md', 'parquet'] as const
+  const formats = ['csv', 'tsv', 'json', 'jsonl', 'sql', 'md'] as const
   const cases = [
     result,
     { columns: ['duplicate', 'duplicate', 'quoted'], rows: [['first', 'last', 'a\r\nb|c']] },
@@ -53,6 +56,24 @@ test('cached text chunks concatenate to the existing output for every supported 
       assert.ok(chunks.every(chunk => chunk.length > 0))
       assert.equal(chunks.join(''), formatCachedText(item, format, 'table name'), `${format}`)
     }
+  }
+})
+
+test('20,000 short rows preserve the fixed byte baseline for every text export format', () => {
+  const expectedBytes = {
+    csv: 428_899,
+    tsv: 428_899,
+    json: 1_168_892,
+    jsonl: 808_890,
+    sql: 1_348_890,
+    md: 548_921,
+  }
+  for (const format of ['csv', 'tsv', 'json', 'jsonl', 'sql', 'md'] as const) {
+    let bytes = 0
+    for (const chunk of formatCachedTextChunks(EXPORT_SIZE_SAMPLE, format, 'orders')) {
+      bytes += new TextEncoder().encode(chunk).byteLength
+    }
+    assert.equal(bytes, expectedBytes[format], `${format} byte baseline changed`)
   }
 })
 

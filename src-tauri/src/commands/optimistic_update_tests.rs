@@ -33,6 +33,17 @@ async fn mysql_grid_update_with_saved_latin1_database_preserves_batch() {
     let actual: Vec<(i32,String,String)> = sqlx::query_as(&format!("SELECT id,CAST(a AS CHAR CHARACTER SET utf8mb4),CAST(b AS CHAR CHARACTER SET utf8mb4) FROM {db}.t ORDER BY id")).fetch_all(&mut observer).await.unwrap();
     assert!(result.is_ok(), "ordinary grid save failed: {result:?}");
     assert_eq!(actual, vec![(1,"alpha".into(),"one".into()),(2,"alpha".into(),"two".into())]);
+    sqlx::raw_sql(&format!("SET SESSION sql_mode=''; CREATE TABLE {db}.dates(id INT PRIMARY KEY,d DATE) ENGINE=InnoDB; INSERT INTO {db}.dates VALUES(1,'0000-00-00'),(2,NULL)"))
+        .execute(&mut observer).await.unwrap();
+    let dates = ["1", "2"].map(|id| CellRowUpdate {
+        columns: vec!["d".into()], values: vec![Some("2026-01-01".into())],
+        pk_columns: vec!["id".into()], pk_values: vec![Some(id.into())],
+        expected_values: Some(vec![(id == "1").then(|| "0000-00-00".into())]),
+    });
+    mysql_update_cells(&cfg, None, "", "dates", &dates).await.unwrap();
+    let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {db}.dates WHERE d='2026-01-01'"))
+        .fetch_one(&mut observer).await.unwrap();
+    assert_eq!(count, 2);
     for binary_type in ["BINARY(5)", "VARBINARY(20)", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB"] {
         sqlx::raw_sql(&format!("CREATE TABLE {db}.binary_guard(id int PRIMARY KEY,v {binary_type}) ENGINE=InnoDB; INSERT INTO {db}.binary_guard VALUES(1,'alpha'),(2,'beta')")).execute(&mut observer).await.unwrap();
         let guarded = CellRowUpdate { columns: vec!["v".into()], values: vec![Some("changed".into())],

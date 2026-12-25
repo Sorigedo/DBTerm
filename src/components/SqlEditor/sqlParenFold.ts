@@ -16,11 +16,12 @@ export function sqlParenFoldRange(text: Text, lineStart: number, _lineEnd: numbe
   let quote: "'" | '"' | '`' | '[' | null = null
   let lineComment = false
   let blockComment = false
-  const stack: number[] = []
-  const ranges: Array<{ open: number; close: number }> = []
+  let currentLine = 0
+  const stack: Array<{ open: number; line: number }> = []
 
   for (let i = 0; i < len; i++) {
     const ch = doc[i]
+    if (ch === '\n') currentLine = i + 1
     const next = doc[i + 1]
     if (lineComment) {
       if (ch === '\n') lineComment = false
@@ -47,18 +48,13 @@ export function sqlParenFoldRange(text: Text, lineStart: number, _lineEnd: numbe
     if (ch === '"') { quote = '"'; continue }
     if (ch === '`') { quote = '`'; continue }
     if (ch === '[') { quote = '['; continue }
-    if (ch === '(') stack.push(i)
-    else if (ch === ')' && stack.length) ranges.push({ open: stack.pop()!, close: i })
-  }
-
-  for (const r of ranges) {
-    const openLine = doc.lastIndexOf('\n', r.open) + 1
-    const closeLine = doc.lastIndexOf('\n', r.close) + 1
-    if (closeLine === openLine || cached.has(openLine)) continue
-    const innerFrom = r.open + 1
-    const innerTo = r.close
-    if (innerTo <= innerFrom) continue
-    cached.set(openLine, { from: innerFrom, to: innerTo })
+    if (ch === '(') stack.push({ open: i, line: currentLine })
+    else if (ch === ')' && stack.length) {
+      const { open, line } = stack.pop()!
+      if (line !== currentLine && !cached.has(line)) {
+        cached.set(line, { from: open + 1, to: i })
+      }
+    }
   }
   return cached.get(lineStart) ?? null
 }

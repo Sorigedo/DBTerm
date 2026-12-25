@@ -39,12 +39,15 @@ pub(super) fn parse_single_statement(
     sql: &str,
     dialect: &dyn Dialect,
 ) -> Result<Statement, String> {
-    let statements = Parser::parse_sql(dialect, sql)
-        .map_err(|error| format!("{PARSE_ERROR}: {error}"))?;
+    let statements =
+        Parser::parse_sql(dialect, sql).map_err(|error| format!("{PARSE_ERROR}: {error}"))?;
     if statements.len() != 1 {
         return Err(MULTI_STATEMENT_ERROR.into());
     }
-    Ok(statements.into_iter().next().expect("single statement length checked"))
+    Ok(statements
+        .into_iter()
+        .next()
+        .expect("single statement length checked"))
 }
 
 pub(super) fn reject_transaction_boundary(statement: &Statement) -> Result<(), String> {
@@ -222,14 +225,35 @@ pub(super) async fn execute(
     conn: &mut TxConn,
     sql: String,
     oracle_tx_pool: &OracleTxPool,
+    mut rows_sink: Option<&mut crate::commands::query::QueryRowSink>,
 ) -> Result<QueryResult, String> {
     match conn {
-        TxConn::MySql(conn) => mysql::execute(conn, &sql).await,
-        TxConn::Pg(conn) => postgres::execute(conn, &sql).await,
-        TxConn::Sqlite(conn) => sqlite::execute(conn, &sql).await,
-        TxConn::Duckdb(handle) => duckdb::execute(Arc::clone(handle), sql).await,
-        TxConn::SqlServer(entry) => sqlserver::execute(entry, &sql).await,
-        TxConn::Oracle(conn_id) => oracle::execute(conn_id, sql, oracle_tx_pool).await,
+        TxConn::MySql(conn) => match rows_sink.as_deref_mut() {
+            Some(sink) => mysql::execute_with_sink(conn, &sql, sink).await,
+            None => mysql::execute(conn, &sql).await,
+        },
+        TxConn::Pg(conn) => match rows_sink.as_deref_mut() {
+            Some(sink) => postgres::execute_with_sink(conn, &sql, sink).await,
+            None => postgres::execute(conn, &sql).await,
+        },
+        TxConn::Sqlite(conn) => match rows_sink.as_deref_mut() {
+            Some(sink) => sqlite::execute_with_sink(conn, &sql, sink).await,
+            None => sqlite::execute(conn, &sql).await,
+        },
+        TxConn::Duckdb(handle) => match rows_sink.as_deref_mut() {
+            Some(sink) => duckdb::execute_with_sink(Arc::clone(handle), sql, sink).await,
+            None => duckdb::execute(Arc::clone(handle), sql).await,
+        },
+        TxConn::SqlServer(entry) => match rows_sink.as_deref_mut() {
+            Some(sink) => {
+                super::super::sqlserver::query_on_entry_with_sink(entry, &sql, sink).await
+            }
+            None => sqlserver::execute(entry, &sql).await,
+        },
+        TxConn::Oracle(conn_id) => match rows_sink.as_deref_mut() {
+            Some(sink) => oracle::execute_with_sink(conn_id, sql, oracle_tx_pool, sink).await,
+            None => oracle::execute(conn_id, sql, oracle_tx_pool).await,
+        },
     }
 }
 

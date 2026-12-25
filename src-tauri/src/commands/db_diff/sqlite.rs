@@ -251,7 +251,6 @@ async fn fetch_rows(
     let mut stream = sqlx::Executor::fetch(&mut *conn, sql);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    let mut budget = super::super::query_result_budget::ResultBudget::default();
     while let Some(row) = stream.try_next().await.map_err(|error| error.to_string())? {
         if columns.is_empty() {
             columns = row
@@ -260,7 +259,6 @@ async fn fetch_rows(
                 .map(|column| column.name().to_owned())
                 .collect();
         }
-        budget.start_row()?;
         let mut values = Vec::with_capacity(columns.len());
         for index in 0..columns.len() {
             let raw = row.try_get_raw(index).map_err(|error| error.to_string())?;
@@ -271,7 +269,6 @@ async fn fetch_rows(
                     format!("SQLite 字段 {} 无法无损解码: {error}", columns[index])
                 })?)
             };
-            budget.cell(value.as_deref())?;
             values.push(value);
         }
         rows.push(values);
