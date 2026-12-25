@@ -1421,7 +1421,7 @@ mod shadow_stream_tests {
     use super::{migrate_mirror_shadow, migrate_shadow_stream};
     use crate::models::ConnConfig;
     use futures::StreamExt;
-    use sqlx::{ConnectOptions, Row};
+    use sqlx::{ConnectOptions, Connection, Row};
 
     fn test_config(id: &str, path: &std::path::Path) -> ConnConfig {
         serde_json::from_value(serde_json::json!({
@@ -1460,6 +1460,20 @@ mod shadow_stream_tests {
 
     fn test_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("dbterm-shadow-{}.sqlite", uuid::Uuid::new_v4()))
+    }
+
+    async fn cleanup(verify: sqlx::SqliteConnection, path: &std::path::Path) {
+        verify.close().await.unwrap();
+        // Windows may still hold the file while the migration connection's worker exits.
+        for attempt in 0..=50 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(err) if cfg!(windows) && err.raw_os_error() == Some(32) && attempt < 50 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("删除临时数据库 {} 失败: {err}", path.display()),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1518,8 +1532,7 @@ mod shadow_stream_tests {
         .await
         .unwrap();
         assert_eq!(old_exists, 0);
-        drop(verify);
-        std::fs::remove_file(path).unwrap();
+        cleanup(verify, &path).await;
     }
 
     #[tokio::test]
@@ -1563,8 +1576,7 @@ mod shadow_stream_tests {
             .map(|row| (row.get::<i64, _>(0), row.get::<String, _>(1)))
             .collect::<Vec<_>>();
         assert_eq!(actual, vec![(1, "first".into()), (2, "second".into())]);
-        drop(verify);
-        std::fs::remove_file(path).unwrap();
+        cleanup(verify, &path).await;
     }
 
     #[tokio::test]
@@ -1616,7 +1628,6 @@ mod shadow_stream_tests {
         .await
         .unwrap();
         assert_eq!(shadow_exists, 0);
-        drop(verify);
-        std::fs::remove_file(path).unwrap();
+        cleanup(verify, &path).await;
     }
 }
