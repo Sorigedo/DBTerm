@@ -79,34 +79,40 @@ fn client(download: bool) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("无法初始化更新服务：{e}"))
 }
 
-fn installer_name(version: &str, os: &str, arch: &str) -> Option<String> {
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let suffix = match (os, arch) {
-        ("macos", "aarch64") => "macos-aarch64.dmg",
-        ("macos", "x86_64") => "macos-x86_64.dmg",
-        ("windows", "aarch64") => "windows-aarch64-setup.exe",
-        ("windows", "x86_64") => "windows-x86_64-setup.exe",
+fn matching_asset_for<'a>(
+    release: &'a GitHubRelease,
+    os: &str,
+    arch: &str,
+) -> Option<&'a ReleaseAsset> {
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name);
+    let suffixes: &[&str] = match (os, arch) {
+        ("macos", "aarch64") => &["macOS-Apple-Silicon-M-series.dmg", "macos-aarch64.dmg"],
+        ("macos", "x86_64") => &["macOS-Intel.dmg", "macos-x86_64.dmg"],
+        ("windows", "aarch64") => &["windows-aarch64-setup.exe"],
+        ("windows", "x86_64") => &["windows-x86_64-setup.exe"],
         _ => return None,
     };
-    Some(format!("DBTerm-v{version}-{suffix}"))
+    suffixes.iter().find_map(|suffix| {
+        let name = format!("DBTerm-v{version}-{suffix}");
+        release
+            .assets
+            .iter()
+            .find(|asset| asset.name == name && asset.size > 0)
+    })
 }
 
 fn matching_asset(release: &GitHubRelease) -> Option<&ReleaseAsset> {
-    let name = installer_name(
-        &release.tag_name,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )?;
-    release
-        .assets
-        .iter()
-        .find(|asset| asset.name == name && asset.size > 0)
+    matching_asset_for(release, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn release_notes(body: Option<&str>) -> Vec<String> {
     body.unwrap_or_default()
         .lines()
         .map(str::trim)
+        .take_while(|line| !matches!(*line, "## 安装包" | "## 发布说明"))
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| line.trim_start_matches(['-', '*', '+', ' ', '\t']).trim())
         .filter(|line| !line.is_empty())
@@ -522,19 +528,46 @@ mod tests {
 
     #[test]
     fn selects_exact_platform_installer() {
+        let mut release = GitHubRelease {
+            tag_name: "v0.2.11".into(),
+            draft: false,
+            prerelease: false,
+            body: None,
+            assets: vec![],
+        };
+        for (os, arch, suffix) in [
+            ("macos", "aarch64", "macos-aarch64.dmg"),
+            ("macos", "x86_64", "macos-x86_64.dmg"),
+            ("macos", "aarch64", "macOS-Apple-Silicon-M-series.dmg"),
+            ("macos", "x86_64", "macOS-Intel.dmg"),
+            ("windows", "x86_64", "windows-x86_64-setup.exe"),
+            ("windows", "aarch64", "windows-aarch64-setup.exe"),
+        ] {
+            let name = format!("DBTerm-v0.2.11-{suffix}");
+            release.assets.push(ReleaseAsset {
+                name: name.clone(),
+                size: 1,
+                browser_download_url: String::new(),
+                digest: None,
+            });
+            assert_eq!(matching_asset_for(&release, os, arch).unwrap().name, name);
+        }
+        assert!(matching_asset_for(&release, "linux", "x86_64").is_none());
+        release.tag_name = "0.2.12".into();
+        assert!(matching_asset_for(&release, "macos", "aarch64").is_none());
+    }
+
+    #[test]
+    fn release_notes_exclude_installer_instructions() {
         assert_eq!(
-            installer_name("v0.2.3", "macos", "aarch64").as_deref(),
-            Some("DBTerm-v0.2.3-macos-aarch64.dmg")
+            release_notes(Some(
+                "## DBTerm v0.2.11
+- 更新内容
+## 安装包
+- Intel"
+            )),
+            ["更新内容"]
         );
-        assert_eq!(
-            installer_name("0.2.3", "windows", "x86_64").as_deref(),
-            Some("DBTerm-v0.2.3-windows-x86_64-setup.exe")
-        );
-        assert_eq!(
-            installer_name("v0.2.3", "windows", "aarch64").as_deref(),
-            Some("DBTerm-v0.2.3-windows-aarch64-setup.exe")
-        );
-        assert!(installer_name("v0.2.3", "linux", "x86_64").is_none());
     }
 
     #[tokio::test]
