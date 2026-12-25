@@ -1275,7 +1275,7 @@ mod batch_insert_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(count, 0, "failed batch must leave no earlier inserted rows");
     }
 
@@ -1305,7 +1305,7 @@ mod batch_insert_atomicity_tests {
             vec![("1".into(), None), ("2".into(), Some("".into()))]
         );
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
     }
 
     #[tokio::test]
@@ -1329,7 +1329,7 @@ mod batch_insert_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(count, 1);
     }
 
@@ -1625,7 +1625,7 @@ mod delete_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(
             count, 3,
             "failed delete batch must restore earlier deletion"
@@ -1650,7 +1650,7 @@ mod delete_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(count, 3);
     }
 
@@ -1671,7 +1671,7 @@ mod delete_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(result.unwrap(), 1);
         assert_eq!(count, 0);
     }
@@ -1697,7 +1697,7 @@ mod delete_atomicity_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert!(result.is_err());
         assert_eq!(count, 3);
     }
@@ -2515,7 +2515,7 @@ mod import_transaction_tests {
                 .await
                 .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(result.inserted, 3);
         assert!(result.errors.is_empty());
         assert_eq!(
@@ -2551,7 +2551,7 @@ mod import_transaction_tests {
             .await
             .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!((result.inserted, result.skipped, count), (2, 1, 2));
         assert_eq!(result.errors.len(), 1);
     }
@@ -2609,7 +2609,7 @@ mod import_transaction_tests {
                 .await
                 .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(result.inserted, 3);
         assert_eq!(
             actual,
@@ -2637,7 +2637,7 @@ mod import_transaction_tests {
                 .await
                 .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(result.inserted, 4);
         assert_eq!(
             actual,
@@ -2670,7 +2670,7 @@ mod import_transaction_tests {
                 .await
                 .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(outcome.inserted, 2);
         assert_eq!(
             actual,
@@ -2707,7 +2707,7 @@ mod import_transaction_tests {
                 .await
                 .unwrap();
         pool.close().await;
-        std::fs::remove_file(path).unwrap();
+        remove_sqlite_test_file(&path).await;
         assert_eq!(
             actual,
             vec![("existing".into(), "keep".into())],
